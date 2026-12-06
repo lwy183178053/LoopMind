@@ -54,10 +54,20 @@ def get_vram_gb(device: torch.device) -> Tuple[float, float]:
 
 
 def maybe_compile_model(model: nn.Module, enabled: bool, device: torch.device) -> nn.Module:
-    """Compile model with torch.compile when requested and supported (e.g., Linux CUDA)."""
+    """
+    Compile hot static regions of `MyLLMLoopMoE` in-place (Prelude/Coda blocks + Core `_run_loop_step`)
+    without wrapping modules in `_orig_mod`, preserving clean `state_dict()` keys for safetensors I/O.
+    """
     if not enabled or device.type != "cuda":
         return model
     try:
+        if hasattr(model, "prelude") and hasattr(model, "coda") and hasattr(model, "core"):
+            for block in model.prelude:
+                block.compile()
+            for block in model.coda:
+                block.compile()
+            model.core._run_loop_step = torch.compile(model.core._run_loop_step)
+            return model
         return torch.compile(model)
     except Exception as exc:
         print(f"[LoopMind] torch.compile unavailable on this platform ({exc}); continuing eagerly.")

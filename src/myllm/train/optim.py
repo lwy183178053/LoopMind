@@ -160,6 +160,24 @@ class MuonAdamW(Optimizer):
         }
         super().__init__(param_groups, defaults)
 
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        super().load_state_dict(state_dict)
+        # PyTorch's base Optimizer.load_state_dict downcasts float state tensors to param.dtype
+        # (e.g., bfloat16). Restore saved FP32 optimizer moments & master_param at full precision.
+        saved_state = state_dict.get("state", {})
+        saved_groups = state_dict.get("param_groups", [])
+        id_map: Dict[Any, nn.Parameter] = {}
+        for g, sg in zip(self.param_groups, saved_groups):
+            for p, sp_id in zip(g["params"], sg["params"]):
+                id_map[sp_id] = p
+        for sp_id, s_vals in saved_state.items():
+            p = id_map.get(sp_id)
+            if p is None or p not in self.state:
+                continue
+            for k in ("momentum_buffer", "exp_avg", "exp_avg_sq", "master_param"):
+                if k in s_vals and isinstance(s_vals[k], torch.Tensor):
+                    self.state[p][k] = s_vals[k].to(device=p.device, dtype=torch.float32)
+
     @torch.no_grad()
     def step(self, closure: Optional[Any] = None) -> Optional[torch.Tensor]:
         loss = None
@@ -191,8 +209,13 @@ class MuonAdamW(Optimizer):
                 raise RuntimeError("Muon does not support sparse gradients")
 
             state = self.state[p]
+            use_master = p.dtype in (torch.bfloat16, torch.float16)
             if len(state) == 0:
                 state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+                if use_master:
+                    state["master_param"] = p.detach().float().clone()
+            elif use_master and "master_param" not in state:
+                state["master_param"] = p.detach().float().clone()
 
             buf = state["momentum_buffer"]
             g_f = grad.float()
@@ -201,9 +224,16 @@ class MuonAdamW(Optimizer):
 
             orth = zeropower_via_newtonschulz5(g_update, steps=ns_steps)
 
-            if wd != 0.0:
-                p.mul_(1.0 - lr * wd)
-            p.add_(orth.to(dtype=p.dtype), alpha=-lr)
+            if use_master:
+                mp = state["master_param"]
+                if wd != 0.0:
+                    mp.mul_(1.0 - lr * wd)
+                mp.add_(orth, alpha=-lr)
+                p.copy_(mp.to(dtype=p.dtype))
+            else:
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
+                p.add_(orth.to(dtype=p.dtype), alpha=-lr)
 
     def _step_adamw(self, group: Dict[str, Any]) -> None:
         lr = float(group["lr"])
@@ -219,19 +249,21 @@ class MuonAdamW(Optimizer):
                 raise RuntimeError("AdamW does not support sparse gradients")
 
             state = self.state[p]
+            use_master = p.dtype in (torch.bfloat16, torch.float16)
             if len(state) == 0:
                 state["step"] = 0
                 state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
                 state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                if use_master:
+                    state["master_param"] = p.detach().float().clone()
+            elif use_master and "master_param" not in state:
+                state["master_param"] = p.detach().float().clone()
 
             state["step"] += 1
             step_t = state["step"]
             exp_avg = state["exp_avg"]
             exp_avg_sq = state["exp_avg_sq"]
             g_f = grad.float()
-
-            if wd != 0.0:
-                p.mul_(1.0 - lr * wd)
 
             exp_avg.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
             exp_avg_sq.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
@@ -242,4 +274,13 @@ class MuonAdamW(Optimizer):
             step_size = lr / bias_correction1
 
             update = (exp_avg / denom) * step_size
-            p.add_(-update.to(dtype=p.dtype))
+            if use_master:
+                mp = state["master_param"]
+                if wd != 0.0:
+                    mp.mul_(1.0 - lr * wd)
+                mp.add_(-update)
+                p.copy_(mp.to(dtype=p.dtype))
+            else:
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
+                p.add_(-update.to(dtype=p.dtype))

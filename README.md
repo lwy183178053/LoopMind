@@ -78,4 +78,4 @@ python scripts/serve_web.py
 ## 三、配置文件说明
 
 - [configs/default.yaml](configs/default.yaml)：本地 12 GB 显存（RTX 5070）配置（`grad_checkpoint: true`, `B=4 × accum=16`）。
-- [configs/loopmind_325m_cloud.yaml](configs/loopmind_325m_cloud.yaml)：云端 24 GB 显存（RTX 4090 / 4090D）实测调优配置（`grad_checkpoint: true`, `use_compile: false`, `B=12 × accum=5`, 26,000 steps ≈ 1.60B tokens，显存峰值 ~17 GB）。
+- [configs/loopmind_325m_cloud.yaml](configs/loopmind_325m_cloud.yaml)：云端 24 GB 显存（RTX 4090 / 4090D）极速调优配置（Core 免重算 + 仅 Coda 检查点 + 全循环 `torch.compile` + 原生 BF16 前向配 FP32 优化器主权重，`B=6 × accum=10`, 16,000 steps ≈ 1.0B tokens，峰值显存 ~18-19 GB，实测 ~15.3K tok/s，约 18~19 小时跑完）。

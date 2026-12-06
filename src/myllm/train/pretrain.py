@@ -64,8 +64,15 @@ class PretrainTrainer:
         self.phase_a_steps = int(round(self.schedule_total_steps * float(self.tcfg.pretrain_phase_a_ratio)))
         self.decay_start_steps = int(round(self.schedule_total_steps * float(self.tcfg.pretrain_decay_start_ratio)))
 
-        # Keep FP32 master weights when AMP is active so small-LR updates never round to zero in BF16
-        master_dtype = torch.float32 if self.use_amp else self.dtype
+        # When `use_bf16_weights=True` on CUDA BF16, keep model weights natively in BF16 (eliminating
+        # per-layer AMP weight casting) while `MuonAdamW` maintains exact FP32 master copies internally.
+        use_native_bf16 = (
+            self.use_amp
+            and self.dtype == torch.bfloat16
+            and bool(getattr(self.tcfg, "use_bf16_weights", False))
+        )
+        master_dtype = torch.bfloat16 if use_native_bf16 else (torch.float32 if self.use_amp else self.dtype)
+        self.use_amp = self.use_amp and (not use_native_bf16)
         self._raw_model = MyLLMLoopMoE(self.mcfg).to(device=self.device, dtype=master_dtype)
         if self.mcfg.tie_word_embeddings:
             self._raw_model.tie_weights()

@@ -98,8 +98,12 @@ def test_config_and_peft_compat(tmp_path: Path) -> None:
     assert reloaded.to_dict() == cfg.to_dict()
 
     cloud_cfg = load_config("configs/loopmind_325m_cloud.yaml")
-    assert cloud_cfg.model.grad_checkpoint is True
-    assert cloud_cfg.train.pretrain_micro_batch_size == 12
+    assert cloud_cfg.model.grad_checkpoint is False
+    assert cloud_cfg.model.coda_grad_checkpoint is True
+    assert cloud_cfg.train.use_compile is True
+    assert cloud_cfg.train.use_bf16_weights is True
+    assert cloud_cfg.train.pretrain_micro_batch_size == 6
+    assert cloud_cfg.train.pretrain_total_steps == 16000
 
 
 def test_cleaners_dedup_lang_and_split() -> None:

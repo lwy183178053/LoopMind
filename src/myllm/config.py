@@ -50,6 +50,7 @@ class ModelConfig:
     residual_mode: str = "attnres"
     use_mtp: bool = False
     grad_checkpoint: bool = True
+    coda_grad_checkpoint: bool = False
     # MoE balancing hyperparameters
     moe_bias_gamma: float = 0.001
     moe_aux_loss_weight: float = 1e-4
@@ -118,6 +119,7 @@ class TrainConfig:
     dtype: str = "bfloat16"
     device: str = "cuda"
     use_compile: bool = False
+    use_bf16_weights: bool = False
     checkpoints_dir: str = "checkpoints"
     logs_dir: str = "logs"
     keep_last_checkpoints: int = 2

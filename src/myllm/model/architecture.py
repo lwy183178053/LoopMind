@@ -207,16 +207,42 @@ class MyLLMLoopMoE(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attn_mask: Optional[torch.Tensor],
+        chunk_tokens: int = 2048,
     ) -> torch.Tensor:
-        logits = self._run_coda_logits(hidden, cos, sin, attn_mask)
-        bsz, seq_len, vocab = logits.shape
-        ce = F.cross_entropy(
-            logits.view(-1, vocab).float(),
-            labels.view(-1),
-            reduction="none",
-            ignore_index=-100,
-        )
-        return ce.view(bsz, seq_len)
+        x = hidden
+        for block in self.coda:
+            x, _ = block(x, cos, sin, attn_mask=attn_mask)
+        x = self.final_norm(x)
+        bsz, seq_len, dim = x.shape
+        n_tok = bsz * seq_len
+        w = self.lm_head.weight
+        if w.dtype != x.dtype:
+            w = w.to(x.dtype)
+        if n_tok <= chunk_tokens:
+            logits = F.linear(x, w)
+            ce = F.cross_entropy(
+                logits.view(-1, logits.shape[-1]).float(),
+                labels.view(-1),
+                reduction="none",
+                ignore_index=-100,
+            )
+            return ce.view(bsz, seq_len)
+
+        x_flat = x.reshape(n_tok, dim)
+        lbl_flat = labels.reshape(n_tok)
+        ce_chunks: List[torch.Tensor] = []
+        for start in range(0, n_tok, chunk_tokens):
+            end = min(start + chunk_tokens, n_tok)
+            logits_c = F.linear(x_flat[start:end], w)
+            ce_chunks.append(
+                F.cross_entropy(
+                    logits_c.float(),
+                    lbl_flat[start:end],
+                    reduction="none",
+                    ignore_index=-100,
+                )
+            )
+        return torch.cat(ce_chunks, dim=0).view(bsz, seq_len)
 
     def _coda_logprob_tail(
         self,
@@ -405,13 +431,17 @@ class MyLLMLoopMoE(nn.Module):
             mem_features=mem_features,
         )
 
-        use_ckpt = self.training and self.config.grad_checkpoint and torch.is_grad_enabled()
+        use_coda_ckpt = (
+            self.training
+            and torch.is_grad_enabled()
+            and (self.config.grad_checkpoint or bool(getattr(self.config, "coda_grad_checkpoint", False)))
+        )
 
         per_loop_ce: Optional[torch.Tensor] = None
         ce_loss: Optional[torch.Tensor] = None
         if labels is not None:
             def _run_coda_ce_ckpt(h_r: torch.Tensor) -> torch.Tensor:
-                if use_ckpt:
+                if use_coda_ckpt:
                     def _tail(
                         h_in: torch.Tensor,
                         lbl: torch.Tensor,
@@ -590,10 +620,14 @@ class MyLLMLoopMoE(nn.Module):
             mem_features=mem_features,
         )
 
-        use_ckpt = self.training and self.config.grad_checkpoint and torch.is_grad_enabled()
+        use_coda_ckpt = (
+            self.training
+            and torch.is_grad_enabled()
+            and (self.config.grad_checkpoint or bool(getattr(self.config, "coda_grad_checkpoint", False)))
+        )
         tok_lp_list: List[torch.Tensor] = []
         for r in range(self.config.n_loops):
-            if use_ckpt:
+            if use_coda_ckpt:
                 def _lp_tail(
                     h_r: torch.Tensor,
                     lbl: torch.Tensor,
@@ -636,6 +670,7 @@ class MyLLMLoopMoE(nn.Module):
         }
         return seq_logprobs, valid_token_counts, aux_stats
 
+    @torch.compiler.disable
     def forward_inference(
         self,
         input_ids: torch.Tensor,

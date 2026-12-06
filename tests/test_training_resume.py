@@ -231,6 +231,24 @@ def test_muon_adamw_disjoint_partition_and_newton_schulz():
     sd = opt.state_dict()
     opt.load_state_dict(sd)
 
+    # Verify BF16 model weights + FP32 master_param inside MuonAdamW preserve small-LR precision & reload as FP32
+    model_bf16 = MyLLMLoopMoE(cfg).to(dtype=torch.bfloat16)
+    opt_bf16 = MuonAdamW(model_bf16, muon_lr=1e-4, adamw_lr=1e-4, weight_decay=0.0)
+    x_bf = torch.randint(0, cfg.vocab_size, (2, 12))
+    loss_bf = model_bf16(x_bf, labels=x_bf).loss
+    loss_bf.backward()
+    opt_bf16.step()
+    for p, st in opt_bf16.state.items():
+        assert st["master_param"].dtype == torch.float32
+    sd_bf = opt_bf16.state_dict()
+    opt_bf16_reload = MuonAdamW(model_bf16, muon_lr=1e-4, adamw_lr=1e-4, weight_decay=0.0)
+    opt_bf16_reload.load_state_dict(sd_bf)
+    for p, st in opt_bf16_reload.state.items():
+        assert st["master_param"].dtype == torch.float32
+        for k in ("momentum_buffer", "exp_avg", "exp_avg_sq"):
+            if k in st:
+                assert st[k].dtype == torch.float32
+
 
 def test_wsd_scheduler_phases_and_state_dict():
     cfg = _small_app_config(Path(".")).model

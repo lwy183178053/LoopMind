@@ -654,3 +654,12 @@ def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
     out_gc.loss.backward()
     assert model_gc.core.exit_gate.exit_mem_proj.weight.grad is not None
     assert torch.isfinite(model_gc.core.exit_gate.exit_mem_proj.weight.grad).all()
+
+    # 5. Chunked _coda_ce_tail exact numerical parity vs unchunked CE
+    model.eval()
+    with torch.no_grad():
+        cos_c, sin_c = model.rotary_emb(model.tok_embeddings.weight, seq_len=16)
+        h_c = torch.randn(2, 16, cfg.d_model)
+        ce_full = model._coda_ce_tail(h_c, lbl, cos_c, sin_c, None, chunk_tokens=1024)
+        ce_chunked = model._coda_ce_tail(h_c, lbl, cos_c, sin_c, None, chunk_tokens=7)
+        torch.testing.assert_close(ce_full, ce_chunked, atol=1e-5, rtol=1e-5)

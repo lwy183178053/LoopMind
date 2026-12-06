@@ -67,29 +67,15 @@ class FineGrainedMoE(nn.Module):
             out = out + expert(x_flat)
         return out
 
-    def _dispatch_routed_sparse(
+    @torch.compiler.disable
+    def _dispatch_routed_loop(
         self,
-        x_flat: torch.Tensor,
-        topk_idx: torch.Tensor,
-        weights: torch.Tensor,
+        sorted_x: torch.Tensor,
+        sorted_tok_idx: torch.Tensor,
+        sorted_weights: torch.Tensor,
         counts_all: torch.Tensor,
+        x_flat: torch.Tensor,
     ) -> torch.Tensor:
-        """Sparse Top-K expert dispatch (only runs selected 2/8 experts per token)."""
-        n_tokens = x_flat.shape[0]
-        flat_tok_idx = (
-            torch.arange(n_tokens, device=x_flat.device)
-            .unsqueeze(1)
-            .expand(n_tokens, self.top_k)
-            .reshape(-1)
-        )
-        flat_exp_idx = topk_idx.reshape(-1)
-        flat_weights = weights.reshape(-1).to(x_flat.dtype)
-
-        order = torch.argsort(flat_exp_idx, stable=True)
-        sorted_tok_idx = flat_tok_idx[order]
-        sorted_weights = flat_weights[order].unsqueeze(-1)
-        sorted_x = x_flat[sorted_tok_idx]
-
         counts_list = counts_all.tolist()
         routed_out = torch.zeros_like(x_flat)
         offset = 0
@@ -104,6 +90,26 @@ class FineGrainedMoE(nn.Module):
                 )
                 offset += count
         return routed_out
+
+    def _dispatch_routed_sparse(
+        self,
+        x_flat: torch.Tensor,
+        topk_idx: torch.Tensor,
+        weights: torch.Tensor,
+        counts_all: torch.Tensor,
+    ) -> torch.Tensor:
+        """Sparse Top-K expert dispatch (only runs selected 2/8 experts per token)."""
+        flat_exp_idx = topk_idx.reshape(-1)
+        flat_weights = weights.reshape(-1).to(x_flat.dtype)
+
+        order = torch.argsort(flat_exp_idx)
+        sorted_tok_idx = order // self.top_k
+        sorted_weights = flat_weights[order].unsqueeze(-1)
+        sorted_x = x_flat[sorted_tok_idx]
+
+        return self._dispatch_routed_loop(
+            sorted_x, sorted_tok_idx, sorted_weights, counts_all, x_flat
+        )
 
     def _dispatch_routed_small_decode(
         self,
@@ -167,8 +173,10 @@ class FineGrainedMoE(nn.Module):
             valid_n = mask_flat.sum().clamp_min(1.0)
             mask_col = mask_flat.unsqueeze(-1)
             P_e = (p_norm * mask_col).sum(dim=0) / valid_n
-            one_hot_exp = F.one_hot(topk_idx, num_classes=self.n_routed_experts).float()
-            counts_valid = (one_hot_exp.sum(dim=1) * mask_col).sum(dim=0)
+            flat_mask = mask_flat.unsqueeze(1).expand(-1, self.top_k).reshape(-1)
+            counts_valid = torch.bincount(
+                flat_exp_idx, weights=flat_mask, minlength=self.n_routed_experts
+            ).float()
             z_loss = (tok_lse_sq * mask_flat).sum() / valid_n
             entropy = ((tok_entropy * mask_flat).sum() / valid_n).detach()
         else:
