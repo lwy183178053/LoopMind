@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LoopMind · 灵环极简对话</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Collapsible Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="对话历史与模型管理">
+      <div class="sidebar-top">
+        <div class="brand-group" id="brand-home" title="回到新对话">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+              <circle cx="11.5" cy="14" r="6.5" stroke="#4d6bfe" stroke-width="2.5" />
+              <circle cx="16.5" cy="14" r="6.5" stroke="#4d6bfe" stroke-width="2.5" stroke-opacity="0.45" />
+              <circle cx="14" cy="14" r="2.1" fill="#4d6bfe" />
+            </svg>
+          </span>
+          <span class="brand-name">LoopMind</span>
+        </div>
+        <div class="sidebar-top-actions">
+          <button id="btn-search-toggle" class="icon-btn" type="button" title="搜索历史对话" aria-label="搜索历史对话">
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="9" cy="9" r="5.5" />
+              <path d="M13.5 13.5L17 17" />
+            </svg>
+          </button>
+          <button id="btn-sidebar-collapse" class="icon-btn" type="button" title="收起侧边栏" aria-label="收起侧边栏">
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" />
+              <path d="M7.5 3.5V16.5" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-new-wrap">
+        <button id="btn-new-chat" class="btn-new-chat" type="button">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10" cy="10" r="7.5" />
+            <path d="M10 6.8V13.2M6.8 10H13.2" />
+          </svg>
+          <span>开启新对话</span>
+        </button>
+      </div>
+
+      <div id="sidebar-search-wrap" class="sidebar-search-wrap hidden">
+        <input id="sidebar-search-input" class="sidebar-search-input" type="search" placeholder="搜索对话标题..." autocomplete="off" />
+      </div>
+
+      <nav id="history-list" class="history-list" aria-label="历史对话列表"></nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-sidebar-model" class="sidebar-model-btn" type="button" title="切换或卸载本地模型权重">
+          <span class="sidebar-model-avatar" id="sidebar-model-dot" aria-hidden="true"></span>
+          <span class="sidebar-model-meta">
+            <span class="sidebar-model-label" id="sidebar-model-label">未加载权重</span>
+            <span class="sidebar-model-sub" id="sidebar-model-sub">点击选择本地 Checkpoint</span>
+          </span>
+          <svg class="sidebar-model-more" viewBox="0 0 20 20" width="16" height="16" fill="currentColor">
+            <circle cx="5" cy="10" r="1.4" />
+            <circle cx="10" cy="10" r="1.4" />
+            <circle cx="15" cy="10" r="1.4" />
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Chat Workspace -->
+    <main id="main" class="main-area is-empty">
+      <!-- Minimal Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-sidebar-expand" class="icon-btn topbar-expand-btn" type="button" title="展开侧边栏" aria-label="展开侧边栏">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" />
+              <path d="M7.5 3.5V16.5" />
+            </svg>
+          </button>
+          <button id="btn-topbar-new" class="icon-btn topbar-new-btn" type="button" title="开启新对话" aria-label="开启新对话">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 4.5V15.5M4.5 10H15.5" />
+            </svg>
+          </button>
+          <div id="chat-title-bar" class="chat-title-bar"></div>
+        </div>
+
+        <div class="topbar-right">
+          <button id="hdr-model-badge" class="model-pill unloaded" type="button" title="点击选择、加载或卸载模型权重">
+            <span class="model-pill-dot" aria-hidden="true"></span>
+            <span id="hdr-model-text" class="model-pill-text">选择模型权重</span>
+            <span id="hdr-vram-mini" class="model-pill-vram"></span>
+            <svg class="model-pill-chevron" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 6l4 4 4-4" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Scrollable Chat Thread (hidden in empty welcome mode) -->
+      <section id="chat-scroll" class="chat-scroll" aria-live="polite">
+        <div id="chat-messages" class="chat-messages"></div>
+      </section>
+
+      <!-- Center / Docked Composer Stage -->
+      <section class="composer-stage">
+        <!-- Welcome Hero (visible only when chat is empty) -->
+        <div id="welcome-hero" class="welcome-hero">
+          <div class="welcome-title-row">
+            <span class="welcome-logo" aria-hidden="true">
+              <svg viewBox="0 0 36 36" width="32" height="32" fill="none">
+                <circle cx="14.5" cy="18" r="8.5" stroke="#4d6bfe" stroke-width="3" />
+                <circle cx="21.5" cy="18" r="8.5" stroke="#4d6bfe" stroke-width="3" stroke-opacity="0.4" />
+                <circle cx="18" cy="18" r="2.8" fill="#4d6bfe" />
+              </svg>
+            </span>
+            <h1 class="welcome-heading">嗨！今天想聊些什么？</h1>
+          </div>
+        </div>
+
+        <!-- Floating DeepSeek-style Composer Card -->
+        <div class="composer-outer">
+          <!-- Floating Generation Parameters Popover -->
+          <div id="params-popover" class="params-popover hidden" role="dialog" aria-label="生成参数设置">
+            <div class="popover-head">
+              <span class="popover-title">推理与循环参数</span>
+              <button id="btn-close-params" class="icon-btn small" type="button" aria-label="关闭参数面板">×</button>
+            </div>
+
+            <div class="popover-mode-row">
+              <span class="popover-label">输入模式</span>
+              <div class="segmented" role="tablist">
+                <button id="mode-chat-btn" class="seg-btn active" type="button" data-mode="chat">多轮对话</button>
+                <button id="mode-raw-btn" class="seg-btn" type="button" data-mode="raw">底座续写</button>
+              </div>
+            </div>
+
+            <div class="popover-field">
+              <div class="popover-field-head">
+                <label for="param-threshold" class="popover-label">Early-Exit 早停阈值</label>
+                <span id="val-threshold" class="popover-val">0.80</span>
+              </div>
+              <input id="param-threshold" class="range-input" type="range" min="0.30" max="0.99" step="0.01" value="0.80" />
+              <div class="popover-scale">
+                <span>快速 0.30</span>
+                <span>深度 0.99</span>
+              </div>
+            </div>
+
+            <div class="popover-grid">
+              <label class="popover-num-field">
+                <span>Max Tokens</span>
+                <input id="param-max-tokens" type="number" min="8" max="512" step="8" value="256" />
+              </label>
+              <label class="popover-num-field">
+                <span>Temperature</span>
+                <input id="param-temp" type="number" min="0" max="2" step="0.05" value="0.7" />
+              </label>
+              <label class="popover-num-field">
+                <span>Top-P</span>
+                <input id="param-top-p" type="number" min="0.05" max="1" step="0.05" value="0.9" />
+              </label>
+              <label class="popover-num-field">
+                <span>Rep Penalty</span>
+                <input id="param-rep-penalty" type="number" min="1" max="2" step="0.05" value="1.1" />
+              </label>
+            </div>
+
+            <div class="popover-field">
+              <label for="param-system-prompt" class="popover-label">System Prompt（可选）</label>
+              <textarea id="param-system-prompt" class="popover-textarea" rows="1" placeholder="留空则使用默认对话格式"></textarea>
+            </div>
+          </div>
+
+          <div id="composer-card" class="composer-card">
+            <textarea
+              id="chat-input"
+              class="composer-textarea"
+              rows="2"
+              placeholder="给 LoopMind 发送消息"
+              aria-label="输入消息"
+            ></textarea>
+
+            <div class="composer-toolbar">
+              <div class="composer-pills">
+                <button id="btn-deep-think" class="toggle-pill active" type="button" title="高早停阈值，触发更深循环思考">
+                  <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="9" cy="9" r="6.5" />
+                    <path d="M9 5.5V9L11.5 10.5" />
+                  </svg>
+                  <span>深度思考</span>
+                </button>
+                <button id="btn-loop-badges" class="toggle-pill" type="button" title="按 Token 显示 1~4 轮循环早停深度">
+                  <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M13.5 6.5A5 5 0 0 0 4.8 5.2" />
+                    <path d="M4.5 11.5A5 5 0 0 0 13.2 12.8" />
+                    <path d="M13.5 3.8V6.7H10.6" />
+                    <path d="M4.5 14.2V11.3H7.4" />
+                  </svg>
+                  <span>循环深度</span>
+                </button>
+                <button id="btn-params-popover" class="toggle-pill" type="button" title="展开推理参数与续写模式">
+                  <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 5.5H15M3 12.5H15" />
+                    <circle cx="6.5" cy="5.5" r="1.8" fill="currentColor" />
+                    <circle cx="11.5" cy="12.5" r="1.8" fill="currentColor" />
+                  </svg>
+                  <span>参数</span>
+                </button>
+              </div>
+
+              <div class="composer-right-actions">
+                <span id="mode-indicator" class="mode-indicator hidden">底座续写</span>
+                <button id="btn-send" class="btn-send" type="button" title="发送 (Enter)" aria-label="发送消息" disabled>
+                  <svg class="icon-send-arrow" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 15V5M5.5 9.5L10 5L14.5 9.5" />
+                  </svg>
+                  <span class="send-spinner hidden" aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="composer-footnote">
+            <button id="btn-welcome-pick-model" class="footnote-model-cta" type="button">
+              当前未加载模型权重 · 点击快速加载本地 Checkpoint
+            </button>
+            <span id="footnote-hint" class="footnote-hint hidden">内容由本地自研循环 MoE 模型 LoopMind（灵环）生成，按 Enter 发送、Shift + Enter 换行</span>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Model & Checkpoint Picker Modal -->
+  <div id="model-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-title" class="modal-title">本地模型与权重管理</h2>
+          <p class="modal-subtitle">按需加载已保存的 Checkpoint 或卸载释放显存</p>
+        </div>
+        <button id="btn-close-modal" class="icon-btn" type="button" aria-label="关闭窗口">×</button>
+      </div>
+
+      <!-- Loaded Model & VRAM Status Banner -->
+      <div class="modal-status-box">
+        <div class="modal-status-row">
+          <div class="modal-status-info">
+            <div class="modal-status-title-row">
+              <span id="modal-status-dot" class="status-dot unloaded"></span>
+              <span id="modal-loaded-name" class="modal-loaded-name">尚未加载模型</span>
+            </div>
+            <div id="modal-vram-text" class="modal-vram-text">正在检测 GPU 显存...</div>
+          </div>
+          <button id="btn-unload-model" class="btn-unload" type="button" disabled>卸载释放显存</button>
+        </div>
+        <div class="vram-track" aria-hidden="true">
+          <div id="modal-vram-bar" class="vram-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <!-- Filter & Device Bar -->
+      <div class="modal-controls">
+        <div class="stage-filter-group" id="stage-filter-group">
+          <button class="filter-chip active" type="button" data-stage="all">全部</button>
+          <button class="filter-chip" type="button" data-stage="stage3">Stage 3</button>
+          <button class="filter-chip" type="button" data-stage="stage2">Stage 2</button>
+          <button class="filter-chip" type="button" data-stage="stage1">Stage 1</button>
+        </div>
+        <div class="modal-controls-right">
+          <select id="ckpt-device" class="device-select" aria-label="推理设备">
+            <option value="cuda">CUDA (BF16)</option>
+            <option value="cpu">CPU (FP32)</option>
+          </select>
+          <button id="btn-refresh-ckpts" class="btn-subtle" type="button" title="刷新本地权重列表">刷新</button>
+        </div>
+      </div>
+
+      <!-- Checkpoint List -->
+      <div id="ckpt-list" class="ckpt-list">
+        <div class="ckpt-empty">正在扫描本地 checkpoints 目录...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Subtle Floating Toast -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

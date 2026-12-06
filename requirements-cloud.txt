@@ -1,0 +1,14 @@
+# Cloud dependencies for pre-installed CUDA PyTorch images (e.g. AutoDL Linux).
+# Deliberately omits `torch` so pip will NOT overwrite the image's CUDA PyTorch build.
+tokenizers>=0.20.0
+safetensors>=0.4.0
+peft>=0.14.0
+modelscope>=1.20.0
+pyyaml>=6.0
+numpy>=1.26.0
+pyarrow>=15.0.0
+requests>=2.31.0
+tqdm>=4.66.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.0.0

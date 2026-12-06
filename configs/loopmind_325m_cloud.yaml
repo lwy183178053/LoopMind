@@ -1,0 +1,183 @@
+# LoopMind-325M (灵环) — Cloud Linux RTX 4090 (24 GB) Benchmarked Preset
+# Uses grad_checkpoint=true + B=12 x accum=5 (~61.4K tok/step, ~17 GB peak VRAM, ~9.3K tok/s on 4090).
+# 26,000 steps ≈ 1.60B tokens (~1.09 epochs over clean 1.465B corpus); Phase A 0..70%, Phase B 70..100% (WSD decay 85..100%).
+
+model:
+  model_name: LoopMind-325M
+  vocab_size: 32832
+  d_model: 1024
+  max_seq_len: 1024
+  n_q_heads: 16
+  n_kv_heads: 4
+  head_dim: 64
+  rope_theta: 50000.0
+  n_prelude: 2
+  n_coda: 2
+  n_core_layers: 6
+  n_loops: 4
+  early_exit_threshold: 0.8
+  loop_kv_mode: reuse_loop0
+  d_ff_dense: 2816
+  n_shared_experts: 1
+  n_routed_experts: 8
+  top_k: 2
+  d_ff_expert: 1280
+  engram_buckets: 65536
+  engram_dim: 128
+  engram_conv_kernel: 4
+  rms_norm_eps: 1.0e-06
+  tie_word_embeddings: true
+  use_engram: true
+  use_moe: true
+  use_early_exit: true
+  early_exit_beta: 0.02
+  phase_a_aux_exit_weight: 0.15
+  phase_a_kl_scale: 0.10
+  use_memory_guided_halting: true
+  mgah_fast_prior:
+    - 0.65
+    - 0.23
+    - 0.08
+    - 0.04
+  mgah_deep_prior:
+    - 0.15
+    - 0.20
+    - 0.30
+    - 0.35
+  mgah_ema_momentum: 0.02
+  loop_independent_norm: true
+  loop_independent_router: true
+  loop_gated_update: true
+  residual_mode: attnres
+  use_mtp: false
+  grad_checkpoint: true
+  moe_bias_gamma: 0.001
+  moe_aux_loss_weight: 0.0001
+  moe_z_loss_weight: 0.0001
+  pad_token_id: 0
+  bos_token_id: 1
+  eos_token_id: 2
+  im_start_token_id: 3
+  im_end_token_id: 4
+  unk_token_id: 5
+  think_start_token_id: 6
+  think_end_token_id: 7
+
+data:
+  raw_dir: data/raw
+  cleaned_dir: data/cleaned
+  tokenizer_dir: data/tokenizer
+  processed_dir: data/processed
+  vocab_size: 32832
+  min_frequency: 2
+  max_seq_len: 1024
+  min_doc_chars: 80
+  cjk_ratio_threshold: 0.15
+  val_ratio: 0.02
+  zh_en_balance_ratio: 0.85
+  tokenizer_sample_docs: 80000
+  download_workers: 12
+  download_timeout: 45
+  download_retries: 5
+  fineweb_zh_shards: 240
+  download_batch_shards: 24
+  cleanup_intermediate_data: true
+  include_cosmopedia_openstax: true
+  include_cosmopedia_wikihow: true
+  include_wikitext: false
+  include_hh_rlhf_cn: false
+  infinity_instruct_max_samples: 80000
+  sft_max_seq_len: 1024
+  dpo_max_seq_len: 1024
+  replay_ratio: 0.1
+  filter_identity_and_refusals: true
+  enable_near_dedup: true
+  max_repetition_ratio: 0.25
+  include_loopmind_identity: true
+  identity_repeat_count: 3
+  model_brand_name: LoopMind
+  model_brand_zh: 灵环
+  seed: 42
+
+train:
+  seed: 42
+  dtype: bfloat16
+  device: cuda
+  use_compile: false
+  checkpoints_dir: checkpoints
+  logs_dir: logs
+  keep_last_checkpoints: 2
+  pretrain_micro_batch_size: 12
+  pretrain_grad_accum_steps: 5
+  pretrain_total_steps: 26000
+  pretrain_warmup_steps: 500
+  pretrain_phase_a_ratio: 0.70
+  pretrain_decay_start_ratio: 0.85
+  pretrain_save_stable_snapshot: true
+  pretrain_muon_lr: 0.003
+  pretrain_adamw_lr: 0.0006
+  pretrain_weight_decay: 0.01
+  pretrain_min_lr_ratio: 0.05
+  pretrain_grad_clip: 1.0
+  pretrain_eval_interval: 500
+  pretrain_save_interval: 1000
+  pretrain_log_interval: 20
+  pretrain_probe_interval: 2000
+  phase_b_prior:
+    - 0.45
+    - 0.27
+    - 0.16
+    - 0.12
+  sft_micro_batch_size: 8
+  sft_grad_accum_steps: 4
+  sft_total_steps: 3500
+  sft_warmup_steps: 150
+  sft_lr: 0.0002
+  sft_weight_decay: 0.01
+  sft_min_lr_ratio: 0.05
+  sft_grad_clip: 1.0
+  sft_replay_ratio: 0.1
+  sft_eval_interval: 250
+  sft_save_interval: 500
+  sft_log_interval: 20
+  dpo_micro_batch_size: 4
+  dpo_grad_accum_steps: 4
+  dpo_total_steps: 600
+  dpo_warmup_steps: 40
+  dpo_lr: 0.00002
+  dpo_weight_decay: 0.01
+  dpo_min_lr_ratio: 0.1
+  dpo_grad_clip: 1.0
+  dpo_beta: 0.1
+  use_simpo: false
+  simpo_gamma: 0.5
+  dpo_eval_interval: 100
+  dpo_save_interval: 200
+  dpo_log_interval: 10
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  lora_target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+  lora_exclude_modules: ".*routed_experts.*"
+  probe_prompts:
+    - 请解释什么是机器学习中的注意力机制。
+    - 写一个Python函数判断一个正整数是否为质数。
+    - Explain why the sky appears blue in simple terms.
+
+serve:
+  host: 0.0.0.0
+  port: 8000
+  web_dir: web
+  default_device: cuda
+  default_early_exit_threshold: 0.8
+  default_max_new_tokens: 256
+  default_temperature: 0.7
+  default_top_p: 0.9
+  default_repetition_penalty: 1.1

@@ -1,0 +1,526 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import random
+import threading
+import time
+from typing import Dict, List
+
+import numpy as np
+import pytest
+import torch
+from torch.utils.data import Dataset
+
+from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig
+from myllm.data.dpo_dataset import DPODataset
+from myllm.data.pretrain_pack import PretrainDataset, pack_pretrain_corpus
+from myllm.data.sft_dataset import SFTDataset, SFTReplayDataset
+from myllm.data.tokenizer import BilingualTokenizer, train_bilingual_tokenizer
+from myllm.model import MyLLMLoopMoE
+from myllm.train import (
+    CheckpointManager,
+    DPOTrainer,
+    MuonAdamW,
+    PretrainTrainer,
+    SFTTrainer,
+    TrainingController,
+    WSDScheduler,
+    load_loop_controls,
+    partition_parameters,
+    unwrap_model,
+    zeropower_via_newtonschulz5,
+)
+
+
+def _small_app_config(tmp_path: Path, **train_overrides) -> AppConfig:
+    mcfg = ModelConfig(
+        vocab_size=256,
+        d_model=64,
+        max_seq_len=32,
+        n_q_heads=4,
+        n_kv_heads=2,
+        head_dim=16,
+        n_prelude=2,
+        n_coda=2,
+        n_core_layers=2,
+        n_loops=4,
+        d_ff_dense=128,
+        n_shared_experts=1,
+        n_routed_experts=8,
+        top_k=2,
+        d_ff_expert=64,
+        engram_buckets=128,
+        engram_dim=16,
+        engram_conv_kernel=4,
+        grad_checkpoint=False,
+    )
+    dcfg = DataConfig(
+        raw_dir=str(tmp_path / "raw"),
+        cleaned_dir=str(tmp_path / "cleaned"),
+        tokenizer_dir=str(tmp_path / "tokenizer"),
+        processed_dir=str(tmp_path / "processed"),
+        vocab_size=256,
+        max_seq_len=32,
+        sft_max_seq_len=32,
+        dpo_max_seq_len=32,
+    )
+    t_defaults = dict(
+        seed=123,
+        dtype="float32",
+        device="cpu",
+        checkpoints_dir=str(tmp_path / "checkpoints"),
+        logs_dir=str(tmp_path / "logs"),
+        pretrain_micro_batch_size=2,
+        pretrain_grad_accum_steps=2,
+        pretrain_total_steps=6,
+        pretrain_warmup_steps=2,
+        pretrain_phase_a_ratio=0.75,
+        pretrain_eval_interval=3,
+        pretrain_save_interval=3,
+        pretrain_log_interval=1,
+        pretrain_probe_interval=100,
+        sft_micro_batch_size=2,
+        sft_grad_accum_steps=2,
+        sft_total_steps=4,
+        sft_warmup_steps=1,
+        sft_eval_interval=2,
+        sft_save_interval=2,
+        sft_replay_ratio=0.10,
+        dpo_micro_batch_size=2,
+        dpo_grad_accum_steps=2,
+        dpo_total_steps=4,
+        dpo_warmup_steps=1,
+        dpo_eval_interval=2,
+        dpo_save_interval=2,
+        lora_r=4,
+        lora_alpha=8,
+        lora_dropout=0.0,
+    )
+    t_defaults.update(train_overrides)
+    return AppConfig(
+        model=mcfg,
+        data=dcfg,
+        train=TrainConfig(**t_defaults),
+        serve=ServeConfig(),
+    )
+
+
+class _SyntheticPretrainDataset(Dataset):
+    def __init__(self, n_samples: int = 24, seq_len: int = 16, vocab_size: int = 256, seed: int = 7) -> None:
+        g = torch.Generator().manual_seed(seed)
+        self.tokens = torch.randint(8, vocab_size, (n_samples, seq_len + 1), generator=g)
+        self.doc_ids = torch.zeros((n_samples, seq_len), dtype=torch.long)
+        # Put a doc boundary in the middle of every other sample
+        for i in range(0, n_samples, 2):
+            self.doc_ids[i, seq_len // 2 :] = 1
+
+    def __len__(self) -> int:
+        return self.tokens.shape[0]
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        x = self.tokens[idx, :-1]
+        y = self.tokens[idx, 1:].clone()
+        d = self.doc_ids[idx]
+        d_next = torch.cat([d[1:], d[-1:]])
+        y[d != d_next] = -100
+        return {
+            "input_ids": x,
+            "labels": y,
+            "doc_ids": d,
+            "attention_mask": torch.ones_like(x),
+        }
+
+
+def _make_synthetic_sft_records(n: int = 30, seq_len: int = 16, vocab_size: int = 256) -> List[Dict]:
+    g = torch.Generator().manual_seed(99)
+    recs = []
+    for _ in range(n):
+        inp = torch.randint(8, vocab_size, (seq_len,), generator=g).tolist()
+        lbl = list(inp)
+        for j in range(seq_len // 2):
+            lbl[j] = -100
+        recs.append({"input_ids": inp, "labels": lbl})
+    return recs
+
+
+def _make_synthetic_dpo_records(n: int = 16, seq_len: int = 14, vocab_size: int = 256) -> List[Dict]:
+    g = torch.Generator().manual_seed(77)
+    recs = []
+    for _ in range(n):
+        c_in = torch.randint(8, vocab_size, (seq_len,), generator=g).tolist()
+        r_in = torch.randint(8, vocab_size, (seq_len,), generator=g).tolist()
+        c_lb = [-100] * 5 + c_in[5:]
+        r_lb = [-100] * 5 + r_in[5:]
+        recs.append(
+            {
+                "chosen_input_ids": c_in,
+                "chosen_labels": c_lb,
+                "rejected_input_ids": r_in,
+                "rejected_labels": r_lb,
+            }
+        )
+    return recs
+
+
+def test_muon_adamw_disjoint_partition_and_newton_schulz():
+    cfg = _small_app_config(Path(".")).model
+    model = MyLLMLoopMoE(cfg)
+
+    muon_params, adamw_params = partition_parameters(model)
+    unique_trainable = []
+    seen = set()
+    for p in model.parameters():
+        if p.requires_grad and id(p) not in seen:
+            seen.add(id(p))
+            unique_trainable.append(p)
+
+    assert len(muon_params) + len(adamw_params) == len(unique_trainable)
+    assert len({id(p) for p in muon_params} & {id(p) for p in adamw_params}) == 0
+
+    muon_ids = {id(p) for p in muon_params}
+    # Verify excluded components are NEVER in Muon
+    excluded_objs = [
+        model.tok_embeddings.weight,
+        model.lm_head.weight,
+        model.engram.table_2g.weight,
+        model.engram.table_3g.weight,
+        model.engram.W_k.weight,
+        model.engram.W_v.weight,
+        model.engram.conv.weight,
+        model.core.depth_queries,
+        model.core.depth_norm.weight,
+        model.core.exit_gate.exit_norm.weight,
+        model.core.exit_gate.exit_proj.weight,
+        model.core.exit_gate.exit_proj.bias,
+        model.core.gate_a[0][0].weight,
+        model.core.gate_m[0][0].weight,
+        model.core.layers[0].moe.routers[0].weight,
+        model.final_norm.weight,
+    ]
+    for p in excluded_objs:
+        assert id(p) not in muon_ids
+
+    # Verify hidden 2D matrices ARE in Muon
+    assert id(model.prelude[0].attn.q_proj.weight) in muon_ids
+    assert id(model.core.layers[0].moe.shared_expert.gate_proj.weight) in muon_ids
+    assert id(model.core.layers[0].moe.routed_experts[0].up_proj.weight) in muon_ids
+    assert id(model.coda[0].ffn.down_proj.weight) in muon_ids
+
+    # Newton-Schulz stability across aspect ratios & tiny norms
+    for shape in [(32, 32), (64, 16), (16, 64)]:
+        g = torch.randn(shape)
+        out = zeropower_via_newtonschulz5(g, steps=5)
+        assert out.shape == shape
+        assert torch.isfinite(out).all()
+
+    tiny = torch.full((16, 32), 1e-12)
+    out_tiny = zeropower_via_newtonschulz5(tiny, steps=5)
+    assert torch.isfinite(out_tiny).all()
+
+    # Optimizer step + state_dict roundtrip
+    opt = MuonAdamW(model, muon_lr=3e-3, adamw_lr=6e-4, weight_decay=0.01)
+    assert opt.muon_count == len(muon_params)
+    assert opt.adamw_count == len(adamw_params)
+
+    x = torch.randint(0, cfg.vocab_size, (2, 12))
+    loss = model(x, labels=x).loss
+    loss.backward()
+    opt.step()
+    sd = opt.state_dict()
+    opt.load_state_dict(sd)
+
+
+def test_wsd_scheduler_phases_and_state_dict():
+    cfg = _small_app_config(Path(".")).model
+    model = MyLLMLoopMoE(cfg)
+    opt = MuonAdamW(model, muon_lr=3e-3, adamw_lr=6e-4)
+
+    sched = WSDScheduler(
+        opt,
+        total_steps=100,
+        warmup_steps=10,
+        decay_start_step=75,
+        min_lr_ratio=0.1,
+    )
+    # Step 0 starts at 1/10 of base LR
+    lr0 = sched.get_last_lr()
+    assert lr0[0] == pytest.approx(3e-3 * 0.1, rel=1e-5)
+    assert lr0[1] == pytest.approx(6e-4 * 0.1, rel=1e-5)
+
+    # Stable phase
+    lrs_20 = sched.step(20)
+    assert lrs_20[0] == pytest.approx(3e-3, rel=1e-5)
+    assert lrs_20[1] == pytest.approx(6e-4, rel=1e-5)
+
+    lrs_74 = sched.step(74)
+    assert lrs_74[0] == pytest.approx(3e-3, rel=1e-5)
+
+    # Cosine decay midpoint & end
+    lrs_87 = sched.step(87)
+    assert 3e-3 * 0.1 < lrs_87[0] < 3e-3
+
+    saved = sched.state_dict()
+    sched2 = WSDScheduler(opt, total_steps=100, warmup_steps=10, decay_start_step=75, min_lr_ratio=0.1)
+    sched2.load_state_dict(saved)
+    assert sched2.get_last_lr() == pytest.approx(lrs_87, rel=1e-6)
+
+    lrs_100 = sched.step(100)
+    assert lrs_100[0] == pytest.approx(3e-3 * 0.1, rel=1e-5)
+    assert lrs_100[1] == pytest.approx(6e-4 * 0.1, rel=1e-5)
+
+
+def test_atomic_checkpoint_and_bit_exact_stage1_resume(tmp_path: Path):
+    run1_dir = tmp_path / "run_uninterrupted"
+    run2_dir = tmp_path / "run_resumed"
+
+    ds_train = _SyntheticPretrainDataset(n_samples=24, seq_len=16, seed=10)
+    ds_val = _SyntheticPretrainDataset(n_samples=6, seq_len=16, seed=11)
+
+    # 1) Uninterrupted 4-step run
+    cfg1 = _small_app_config(
+        run1_dir,
+        pretrain_total_steps=4,
+        pretrain_warmup_steps=1,
+        pretrain_phase_a_ratio=0.75,  # phase_a_steps=3 -> steps 0,1,2 Phase A; step 3 Phase B
+        pretrain_save_interval=2,
+        pretrain_eval_interval=2,
+    )
+    trainer1 = PretrainTrainer(cfg1, train_dataset=ds_train, val_dataset=ds_val)
+    res1 = trainer1.train()
+    assert res1["global_step"] == 4
+    assert (run1_dir / "checkpoints/stage1/final/model.safetensors").exists()
+
+    # Verify atomic overwrite on existing step directory leaves no .tmp or .old remnants
+    trainer1.ckpt_mgr.save_checkpoint(
+        model=trainer1.model,
+        optimizer=trainer1.optimizer,
+        scheduler=trainer1.scheduler,
+        global_step=2,
+        epoch=trainer1.epoch,
+        dataset_cursor=trainer1.dataset_cursor,
+        config=cfg1,
+    )
+    remnants = [
+        p.name for p in (run1_dir / "checkpoints/stage1").iterdir()
+        if p.name.endswith((".tmp", ".old"))
+    ]
+    assert remnants == []
+
+    # 2) Run 2 steps, stop, then resume with --resume auto to step 4
+    cfg2 = _small_app_config(
+        run2_dir,
+        pretrain_total_steps=4,
+        pretrain_warmup_steps=1,
+        pretrain_phase_a_ratio=0.75,
+        pretrain_save_interval=2,
+        pretrain_eval_interval=2,
+    )
+    trainer2a = PretrainTrainer(cfg2, max_steps=2, train_dataset=ds_train, val_dataset=ds_val)
+    res2a = trainer2a.train()
+    assert res2a["global_step"] == 2
+
+    trainer2b = PretrainTrainer(cfg2, resume="auto", train_dataset=ds_train, val_dataset=ds_val)
+    assert trainer2b.global_step == 2
+    assert trainer2b.epoch == trainer2a.epoch
+    assert trainer2b.dataset_cursor == trainer2a.dataset_cursor
+    res2b = trainer2b.train()
+    assert res2b["global_step"] == 4
+
+    # Compare bit-exact metrics across step 3 and step 4
+    assert len(trainer1.metrics_history) == 4
+    assert len(trainer2b.metrics_history) == 4
+    for idx in range(4):
+        assert trainer1.metrics_history[idx]["step"] == trainer2b.metrics_history[idx]["step"]
+        assert trainer1.metrics_history[idx]["phase"] == trainer2b.metrics_history[idx]["phase"]
+        assert trainer1.metrics_history[idx]["dataset_cursor"] == trainer2b.metrics_history[idx]["dataset_cursor"]
+        assert trainer1.metrics_history[idx]["loss"] == pytest.approx(
+            trainer2b.metrics_history[idx]["loss"], abs=1e-6, rel=1e-6
+        )
+
+    # Verify Phase A -> Phase B transition happened cleanly at step 3 (0-indexed step 3 -> logged step 4)
+    assert trainer2b.metrics_history[0]["phase"] == "A"
+    assert trainer2b.metrics_history[2]["phase"] == "A"
+    assert trainer2b.metrics_history[3]["phase"] == "B"
+    assert trainer2b.metrics_history[3]["kl_loss"] >= 0.0
+
+    # Compare final weights & MoE load_bias buffers
+    for (n1, p1), (n2, p2) in zip(trainer1.model.named_parameters(), trainer2b.model.named_parameters()):
+        assert n1 == n2
+        torch.testing.assert_close(p1, p2, atol=1e-6, rtol=1e-6)
+    for (b1n, b1), (b2n, b2) in zip(trainer1.model.named_buffers(), trainer2b.model.named_buffers()):
+        assert b1n == b2n
+        if "load_bias" in b1n:
+            torch.testing.assert_close(b1, b2, atol=1e-6, rtol=1e-6)
+            assert b2.dtype == torch.float32
+
+
+def test_in_process_controller_pause_saves_checkpoint_and_resumes(tmp_path: Path):
+    ds_train = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=21)
+    cfg = _small_app_config(
+        tmp_path,
+        pretrain_total_steps=4,
+        pretrain_warmup_steps=1,
+        pretrain_save_interval=10,
+    )
+    ctrl = TrainingController()
+    seen_steps: List[int] = []
+
+    def _on_metric(m: Dict) -> None:
+        seen_steps.append(m["step"])
+        if m["step"] == 1:
+            ctrl.request_pause()
+
+    ctrl.add_listener(_on_metric)
+    trainer = PretrainTrainer(cfg, controller=ctrl, train_dataset=ds_train)
+
+    watcher_error: List[BaseException] = []
+
+    def _resume_later() -> None:
+        try:
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                if ctrl.get_status()["state"] == "paused":
+                    # Verify checkpoint was saved immediately upon pause at step 1
+                    assert (tmp_path / "checkpoints/stage1/step_000001/model.safetensors").exists()
+                    ctrl.request_resume()
+                    return
+                time.sleep(0.02)
+            raise TimeoutError("Timed out waiting for controller to reach paused state")
+        except BaseException as exc:
+            watcher_error.append(exc)
+            ctrl.request_stop()
+
+    t = threading.Thread(target=_resume_later, daemon=True)
+    t.start()
+    summary = trainer.train()
+    t.join(timeout=10.0)
+
+    assert not watcher_error, f"Watcher thread failed: {watcher_error[0]}"
+    assert summary["stopped"] is False
+    assert summary["global_step"] == 4
+    assert seen_steps == [1, 2, 3, 4]
+    assert ctrl.get_status()["state"] == "completed"
+
+
+def test_stage2_sft_replay_masking_and_loop_controls_persistence(tmp_path: Path):
+    # First produce a minimal Stage 1 final checkpoint
+    pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=31)
+    cfg = _small_app_config(
+        tmp_path,
+        pretrain_total_steps=2,
+        pretrain_warmup_steps=1,
+        pretrain_save_interval=2,
+        sft_total_steps=4,
+        sft_warmup_steps=1,
+        sft_save_interval=2,
+        sft_replay_ratio=0.10,
+    )
+    PretrainTrainer(cfg, train_dataset=pre_ds).train()
+    assert (tmp_path / "checkpoints/stage1/final/model.safetensors").exists()
+
+    sft_recs = _make_synthetic_sft_records(n=30, seq_len=16)
+    sft_ds = SFTDataset(sft_recs, max_seq_len=32, pad_to_max_len=False)
+    replay_ds = SFTReplayDataset(sft_ds, pre_ds, replay_ratio=0.10)
+    n_pre = sum(1 for i in range(len(replay_ds)) if replay_ds.is_pretrain_index(i))
+    assert 0.08 <= (n_pre / len(replay_ds)) <= 0.12
+
+    trainer = SFTTrainer(cfg, max_steps=2, train_dataset=replay_ds)
+    # Verify routed_experts are frozen, LoRA + loop controls are trainable
+    trainable_names = [n for n, p in trainer.model.named_parameters() if p.requires_grad]
+    assert any("lora_" in n for n in trainable_names)
+    assert any("depth_queries" in n for n in trainable_names)
+    assert any("exit_proj" in n for n in trainable_names)
+    assert any("routers" in n for n in trainable_names)
+    assert not any("routed_experts" in n for n in trainable_names)
+
+    res1 = trainer.train()
+    assert res1["global_step"] == 2
+    step2_dir = tmp_path / "checkpoints/stage2/step_000002"
+    assert (step2_dir / "adapter/adapter_model.safetensors").exists()
+    assert (step2_dir / "loop_controls.safetensors").exists()
+    assert (step2_dir / "base_ref.json").exists()
+
+    # Perturb loop controls in a fresh model and verify load_loop_controls restores exact tensors
+    saved_dq = unwrap_model(trainer.model).core.depth_queries.detach().clone()
+    saved_bias = unwrap_model(trainer.model).core.layers[0].moe.load_bias.detach().clone()
+
+    trainer_resumed = SFTTrainer(cfg, resume="auto", train_dataset=replay_ds)
+    assert trainer_resumed.global_step == 2
+    torch.testing.assert_close(unwrap_model(trainer_resumed.model).core.depth_queries, saved_dq)
+    torch.testing.assert_close(unwrap_model(trainer_resumed.model).core.layers[0].moe.load_bias, saved_bias)
+
+    res2 = trainer_resumed.train()
+    assert res2["global_step"] == 4
+    assert (tmp_path / "checkpoints/stage2/final/loop_controls.safetensors").exists()
+
+
+def test_stage3_non_destructive_merge_dpo_and_simpo(tmp_path: Path):
+    pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=41)
+    cfg = _small_app_config(
+        tmp_path,
+        pretrain_total_steps=2,
+        pretrain_warmup_steps=1,
+        pretrain_save_interval=2,
+        sft_total_steps=2,
+        sft_warmup_steps=1,
+        sft_save_interval=2,
+        dpo_total_steps=4,
+        dpo_warmup_steps=1,
+        dpo_save_interval=2,
+    )
+    PretrainTrainer(cfg, train_dataset=pre_ds).train()
+
+    s1_weights = tmp_path / "checkpoints/stage1/final/model.safetensors"
+    s1_sha_before = hashlib.sha256(s1_weights.read_bytes()).hexdigest()
+
+    sft_ds = SFTDataset(_make_synthetic_sft_records(n=20, seq_len=16), max_seq_len=32, pad_to_max_len=False)
+    SFTTrainer(cfg, train_dataset=sft_ds).train()
+
+    dpo_ds = DPODataset(_make_synthetic_dpo_records(n=16, seq_len=14), max_seq_len=32)
+
+    # Standard DPO with disable_adapter() + pause/resume
+    dpo_a = DPOTrainer(cfg, max_steps=2, train_dataset=dpo_ds)
+    res_a = dpo_a.train()
+    assert res_a["global_step"] == 2
+
+    # Stage 1 weights on disk must be completely untouched
+    s1_sha_after = hashlib.sha256(s1_weights.read_bytes()).hexdigest()
+    assert s1_sha_before == s1_sha_after
+
+    merged_dir = tmp_path / "checkpoints/stage3/merged_sft_base"
+    assert (merged_dir / "model.safetensors").exists()
+    assert (merged_dir / "moe_biases.pt").exists()
+
+    step2_dpo = tmp_path / "checkpoints/stage3/step_000002"
+    ref_json = json.loads((step2_dpo / "base_ref.json").read_text(encoding="utf-8"))
+    assert Path(ref_json["base_checkpoint"]) == merged_dir
+    assert (step2_dpo / "adapter/adapter_model.safetensors").exists()
+    assert (step2_dpo / "loop_controls.safetensors").exists()
+
+    dpo_b = DPOTrainer(cfg, resume="auto", train_dataset=dpo_ds)
+    assert dpo_b.global_step == 2
+    res_b = dpo_b.train()
+    assert res_b["global_step"] == 4
+    assert (tmp_path / "checkpoints/stage3/final/adapter/adapter_model.safetensors").exists()
+
+    # SimPO mode verification
+    simpo_dir = tmp_path / "simpo_run"
+    cfg_simpo = _small_app_config(
+        simpo_dir,
+        dpo_total_steps=2,
+        dpo_warmup_steps=1,
+        dpo_save_interval=2,
+        use_simpo=True,
+        simpo_gamma=0.5,
+    )
+    simpo_trainer = DPOTrainer(
+        cfg_simpo,
+        stage1_checkpoint=str(tmp_path / "checkpoints/stage1/final"),
+        stage2_checkpoint=str(tmp_path / "checkpoints/stage2/final"),
+        train_dataset=dpo_ds,
+    )
+    simpo_res = simpo_trainer.train()
+    assert simpo_res["global_step"] == 2
+    assert simpo_trainer.metrics_history[-1]["phase"] == "SimPO"

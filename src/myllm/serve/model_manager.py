@@ -1,0 +1,687 @@
+from __future__ import annotations
+
+import gc
+import json
+import re
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+from peft import PeftModel
+from safetensors import safe_open
+from safetensors.torch import load_file as safetensors_load_file
+from safetensors.torch import load_model as safetensors_load_model
+
+from ..config import AppConfig, ModelConfig, _filter_kwargs
+from ..data.tokenizer import BilingualTokenizer
+from ..model.architecture import MyLLMLoopMoE
+
+
+def _dir_size_mb(path: Path) -> float:
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return round(total / (1024.0 * 1024.0), 2)
+
+
+def _read_json(path: Path) -> Optional[Dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _parse_step_from_name(name: str) -> Optional[int]:
+    m = re.match(r"^step_(\d+)$", name)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _resolve_existing_path(raw_path: str | Path, anchor_dir: Path) -> Path:
+    p = Path(raw_path)
+    if p.exists():
+        return p
+    # Try relative to anchor_dir or checkpoints root
+    for base in (anchor_dir, anchor_dir.parent, anchor_dir.parent.parent, Path.cwd()):
+        cand = (base / p).resolve()
+        if cand.exists():
+            return cand
+    return p
+
+
+class ModelManager:
+    """Thread-safe checkpoint browser, model/LoRA loader, VRAM unloader, and inference engine."""
+
+    def __init__(self, config: Optional[AppConfig] = None) -> None:
+        self.config = config or AppConfig()
+        self._lock = threading.RLock()
+        self.model: Optional[torch.nn.Module] = None
+        self.tokenizer: Optional[BilingualTokenizer] = None
+        self.device: Optional[torch.device] = None
+        self.dtype: Optional[torch.dtype] = None
+        self._loaded_info: Optional[Dict[str, Any]] = None
+
+    @staticmethod
+    def get_vram_stats() -> Dict[str, Any]:
+        if not torch.cuda.is_available():
+            return {
+                "cuda_available": False,
+                "device_name": "cpu",
+                "allocated_mb": 0.0,
+                "reserved_mb": 0.0,
+                "free_mb": 0.0,
+                "total_mb": 0.0,
+                "free_gb": 0.0,
+                "total_gb": 0.0,
+            }
+        try:
+            idx = torch.cuda.current_device()
+            props = torch.cuda.get_device_properties(idx)
+            allocated = torch.cuda.memory_allocated(idx) / (1024.0 * 1024.0)
+            reserved = torch.cuda.memory_reserved(idx) / (1024.0 * 1024.0)
+            free_bytes, total_bytes = torch.cuda.mem_get_info(idx)
+            free_mb = free_bytes / (1024.0 * 1024.0)
+            total_mb = total_bytes / (1024.0 * 1024.0)
+            return {
+                "cuda_available": True,
+                "device_name": props.name,
+                "allocated_mb": round(allocated, 2),
+                "reserved_mb": round(reserved, 2),
+                "free_mb": round(free_mb, 2),
+                "total_mb": round(total_mb, 2),
+                "free_gb": round(free_mb / 1024.0, 3),
+                "total_gb": round(total_mb / 1024.0, 3),
+            }
+        except Exception:
+            return {
+                "cuda_available": True,
+                "device_name": "cuda",
+                "allocated_mb": 0.0,
+                "reserved_mb": 0.0,
+                "free_mb": 0.0,
+                "total_mb": 0.0,
+                "free_gb": 0.0,
+                "total_gb": 0.0,
+            }
+
+    def list_checkpoints(
+        self,
+        checkpoints_dir: Optional[str | Path] = None,
+        include_internal: bool = False,
+    ) -> List[Dict[str, Any]]:
+        root = Path(checkpoints_dir or self.config.train.checkpoints_dir)
+        if not root.exists():
+            return []
+
+        items: List[Dict[str, Any]] = []
+        for stage_num in (1, 2, 3):
+            stage_name = f"stage{stage_num}"
+            stage_dir = root / stage_name
+            if not stage_dir.is_dir():
+                continue
+
+            latest_meta = _read_json(stage_dir / "latest.json") or {}
+            latest_path_str = str(latest_meta.get("path", "") or latest_meta.get("checkpoint", ""))
+            latest_step = latest_meta.get("step") or latest_meta.get("global_step")
+
+            for entry in sorted(stage_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                ename = entry.name
+                if ename.endswith(".tmp") or ename.endswith(".old") or ename.startswith("."):
+                    continue
+                is_internal = ename == "merged_sft_base"
+                if is_internal and not include_internal:
+                    continue
+
+                has_model = (entry / "model.safetensors").is_file()
+                has_adapter_sub = (entry / "adapter").is_dir() and (
+                    (entry / "adapter" / "adapter_config.json").is_file()
+                    or (entry / "adapter" / "adapter_model.safetensors").is_file()
+                )
+                has_adapter_root = (entry / "adapter_config.json").is_file()
+                has_lora = has_adapter_sub or has_adapter_root
+                if not has_model and not has_lora:
+                    continue
+
+                trainer_state = _read_json(entry / "trainer_state.json") or {}
+                base_ref_data = _read_json(entry / "base_ref.json")
+                base_ref: Optional[str] = None
+                if isinstance(base_ref_data, dict):
+                    for key in ("base_checkpoint", "base_path", "path", "stage1_checkpoint"):
+                        if base_ref_data.get(key):
+                            base_ref = str(base_ref_data[key])
+                            break
+
+                step = trainer_state.get("global_step")
+                if step is None:
+                    step = _parse_step_from_name(ename)
+
+                mtime = entry.stat().st_mtime
+                ts_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+
+                metrics_summary: Dict[str, Any] = {}
+                for k in (
+                    "loss",
+                    "ce_loss",
+                    "best_val_loss",
+                    "val_loss",
+                    "expected_loops",
+                    "phase",
+                    "epoch",
+                ):
+                    if k in trainer_state and trainer_state[k] is not None:
+                        metrics_summary[k] = trainer_state[k]
+                if isinstance(trainer_state.get("last_metrics"), dict):
+                    for k, v in trainer_state["last_metrics"].items():
+                        metrics_summary.setdefault(k, v)
+
+                is_final = ename == "final"
+                is_latest = bool(
+                    (latest_path_str and Path(latest_path_str).name == ename)
+                    or (latest_step is not None and step == latest_step and not is_final)
+                )
+
+                items.append(
+                    {
+                        "id": f"{stage_name}/{ename}",
+                        "name": ename,
+                        "stage": stage_name,
+                        "stage_num": stage_num,
+                        "step": int(step) if step is not None else 0,
+                        "is_final": is_final,
+                        "is_latest": is_latest,
+                        "is_internal": is_internal,
+                        "timestamp": ts_iso,
+                        "mtime": mtime,
+                        "size_mb": _dir_size_mb(entry),
+                        "has_lora": has_lora,
+                        "base_ref": base_ref,
+                        "path": str(entry.resolve()),
+                        "metrics_summary": metrics_summary,
+                    }
+                )
+
+        items.sort(
+            key=lambda x: (x["stage_num"], 1 if x["is_final"] else 0, x["step"], x["mtime"]),
+            reverse=True,
+        )
+        return items
+
+    @staticmethod
+    def _extract_model_config(
+        ckpt_dir: Path,
+        base_dir: Path,
+        fallback: ModelConfig,
+    ) -> Tuple[ModelConfig, Optional[str]]:
+        tokenizer_override: Optional[str] = None
+        for cand_dir in (ckpt_dir, base_dir):
+            ts = _read_json(cand_dir / "trainer_state.json")
+            if isinstance(ts, dict):
+                cfg_dict = ts.get("config")
+                if isinstance(cfg_dict, dict):
+                    data_dict = cfg_dict.get("data")
+                    if isinstance(data_dict, dict) and data_dict.get("tokenizer_dir"):
+                        tokenizer_override = str(data_dict["tokenizer_dir"])
+                    model_dict = cfg_dict.get("model")
+                    if isinstance(model_dict, dict):
+                        filtered = _filter_kwargs(ModelConfig, model_dict)
+                        return ModelConfig(**filtered), tokenizer_override
+        for cand_dir in (ckpt_dir, base_dir):
+            mc = _read_json(cand_dir / "model_config.json")
+            if isinstance(mc, dict):
+                filtered = _filter_kwargs(ModelConfig, mc)
+                return ModelConfig(**filtered), tokenizer_override
+        return fallback, tokenizer_override
+
+    @staticmethod
+    def _apply_moe_biases(model: torch.nn.Module, bias_path: Path) -> None:
+        if not bias_path.is_file():
+            return
+        payload = torch.load(str(bias_path), map_location="cpu", weights_only=True)
+        buffers = dict(model.named_buffers())
+        if isinstance(payload, dict):
+            for k, v in payload.items():
+                if not isinstance(v, torch.Tensor):
+                    continue
+                candidates = (k, f"base_model.model.{k}", k.removeprefix("base_model.model."))
+                for cand in candidates:
+                    if cand in buffers:
+                        buffers[cand].data.copy_(v.to(dtype=buffers[cand].dtype, device=buffers[cand].device))
+                        break
+        elif isinstance(payload, (list, tuple)):
+            bias_keys = [name for name in buffers if name.endswith("load_bias")]
+            for key, tensor in zip(bias_keys, payload):
+                if isinstance(tensor, torch.Tensor):
+                    buffers[key].data.copy_(tensor.to(dtype=buffers[key].dtype, device=buffers[key].device))
+
+    @staticmethod
+    def _apply_loop_controls(model: torch.nn.Module, controls_path: Path) -> None:
+        if not controls_path.is_file():
+            return
+        state = safetensors_load_file(str(controls_path), device="cpu")
+        params = dict(model.named_parameters())
+        buffers = dict(model.named_buffers())
+        for k, v in state.items():
+            candidates = (k, f"base_model.model.{k}", k.removeprefix("base_model.model."))
+            applied = False
+            for cand in candidates:
+                if cand in params:
+                    params[cand].data.copy_(v.to(dtype=params[cand].dtype, device=params[cand].device))
+                    applied = True
+                    break
+                if cand in buffers:
+                    buffers[cand].data.copy_(v.to(dtype=buffers[cand].dtype, device=buffers[cand].device))
+                    applied = True
+                    break
+            if not applied:
+                # Try suffix match if PEFT wrapped module names differ slightly
+                for p_name, p_tensor in params.items():
+                    if p_name.endswith(f".{k}") or k.endswith(f".{p_name}"):
+                        p_tensor.data.copy_(v.to(dtype=p_tensor.dtype, device=p_tensor.device))
+                        break
+
+    def load_model(
+        self,
+        checkpoint_path: str | Path,
+        lora_path: Optional[str | Path] = None,
+        device: Optional[str] = None,
+        tokenizer_dir: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            ckpt = Path(checkpoint_path)
+            if not ckpt.exists():
+                raise FileNotFoundError(f"Checkpoint path not found: {ckpt}")
+
+            # Resolve base_dir, adapter_dir, and loop_controls_path
+            base_dir: Optional[Path] = None
+            adapter_dir: Optional[Path] = None
+            loop_controls_path: Optional[Path] = None
+
+            is_adapter_ckpt = (ckpt / "adapter").is_dir() or (ckpt / "adapter_config.json").is_file()
+            if is_adapter_ckpt and not (ckpt / "model.safetensors").is_file():
+                adapter_dir = (ckpt / "adapter") if (ckpt / "adapter").is_dir() else ckpt
+                lc = ckpt / "loop_controls.safetensors"
+                if lc.is_file():
+                    loop_controls_path = lc
+                base_ref_data = _read_json(ckpt / "base_ref.json")
+                if not isinstance(base_ref_data, dict):
+                    raise ValueError(
+                        f"Adapter checkpoint {ckpt} is missing base_ref.json to locate base weights."
+                    )
+                raw_ref = None
+                for key in ("base_checkpoint", "base_path", "path", "stage1_checkpoint"):
+                    if base_ref_data.get(key):
+                        raw_ref = base_ref_data[key]
+                        break
+                if not raw_ref:
+                    raise ValueError(f"base_ref.json in {ckpt} has no base checkpoint path.")
+                base_dir = _resolve_existing_path(raw_ref, ckpt)
+                if not base_dir.exists():
+                    raise FileNotFoundError(f"Referenced base checkpoint not found: {base_dir}")
+            else:
+                base_dir = ckpt
+
+            if lora_path is not None:
+                lp = Path(lora_path)
+                if not lp.exists():
+                    raise FileNotFoundError(f"LoRA path not found: {lp}")
+                adapter_dir = (lp / "adapter") if (lp / "adapter").is_dir() else lp
+                lc = lp / "loop_controls.safetensors"
+                if lc.is_file():
+                    loop_controls_path = lc
+
+            base_weights_file = base_dir / "model.safetensors"
+            if not base_weights_file.is_file():
+                raise FileNotFoundError(f"Base model.safetensors not found in: {base_dir}")
+
+            # Unload previous model cleanly before allocating the new one
+            if self.model is not None:
+                self.unload_model()
+
+            req_device = device or self.config.serve.default_device
+            if req_device == "cuda" and not torch.cuda.is_available():
+                if device is None:
+                    req_device = "cpu"
+                else:
+                    raise RuntimeError("CUDA requested but torch.cuda.is_available() is False.")
+            target_device = torch.device(req_device)
+            if target_device.type == "cuda":
+                target_dtype = (
+                    torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                )
+            else:
+                target_dtype = torch.float32
+
+            model_cfg, tok_from_ckpt = self._extract_model_config(
+                ckpt, base_dir, self.config.model
+            )
+            model: torch.nn.Module = MyLLMLoopMoE(model_cfg)
+
+            with safe_open(str(base_weights_file), framework="pt", device="cpu") as f:
+                keys = list(f.keys())
+                if keys:
+                    ref_key = "tok_embeddings.weight" if "tok_embeddings.weight" in keys else keys[0]
+                    saved_dtype = f.get_tensor(ref_key).dtype
+                    if saved_dtype != next(model.parameters()).dtype:
+                        model.to(dtype=saved_dtype)
+                for bkey in keys:
+                    if bkey.endswith("load_bias"):
+                        bias_dtype = f.get_tensor(bkey).dtype
+                        for mod in model.modules():
+                            if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
+                                if mod.load_bias.dtype != bias_dtype:
+                                    mod.load_bias = mod.load_bias.to(dtype=bias_dtype)
+                        break
+
+            safetensors_load_model(model, str(base_weights_file), strict=True)
+            if model_cfg.tie_word_embeddings:
+                model.tie_weights()
+
+            for mod in model.modules():
+                if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
+                    if mod.load_bias.dtype != torch.float32:
+                        mod.load_bias = mod.load_bias.float()
+
+            self._apply_moe_biases(model, base_dir / "moe_biases.pt")
+
+            if adapter_dir is not None:
+                model = PeftModel.from_pretrained(model, str(adapter_dir))
+                if loop_controls_path is not None:
+                    self._apply_loop_controls(model, loop_controls_path)
+                biases_in_ckpt = ckpt / "moe_biases.pt"
+                if biases_in_ckpt.is_file():
+                    self._apply_moe_biases(model, biases_in_ckpt)
+
+            model = model.to(device=target_device, dtype=target_dtype)
+            for mod in model.modules():
+                if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
+                    if mod.load_bias.dtype != torch.float32:
+                        mod.load_bias = mod.load_bias.float()
+            model.eval()
+
+            tok_path_candidates: List[Path] = []
+            if tokenizer_dir is not None:
+                tok_path_candidates.append(Path(tokenizer_dir))
+            if tok_from_ckpt:
+                tok_path_candidates.append(Path(tok_from_ckpt))
+            tok_path_candidates.append(Path(self.config.data.tokenizer_dir))
+            tok_path_candidates.append(ckpt / "tokenizer")
+            tok_path_candidates.append(base_dir / "tokenizer")
+
+            resolved_tok_path: Optional[Path] = None
+            for cand in tok_path_candidates:
+                if (cand.is_dir() and (cand / "tokenizer.json").is_file()) or (
+                    cand.is_file() and cand.name == "tokenizer.json"
+                ):
+                    resolved_tok_path = cand
+                    break
+            if resolved_tok_path is None:
+                raise FileNotFoundError(
+                    f"Tokenizer not found in any candidate location: {[str(c) for c in tok_path_candidates]}"
+                )
+
+            tokenizer = BilingualTokenizer.load(resolved_tok_path)
+            if tokenizer.vocab_size > model_cfg.vocab_size:
+                raise ValueError(
+                    f"Tokenizer vocab_size ({tokenizer.vocab_size}) exceeds model vocab_size ({model_cfg.vocab_size})."
+                )
+
+            ts = _read_json(ckpt / "trainer_state.json") or {}
+            raw_stage = ts.get("stage")
+            if isinstance(raw_stage, int):
+                stage_label = f"stage{raw_stage}"
+            elif raw_stage is not None:
+                stage_label = str(raw_stage)
+            else:
+                stage_label = ckpt.parent.name
+
+            self.model = model
+            self.tokenizer = tokenizer
+            self.device = target_device
+            self.dtype = target_dtype
+            self._loaded_info = {
+                "loaded": True,
+                "checkpoint_path": str(ckpt.resolve()),
+                "base_path": str(base_dir.resolve()),
+                "lora_path": str(adapter_dir.resolve()) if adapter_dir is not None else None,
+                "has_lora": adapter_dir is not None,
+                "device": str(target_device),
+                "dtype": str(target_dtype).replace("torch.", ""),
+                "stage": stage_label,
+                "step": ts.get("global_step") or _parse_step_from_name(ckpt.name) or 0,
+                "vocab_size": model_cfg.vocab_size,
+                "max_seq_len": model_cfg.max_seq_len,
+                "n_loops": model_cfg.n_loops,
+                "param_count": sum(p.numel() for p in model.parameters()),
+            }
+            return {
+                **self._loaded_info,
+                "vram": self.get_vram_stats(),
+            }
+
+    def unload_model(self) -> Dict[str, Any]:
+        with self._lock:
+            vram_before = self.get_vram_stats()
+            had_model = self.model is not None
+
+            if self.model is not None:
+                try:
+                    # Move off GPU first if needed, then drop references
+                    del self.model
+                except Exception:
+                    pass
+                self.model = None
+            self.tokenizer = None
+            self.device = None
+            self.dtype = None
+            self._loaded_info = None
+
+            gc.collect()
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.synchronize()
+                except Exception:
+                    pass
+                torch.cuda.empty_cache()
+                try:
+                    torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+
+            vram_after = self.get_vram_stats()
+            freed_mb = round(
+                max(0.0, vram_before["allocated_mb"] - vram_after["allocated_mb"]), 2
+            )
+            return {
+                "unloaded": True,
+                "had_model": had_model,
+                "freed_mb": freed_mb,
+                "vram_before": vram_before,
+                "vram_after": vram_after,
+            }
+
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            if self.model is None or self._loaded_info is None:
+                return {
+                    "loaded": False,
+                    "checkpoint_path": None,
+                    "lora_path": None,
+                    "has_lora": False,
+                    "device": None,
+                    "dtype": None,
+                    "vram": self.get_vram_stats(),
+                }
+            return {
+                **self._loaded_info,
+                "vram": self.get_vram_stats(),
+            }
+
+    def _get_underlying_model(self) -> MyLLMLoopMoE:
+        if self.model is None:
+            raise RuntimeError("No model is currently loaded.")
+        if hasattr(self.model, "get_base_model"):
+            # PeftModel delegates attributes, or we can call self.model.generate directly
+            # if PeftModel wraps MyLLMLoopMoE cleanly. Calling base forward_inference via
+            # PeftModel's __getattr__ ensures LoRA layers stay active!
+            return self.model  # type: ignore[return-value]
+        return self.model  # type: ignore[return-value]
+
+    def _decode_token_items(
+        self, token_ids: Sequence[int], exit_steps: Sequence[int]
+    ) -> List[Dict[str, Any]]:
+        assert self.tokenizer is not None
+        items: List[Dict[str, Any]] = []
+        for tid, step in zip(token_ids, exit_steps):
+            tok_str = self.tokenizer.decode([int(tid)], skip_special_tokens=False)
+            items.append(
+                {
+                    "id": int(tid),
+                    "text": tok_str,
+                    "exit_step": int(step),
+                }
+            )
+        return items
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        prompt: str,
+        early_exit_threshold: Optional[float] = None,
+        max_new_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self.model is None or self.tokenizer is None or self.device is None:
+                raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
+
+            thr = (
+                float(early_exit_threshold)
+                if early_exit_threshold is not None
+                else float(self.config.serve.default_early_exit_threshold)
+            )
+            thr = max(0.30, min(0.99, thr))
+            max_new = (
+                int(max_new_tokens)
+                if max_new_tokens is not None
+                else int(self.config.serve.default_max_new_tokens)
+            )
+            max_new = max(1, min(1024, max_new))
+            temp = (
+                float(temperature)
+                if temperature is not None
+                else float(self.config.serve.default_temperature)
+            )
+            tp = float(top_p) if top_p is not None else float(self.config.serve.default_top_p)
+            rep = (
+                float(repetition_penalty)
+                if repetition_penalty is not None
+                else float(self.config.serve.default_repetition_penalty)
+            )
+
+            ids = self.tokenizer.encode(prompt, add_bos=False, add_eos=False)
+            if not ids:
+                ids = [self.tokenizer.bos_token_id]
+
+            max_seq_len = int(self._loaded_info.get("max_seq_len", 1024)) if self._loaded_info else 1024
+            if len(ids) >= max_seq_len:
+                ids = ids[-(max_seq_len - 1) :]
+            available_budget = max(1, max_seq_len - len(ids))
+            max_new = min(max_new, available_budget)
+
+            input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
+
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+
+            # Call generate on PeftModel / MyLLMLoopMoE
+            gen_fn = getattr(self.model, "generate", None)
+            if gen_fn is None:
+                raise RuntimeError("Loaded model does not expose generate().")
+            out = gen_fn(
+                input_ids,
+                max_new_tokens=max_new,
+                temperature=temp,
+                top_p=tp,
+                repetition_penalty=rep,
+                early_exit_threshold=thr,
+                eos_token_ids=(
+                    self.tokenizer.eos_token_id,
+                    self.tokenizer.im_end_token_id,
+                ),
+                tokenizer=self.tokenizer,
+            )
+
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
+
+            token_ids = [int(t) for t in out["tokens"]]
+            exit_steps = [int(s) for s in out["token_exit_steps"]]
+            n_gen = len(token_ids)
+            tok_per_sec = round(n_gen / (elapsed_ms / 1000.0), 2) if n_gen > 0 else 0.0
+
+            return {
+                "text": out["text"],
+                "token_ids": token_ids,
+                "tokens": self._decode_token_items(token_ids, exit_steps),
+                "token_exit_steps": exit_steps,
+                "avg_exit_steps": round(float(out["avg_exit_steps"]), 4),
+                "exit_distribution": [round(float(p), 4) for p in out["exit_distribution"]],
+                "latency_ms": round(elapsed_ms, 2),
+                "tokens_per_sec": tok_per_sec,
+                "prompt_tokens": len(ids),
+                "completion_tokens": n_gen,
+                "early_exit_threshold": thr,
+            }
+
+    def chat(
+        self,
+        messages: Sequence[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        early_exit_threshold: Optional[float] = None,
+        max_new_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self.tokenizer is None:
+                raise RuntimeError("No model/tokenizer is currently loaded.")
+            normalized: List[Dict[str, str]] = []
+            if system_prompt and (
+                len(messages) == 0 or messages[0].get("role", "").strip() != "system"
+            ):
+                normalized.append({"role": "system", "content": system_prompt})
+            for msg in messages:
+                normalized.append(
+                    {
+                        "role": str(msg.get("role", "user")).strip(),
+                        "content": str(msg.get("content", "")),
+                    }
+                )
+            prompt = self.tokenizer.apply_chat_template(
+                normalized, add_generation_prompt=True
+            )
+            return self.generate(
+                prompt=prompt,
+                early_exit_threshold=early_exit_threshold,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+            )

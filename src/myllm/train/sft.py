@@ -1,0 +1,460 @@
+from __future__ import annotations
+
+from functools import partial
+import json
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Optional
+
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+from ..config import AppConfig
+from ..data.pretrain_pack import PretrainDataset
+from ..data.sft_dataset import SFTDataset, SFTReplayDataset, sft_collate_fn
+from ..data.tokenizer import BilingualTokenizer
+from ..model import MyLLMLoopMoE
+from .checkpoint import CheckpointManager, CursorDataLoader
+from .controller import TrainingController
+from .lora_utils import (
+    apply_lora_to_model,
+    ensure_fp32_moe_biases,
+    load_base_safetensors,
+    load_moe_bias_state_dict,
+    unwrap_model,
+)
+from .common import (
+    append_jsonl as _append_jsonl,
+    configure_cuda_backend,
+    resolve_device_and_dtype as _resolve_device_and_dtype,
+    seed_everything as _seed_everything,
+)
+from .scheduler import WSDScheduler
+
+
+class SFTTrainer:
+    """
+    Stage 2 LoRA + SFT Trainer with assistant-only loss masking, ~10% pretraining replay
+    (`SFTReplayDataset`), unfrozen loop controls, and full atomic pause/resume checkpointing.
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        controller: Optional[TrainingController] = None,
+        resume: Optional[str] = None,
+        base_checkpoint: Optional[str] = None,
+        max_steps: Optional[int] = None,
+        train_dataset: Optional[Dataset] = None,
+        val_dataset: Optional[Dataset] = None,
+        tokenizer: Optional[BilingualTokenizer] = None,
+    ) -> None:
+        self.config = config
+        self.tcfg = config.train
+        self.mcfg = config.model
+        self.dcfg = config.data
+        self.controller = controller or TrainingController()
+
+        _seed_everything(self.tcfg.seed)
+        self.device, self.dtype = _resolve_device_and_dtype(self.tcfg.device, self.tcfg.dtype)
+        self.use_amp = self.device.type == "cuda" and self.dtype in (torch.bfloat16, torch.float16)
+        configure_cuda_backend(self.device)
+
+        self.schedule_total_steps = int(self.tcfg.sft_total_steps)
+        self.target_steps = (
+            min(int(max_steps), self.schedule_total_steps)
+            if max_steps is not None
+            else self.schedule_total_steps
+        )
+
+        self.ckpt_mgr = CheckpointManager(
+            self.tcfg.checkpoints_dir,
+            stage=2,
+            keep_last=self.tcfg.keep_last_checkpoints,
+        )
+        resume_dir = self.ckpt_mgr.resolve_resume(resume)
+
+        if base_checkpoint is None and resume_dir is not None:
+            ref_path = resume_dir / "base_ref.json"
+            if ref_path.exists():
+                ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
+                if ref_data.get("base_checkpoint"):
+                    base_checkpoint = ref_data["base_checkpoint"]
+
+        if base_checkpoint is None:
+            s1_mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=1)
+            if s1_mgr.final_dir.is_dir():
+                base_checkpoint = str(s1_mgr.final_dir)
+            else:
+                latest_s1 = s1_mgr.resolve_latest()
+                if latest_s1 is not None:
+                    base_checkpoint = str(latest_s1)
+
+        if base_checkpoint is None or not (Path(base_checkpoint) / "model.safetensors").exists():
+            raise FileNotFoundError(
+                f"Stage 1 base checkpoint (model.safetensors) not found: {base_checkpoint}"
+            )
+        self.base_checkpoint = str(Path(base_checkpoint))
+
+        master_dtype = torch.float32 if self.use_amp else self.dtype
+        base_model = MyLLMLoopMoE(self.mcfg)
+        load_base_safetensors(
+            base_model,
+            Path(self.base_checkpoint) / "model.safetensors",
+            target_device=self.device,
+            target_dtype=master_dtype,
+        )
+        bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
+        if bias_file.exists():
+            load_moe_bias_state_dict(
+                base_model,
+                torch.load(bias_file, map_location="cpu", weights_only=True),
+            )
+
+        self.model = apply_lora_to_model(
+            base_model,
+            self.tcfg,
+            is_trainable=True,
+            unfreeze_controls=True,
+        )
+        self.model.to(device=self.device, dtype=master_dtype)
+        ensure_fp32_moe_biases(self.model)
+
+        self._trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        self.optimizer = torch.optim.AdamW(
+            self._trainable_params,
+            lr=float(self.tcfg.sft_lr),
+            betas=(0.9, 0.95),
+            weight_decay=float(self.tcfg.sft_weight_decay),
+        )
+        self.scheduler = WSDScheduler(
+            self.optimizer,
+            total_steps=self.schedule_total_steps,
+            warmup_steps=self.tcfg.sft_warmup_steps,
+            decay_start_step=self.tcfg.sft_warmup_steps,
+            min_lr_ratio=self.tcfg.sft_min_lr_ratio,
+        )
+
+        self.logs_dir = Path(self.tcfg.logs_dir)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.logs_dir / "metrics_stage2.jsonl"
+
+        self.global_step: int = 0
+        self.epoch: int = 0
+        self.dataset_cursor: int = 0
+        self.best_val_loss: Optional[float] = None
+        self.metrics_history: List[Dict[str, Any]] = []
+        self._last_saved_step: int = -1
+
+        if resume_dir is not None:
+            loaded = self.ckpt_mgr.load_checkpoint(
+                resume_dir,
+                self.model,
+                optimizer=self.optimizer,
+                scheduler=self.scheduler,
+                restore_rng=True,
+                device=self.device,
+            )
+            ts = loaded["trainer_state"]
+            self.global_step = int(ts.get("global_step", 0))
+            self.epoch = int(ts.get("epoch", 0))
+            self.dataset_cursor = int(ts.get("dataset_cursor", 0))
+            self.best_val_loss = ts.get("best_val_loss")
+            self.metrics_history = list(loaded.get("metrics_history", []))
+            self._last_saved_step = self.global_step
+
+        if train_dataset is None:
+            sft_train_path = Path(self.dcfg.processed_dir) / "sft_train.jsonl"
+            sft_ds = SFTDataset(
+                sft_train_path,
+                max_seq_len=self.dcfg.sft_max_seq_len,
+                pad_token_id=self.mcfg.pad_token_id,
+                pad_to_max_len=False,
+            )
+            pre_meta = Path(self.dcfg.processed_dir) / "pretrain_train_meta.json"
+            pre_ds = PretrainDataset(self.dcfg.processed_dir, split="train") if pre_meta.exists() else None
+            train_dataset = SFTReplayDataset(
+                sft_dataset=sft_ds,
+                pretrain_dataset=pre_ds,
+                replay_ratio=float(self.tcfg.sft_replay_ratio),
+            )
+
+        if val_dataset is None:
+            sft_val_path = Path(self.dcfg.processed_dir) / "sft_val.jsonl"
+            if sft_val_path.exists():
+                val_dataset = SFTDataset(
+                    sft_val_path,
+                    max_seq_len=self.dcfg.sft_max_seq_len,
+                    pad_token_id=self.mcfg.pad_token_id,
+                    pad_to_max_len=False,
+                )
+
+        self.train_dataset = train_dataset
+        self.val_dataset = val_dataset
+
+        if tokenizer is not None:
+            self.tokenizer: Optional[BilingualTokenizer] = tokenizer
+        else:
+            tok_json = Path(self.dcfg.tokenizer_dir) / "tokenizer.json"
+            self.tokenizer = BilingualTokenizer.load(self.dcfg.tokenizer_dir) if tok_json.exists() else None
+
+        self._collate_fn = partial(sft_collate_fn, pad_token_id=self.mcfg.pad_token_id)
+        self.cursor_loader = CursorDataLoader(
+            self.train_dataset,
+            batch_size=self.tcfg.sft_micro_batch_size,
+            collate_fn=self._collate_fn,
+            seed=self.tcfg.seed,
+            epoch=self.epoch,
+            cursor=self.dataset_cursor,
+            shuffle=True,
+        )
+
+    def _save_checkpoint(self, is_final: bool = False) -> Path:
+        ckpt_dir = self.ckpt_mgr.save_checkpoint(
+            model=self.model,
+            optimizer=self.optimizer,
+            scheduler=self.scheduler,
+            global_step=self.global_step,
+            epoch=self.epoch,
+            dataset_cursor=self.dataset_cursor,
+            phase="SFT",
+            best_val_loss=self.best_val_loss,
+            config=self.config,
+            metrics_history=self.metrics_history,
+            base_checkpoint=self.base_checkpoint,
+            is_final=is_final,
+        )
+        self._last_saved_step = self.global_step
+        return ckpt_dir
+
+    @torch.no_grad()
+    def evaluate(self, max_batches: int = 20) -> Optional[float]:
+        if self.val_dataset is None or len(self.val_dataset) == 0:
+            return None
+        was_training = self.model.training
+        self.model.eval()
+
+        loader = DataLoader(
+            self.val_dataset,
+            batch_size=self.tcfg.sft_micro_batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=self._collate_fn,
+        )
+        losses: List[float] = []
+        for idx, batch in enumerate(loader):
+            if idx >= max_batches:
+                break
+            with torch.amp.autocast(
+                device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+            ):
+                out = self.model(
+                    input_ids=batch["input_ids"].to(self.device, non_blocking=True),
+                    labels=batch["labels"].to(self.device, non_blocking=True),
+                    doc_ids=batch["doc_ids"].to(self.device, non_blocking=True),
+                    attention_mask=batch["attention_mask"].to(self.device, non_blocking=True),
+                    phase="B",
+                    early_exit_beta=float(self.mcfg.early_exit_beta),
+                    p_prior=self.tcfg.phase_b_prior,
+                )
+            if out.ce_loss is not None:
+                losses.append(float(out.ce_loss.item()))
+
+        if was_training:
+            self.model.train()
+        if not losses:
+            return None
+        val_loss = float(sum(losses) / len(losses))
+        if self.best_val_loss is None or val_loss < self.best_val_loss:
+            self.best_val_loss = val_loss
+        return val_loss
+
+    def train(self) -> Dict[str, Any]:
+        self.controller.set_state(
+            "running",
+            stage=2,
+            phase="SFT",
+            global_step=self.global_step,
+            total_steps=self.schedule_total_steps,
+        )
+        if self.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(self.device)
+
+        accum_steps = max(1, int(self.tcfg.sft_grad_accum_steps))
+        eval_interval = max(1, int(self.tcfg.sft_eval_interval))
+        save_interval = max(1, int(self.tcfg.sft_save_interval))
+
+        stopped = False
+        try:
+            while self.global_step < self.target_steps:
+                def _on_pause() -> None:
+                    if self._last_saved_step != self.global_step:
+                        self._save_checkpoint(is_final=False)
+
+                if self.controller.wait_if_paused(on_pause=_on_pause):
+                    stopped = True
+                    break
+
+                step_t0 = time.perf_counter()
+                self.model.train()
+                self.optimizer.zero_grad(set_to_none=True)
+
+                sum_loss = 0.0
+                sum_ce = 0.0
+                sum_aux = 0.0
+                sum_z = 0.0
+                sum_kl = 0.0
+                sum_exp_loops = 0.0
+                per_loop_ce_acc = None
+                exit_probs_acc = None
+                moe_loads_acc = None
+                router_ent_acc = None
+                hidden_delta_acc = None
+                gate_means_acc = None
+                step_tokens = 0
+
+                for _ in range(accum_steps):
+                    batch, new_epoch, new_cursor = self.cursor_loader.next_batch()
+                    self.epoch = new_epoch
+                    self.dataset_cursor = new_cursor
+
+                    input_ids = batch["input_ids"].to(self.device, non_blocking=True)
+                    labels = batch["labels"].to(self.device, non_blocking=True)
+                    doc_ids = batch["doc_ids"].to(self.device, non_blocking=True)
+                    attention_mask = batch["attention_mask"].to(self.device, non_blocking=True)
+                    step_tokens += int(attention_mask.sum().item())
+
+                    with torch.amp.autocast(
+                        device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+                    ):
+                        out = self.model(
+                            input_ids=input_ids,
+                            labels=labels,
+                            doc_ids=doc_ids,
+                            attention_mask=attention_mask,
+                            phase="B",
+                            early_exit_beta=float(self.mcfg.early_exit_beta),
+                            p_prior=self.tcfg.phase_b_prior,
+                        )
+                    assert out.loss is not None
+                    (out.loss / float(accum_steps)).backward()
+
+                    sum_loss += float(out.loss.item())
+                    sum_ce += float(out.ce_loss.item()) if out.ce_loss is not None else 0.0
+                    sum_aux += float(out.aux_loss.item())
+                    sum_z += float(out.z_loss.item())
+                    sum_kl += float(out.kl_loss.item())
+                    sum_exp_loops += float(out.expected_loops.item())
+
+                    if out.per_loop_ce is not None:
+                        t = out.per_loop_ce.detach().cpu().float()
+                        per_loop_ce_acc = t if per_loop_ce_acc is None else (per_loop_ce_acc + t)
+                    ep = out.exit_probs.detach().cpu().float()
+                    exit_probs_acc = ep if exit_probs_acc is None else (exit_probs_acc + ep)
+                    ml = out.moe_loads.detach().cpu().float()
+                    moe_loads_acc = ml if moe_loads_acc is None else (moe_loads_acc + ml)
+                    re = out.router_entropy.detach().cpu().float()
+                    router_ent_acc = re if router_ent_acc is None else (router_ent_acc + re)
+                    hd = out.hidden_delta.detach().cpu().float()
+                    hidden_delta_acc = hd if hidden_delta_acc is None else (hidden_delta_acc + hd)
+                    gm = out.gate_means.detach().cpu().float()
+                    gate_means_acc = gm if gate_means_acc is None else (gate_means_acc + gm)
+
+                torch.nn.utils.clip_grad_norm_(self._trainable_params, float(self.tcfg.sft_grad_clip))
+                self.optimizer.step()
+                with torch.no_grad():
+                    unwrap_model(self.model).update_load_bias()
+
+                self.global_step += 1
+                self.scheduler.step(self.global_step)
+
+                elapsed = max(1e-6, time.perf_counter() - step_t0)
+                lr_val = float(self.optimizer.param_groups[0]["lr"])
+                if self.device.type == "cuda":
+                    vram_alloc = float(torch.cuda.memory_allocated(self.device)) / (1024.0 ** 3)
+                    vram_peak = float(torch.cuda.max_memory_allocated(self.device)) / (1024.0 ** 3)
+                else:
+                    vram_alloc = 0.0
+                    vram_peak = 0.0
+
+                inv_acc = 1.0 / float(accum_steps)
+                metrics: Dict[str, Any] = {
+                    "stage": 2,
+                    "step": self.global_step,
+                    "total_steps": self.schedule_total_steps,
+                    "epoch": self.epoch,
+                    "dataset_cursor": self.dataset_cursor,
+                    "phase": "SFT",
+                    "loss": sum_loss * inv_acc,
+                    "ce_loss": sum_ce * inv_acc,
+                    "aux_loss": sum_aux * inv_acc,
+                    "z_loss": sum_z * inv_acc,
+                    "kl_loss": sum_kl * inv_acc,
+                    "per_loop_ce": (per_loop_ce_acc * inv_acc).tolist() if per_loop_ce_acc is not None else [],
+                    "exit_probs": (exit_probs_acc * inv_acc).tolist() if exit_probs_acc is not None else [],
+                    "expected_loops": sum_exp_loops * inv_acc,
+                    "moe_loads": (moe_loads_acc * inv_acc).tolist() if moe_loads_acc is not None else [],
+                    "router_entropy": (router_ent_acc * inv_acc).tolist() if router_ent_acc is not None else [],
+                    "hidden_delta": (hidden_delta_acc * inv_acc).tolist() if hidden_delta_acc is not None else [],
+                    "gate_means": (gate_means_acc * inv_acc).tolist() if gate_means_acc is not None else [],
+                    "lr": lr_val,
+                    "vram_allocated_gb": vram_alloc,
+                    "vram_peak_gb": vram_peak,
+                    "tokens_per_sec": float(step_tokens) / elapsed,
+                    "timestamp": time.time(),
+                }
+
+                if self.global_step % eval_interval == 0:
+                    val_loss = self.evaluate()
+                    if val_loss is not None:
+                        metrics["val_loss"] = val_loss
+
+                self.metrics_history.append(metrics)
+                _append_jsonl(self.log_path, metrics)
+                self.controller.emit_metrics(metrics)
+
+                if self.global_step % save_interval == 0:
+                    self._save_checkpoint(is_final=(self.global_step >= self.schedule_total_steps))
+
+                if self.controller.is_stop_requested():
+                    stopped = True
+                    break
+
+            if stopped:
+                if self._last_saved_step != self.global_step:
+                    self._save_checkpoint(is_final=False)
+                self.controller.set_state(
+                    "stopped",
+                    stage=2,
+                    global_step=self.global_step,
+                    total_steps=self.schedule_total_steps,
+                )
+            else:
+                reached_end = self.global_step >= self.schedule_total_steps
+                if self._last_saved_step != self.global_step:
+                    self._save_checkpoint(is_final=reached_end)
+                elif reached_end:
+                    self.ckpt_mgr.mark_final(self.ckpt_mgr.step_dir(self.global_step))
+                self.controller.set_state(
+                    "completed",
+                    stage=2,
+                    global_step=self.global_step,
+                    total_steps=self.schedule_total_steps,
+                )
+        except Exception as exc:
+            self.controller.set_state(
+                "error",
+                stage=2,
+                global_step=self.global_step,
+                total_steps=self.schedule_total_steps,
+                error=str(exc),
+            )
+            raise
+
+        return {
+            "stage": 2,
+            "global_step": self.global_step,
+            "stopped": stopped,
+            "best_val_loss": self.best_val_loss,
+            "checkpoint": str(self.ckpt_mgr.resolve_latest() or ""),
+        }

@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from ..config import ModelConfig
+from .layers import RMSNorm, apply_rotary_pos_emb
+
+
+class GQAAttention(nn.Module):
+    """Grouped-Query Attention with QK-Norm, RoPE, explicit KV-head SDPA, and reuse_loop0 KV cache."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.d_model = config.d_model
+        self.n_q_heads = config.n_q_heads
+        self.n_kv_heads = config.n_kv_heads
+        self.head_dim = config.head_dim
+
+        if self.n_q_heads % self.n_kv_heads != 0:
+            raise ValueError(
+                f"n_q_heads ({self.n_q_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
+            )
+
+        self.q_proj = nn.Linear(self.d_model, self.n_q_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(self.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(self.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_q_heads * self.head_dim, self.d_model, bias=False)
+
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        reuse_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        past_len: int = 0,
+        use_cache: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        bsz, q_len, _ = x.shape
+
+        q = self.q_proj(x).view(bsz, q_len, self.n_q_heads, self.head_dim).transpose(1, 2)
+        q = self.q_norm(q)
+
+        if reuse_kv is not None:
+            q, _ = apply_rotary_pos_emb(q, None, cos, sin)
+            k, v = reuse_kv
+            new_kv = None
+        else:
+            k = self.k_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            v = self.v_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            k = self.k_norm(k)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+
+            if kv_cache is not None:
+                k_past, v_past = kv_cache
+                k = torch.cat((k_past, k), dim=2)
+                v = torch.cat((v_past, v), dim=2)
+
+            new_kv = (k, v) if use_cache else None
+
+        kv_len = k.shape[2]
+
+        # Explicitly expand KV heads to Q heads so PyTorch dispatches fast cuDNN /
+        # Memory-Efficient SDPA instead of falling back to the slow MATH kernel
+        # when `enable_gqa=True` is set on Windows CUDA builds.
+        if self.n_kv_heads != self.n_q_heads:
+            n_rep = self.n_q_heads // self.n_kv_heads
+            k_attn = (
+                k[:, :, None, :, :]
+                .expand(bsz, self.n_kv_heads, n_rep, kv_len, self.head_dim)
+                .reshape(bsz, self.n_q_heads, kv_len, self.head_dim)
+            )
+            v_attn = (
+                v[:, :, None, :, :]
+                .expand(bsz, self.n_kv_heads, n_rep, kv_len, self.head_dim)
+                .reshape(bsz, self.n_q_heads, kv_len, self.head_dim)
+            )
+        else:
+            k_attn, v_attn = k, v
+
+        if attn_mask is not None:
+            out = F.scaled_dot_product_attention(
+                q,
+                k_attn,
+                v_attn,
+                attn_mask=attn_mask,
+            )
+        elif q_len > 1 and past_len > 0:
+            q_pos = torch.arange(past_len, past_len + q_len, device=q.device).unsqueeze(1)
+            k_pos = torch.arange(kv_len, device=q.device).unsqueeze(0)
+            causal_mask = (k_pos <= q_pos).view(1, 1, q_len, kv_len)
+            out = F.scaled_dot_product_attention(
+                q,
+                k_attn,
+                v_attn,
+                attn_mask=causal_mask,
+            )
+        elif q_len > 1:
+            out = F.scaled_dot_product_attention(
+                q,
+                k_attn,
+                v_attn,
+                is_causal=True,
+            )
+        else:
+            out = F.scaled_dot_product_attention(
+                q,
+                k_attn,
+                v_attn,
+                is_causal=False,
+            )
+
+        out = out.transpose(1, 2).contiguous().view(bsz, q_len, self.n_q_heads * self.head_dim)
+        return self.o_proj(out), new_kv

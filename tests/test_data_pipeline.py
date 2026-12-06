@@ -1,0 +1,641 @@
+from __future__ import annotations
+
+import csv
+from functools import partial
+import http.server
+import json
+from pathlib import Path
+import socketserver
+import threading
+from typing import List
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+from torch.utils.data import DataLoader
+
+from myllm.config import DataConfig, ModelConfig, load_config, save_config
+from myllm.data.cleaners import (
+    Deduplicator,
+    FilterStats,
+    SimHashDeduplicator,
+    balance_bilingual_lists,
+    clean_text,
+    compute_repetition_ratio,
+    compute_text_hash64,
+    contains_identity_contamination,
+    contains_refusal_cliche,
+    detect_language,
+    is_clean_conversation,
+    is_val_split,
+    normalize_and_filter_pretrain_doc,
+)
+from myllm.data.identity import build_loopmind_identity_conversations
+from myllm.data.download import (
+    DatasetFileSpec,
+    build_dataset_specs,
+    download_dataset_files,
+    download_file,
+)
+from myllm.data.dpo_dataset import DPODataset, dpo_collate_fn, prepare_dpo_corpus
+from myllm.data.pretrain_pack import (
+    PretrainDataset,
+    build_causal_doc_mask,
+    pack_pretrain_corpus,
+    pretrain_collate_fn,
+)
+from myllm.data.sft_dataset import (
+    SFTDataset,
+    SFTReplayDataset,
+    prepare_sft_corpus,
+    sft_collate_fn,
+)
+from myllm.data.tokenizer import (
+    SPECIAL_TOKENS,
+    BilingualTokenizer,
+    train_bilingual_tokenizer,
+)
+
+
+def _train_small_test_tokenizer(save_dir: Path | None = None) -> BilingualTokenizer:
+    corpus = [
+        "Hello world! Machine learning and neural networks are transforming science.\n"
+        "Hello\n world\n Python programming language.\n"
+    ] * 25 + [
+        "你好世界！机器学习与深度学习正在推动人工智能的快速发展。\n"
+        "注意力机制和混合专家模型在大语言模型中非常重要。\n"
+    ] * 25
+    return train_bilingual_tokenizer(
+        corpus,
+        vocab_size=512,
+        min_frequency=1,
+        save_dir=save_dir,
+    )
+
+
+def test_config_and_peft_compat(tmp_path: Path) -> None:
+    cfg = load_config("configs/default.yaml")
+    d = cfg.model.to_dict()
+    assert isinstance(d, dict)
+    assert d["model_name"] == "LoopMind-325M"
+    assert d["vocab_size"] == 32832
+    assert d["d_model"] == 1024
+    assert d["n_core_layers"] == 6
+    assert d["n_loops"] == 4
+    assert d["use_engram"] is True
+    assert d["use_moe"] is True
+    assert d["use_early_exit"] is True
+    assert d["loop_kv_mode"] == "reuse_loop0"
+    assert d["residual_mode"] == "attnres"
+    assert d["use_mtp"] is False
+    assert cfg.data.zh_en_balance_ratio == pytest.approx(0.85)
+    assert cfg.data.include_loopmind_identity is True
+
+    out_yaml = tmp_path / "cfg.yaml"
+    save_config(cfg, out_yaml)
+    reloaded = load_config(out_yaml)
+    assert reloaded.to_dict() == cfg.to_dict()
+
+    cloud_cfg = load_config("configs/loopmind_325m_cloud.yaml")
+    assert cloud_cfg.model.grad_checkpoint is True
+    assert cloud_cfg.train.pretrain_micro_batch_size == 12
+
+
+def test_cleaners_dedup_lang_and_split() -> None:
+    raw = "Ｆｕｌｌｗｉｄｔｈ\x00\x07\ttext\r\n\r\n\r\n\r\n\r\nnext line"
+    cleaned = clean_text(raw)
+    assert "Fullwidth\ttext" in cleaned
+    assert "\x00" not in cleaned
+    assert "\x07" not in cleaned
+    assert "\n\n\n\n" not in cleaned
+
+    assert detect_language("这是一段中文测试文本，包含很多汉字。") == "zh"
+    assert detect_language("This is an English paragraph about transformers.") == "en"
+
+    dedup = Deduplicator()
+    long_zh = "这是一段足够长的中文预训练文本，用于测试去重与最小长度过滤功能是否正常工作，再加一些文字确保超过八十个字符的长度限制。" * 2
+    assert normalize_and_filter_pretrain_doc("too short", min_chars=80, dedup=dedup) is None
+    first = normalize_and_filter_pretrain_doc(long_zh, min_chars=80, dedup=dedup)
+    second = normalize_and_filter_pretrain_doc(long_zh, min_chars=80, dedup=dedup)
+    assert first is not None
+    assert first[1] == "zh"
+    assert second is None
+
+    # Deterministic 98/2 split
+    val_count = sum(is_val_split(f"doc_{i}", val_ratio=0.02) for i in range(5000))
+    assert 60 <= val_count <= 140
+    assert is_val_split(compute_text_hash64("abc"), 0.02) == is_val_split("abc", 0.02)
+
+    # Identity contamination & refusal cliché filters
+    assert contains_identity_contamination("我是一个由OpenAI开发的大型语言模型。")
+    assert contains_identity_contamination("你好，我是通义千问。")
+    assert contains_identity_contamination("As an AI language model, I cannot do that.")
+    assert not contains_identity_contamination("LoopMind（灵环）是一个自研循环混合专家模型。")
+
+    assert contains_refusal_cliche("抱歉，我无法为您提供帮助。请提供更多信息，我将尽力为您提供帮助。")
+    assert contains_refusal_cliche("I'm sorry, as an AI I cannot assist with this request.")
+    assert not contains_refusal_cliche("你好！今天想聊些什么？我可以帮你解答问题。")
+
+    # Repetition & SimHash near-dedup
+    spam = "重复这句话十遍以上测试检测效果。" * 20
+    assert compute_repetition_ratio(spam) > 0.5
+    near = SimHashDeduplicator(max_hamming=3)
+    base_doc = "深度学习中的循环神经网络和混合专家模型在自然语言处理任务上表现出了极佳的推理能力与计算效率。" * 2
+    slightly_edited = base_doc + "。"
+    assert not near.is_near_duplicate_or_add(base_doc)
+    assert near.is_near_duplicate_or_add(slightly_edited)
+    assert not near.is_near_duplicate_or_add("Quantum mechanics describes physical phenomena at atomic scales using wavefunctions and operators.")
+
+    # LoopMind identity conversations pass strict cleaner
+    id_convs = build_loopmind_identity_conversations("LoopMind", "灵环", repeat=1)
+    assert len(id_convs) >= 20
+    stats = FilterStats()
+    for conv in id_convs:
+        assert is_clean_conversation(conv, filter_identity=False, filter_refusal=True, stats=stats)
+        assert any("LoopMind" in m["content"] or "灵环" in m["content"] or len(m["content"]) > 4 for m in conv if m["role"] == "assistant")
+
+    # 85/15 proportional interleaving
+    mixed = balance_bilingual_lists(["z"] * 85, ["e"] * 15, zh_ratio=0.85)
+    assert len(mixed) == 100
+    assert mixed.count("z") == 85 and mixed.count("e") == 15
+    assert "e" in mixed[:12] and "e" in mixed[-12:]
+
+
+def test_tokenizer_special_ids_and_segment_chat_mask(tmp_path: Path) -> None:
+    tok_dir = tmp_path / "tokenizer"
+    tok = _train_small_test_tokenizer(save_dir=tok_dir)
+    assert (tok_dir / "tokenizer.json").exists()
+    assert (tok_dir / "tokenizer_config.json").exists()
+
+    reloaded = BilingualTokenizer.load(tok_dir)
+    for idx, sp in enumerate(SPECIAL_TOKENS):
+        assert reloaded.tokenizer.token_to_id(sp) == idx
+
+    sample_text = "你好，Hello world! <think>reasoning</think>"
+    assert reloaded.decode(reloaded.encode(sample_text), skip_special_tokens=False) == sample_text
+
+    messages = [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "请打招呼"},
+        {"role": "assistant", "content": " world! 你好！"},
+    ]
+    templated = reloaded.apply_chat_template(messages, add_generation_prompt=True)
+    assert templated.endswith("<|im_start|>assistant\n")
+
+    ids, labels = reloaded.encode_chat_with_mask(messages)
+    assert len(ids) == len(labels)
+
+    # Verify segment-wise boundary: header ends with independent '\n' token, not merged with leading ' '
+    header_ids = reloaded.encode("<|im_start|>assistant\n", add_special_tokens=True)
+    body_ids = reloaded.encode(" world! 你好！", add_special_tokens=True) + [reloaded.im_end_token_id]
+
+    # Locate assistant body in labels
+    unmasked = [(i, l) for i, l in zip(ids, labels) if l != -100]
+    assert [i for i, _ in unmasked] == body_ids
+    assert [l for _, l in unmasked] == body_ids
+    assert reloaded.decode([l for _, l in unmasked], skip_special_tokens=False) == " world! 你好！<|im_end|>"
+
+    # Header tokens immediately preceding assistant body must be masked to -100
+    first_unmasked_idx = next(idx for idx, l in enumerate(labels) if l != -100)
+    assert ids[first_unmasked_idx - len(header_ids) : first_unmasked_idx] == header_ids
+    assert all(l == -100 for l in labels[:first_unmasked_idx])
+
+
+def test_pretrain_packing_and_cross_doc_isolation(tmp_path: Path) -> None:
+    tok = _train_small_test_tokenizer()
+    docs = [
+        "First English document about deep learning.",
+        "第二个中文文档介绍循环混合专家网络架构。",
+        "Third document discussing attention mechanisms and rotary embeddings.",
+        "第四篇文档介绍分布式优化器与学习率调度器。",
+        "Fifth short doc.",
+    ]
+    proc_dir = tmp_path / "processed"
+    meta = pack_pretrain_corpus(
+        docs,
+        tokenizer=tok,
+        out_dir=proc_dir,
+        split="train",
+        seq_len=32,
+        drop_remainder=False,
+    )
+    assert meta["num_blocks"] >= 2
+    assert (proc_dir / "pretrain_train_tokens.bin").exists()
+    assert (proc_dir / "pretrain_train_doc_ids.bin").exists()
+
+    ds = PretrainDataset(proc_dir, split="train")
+    assert len(ds) == meta["num_blocks"]
+
+    found_boundary = False
+    for idx in range(len(ds)):
+        item = ds[idx]
+        assert set(item.keys()) == {"input_ids", "labels", "doc_ids", "attention_mask"}
+        assert item["input_ids"].shape == (32,)
+        assert item["labels"].shape == (32,)
+        assert item["doc_ids"].shape == (32,)
+        assert item["attention_mask"].shape == (32,)
+
+        # Check doc boundaries within block
+        doc_in = item["doc_ids"]
+        for t in range(31):
+            if doc_in[t] != doc_in[t + 1]:
+                found_boundary = True
+                assert item["labels"][t].item() == -100
+                assert item["input_ids"][t].item() == tok.eos_token_id or item["input_ids"][t].item() == tok.pad_token_id
+
+        # Check pad masking if last block has pad
+        pad_mask = item["input_ids"] == tok.pad_token_id
+        if pad_mask.any():
+            assert (item["labels"][pad_mask] == -100).all()
+            assert (item["attention_mask"][pad_mask] == 0).all()
+
+    assert found_boundary, "Expected at least one document boundary inside packed blocks"
+
+    loader = DataLoader(ds, batch_size=2, shuffle=False, num_workers=0, collate_fn=pretrain_collate_fn)
+    batch = next(iter(loader))
+    mask_4d = build_causal_doc_mask(batch["doc_ids"], batch["attention_mask"])
+    assert mask_4d.shape == (2, 1, 32, 32)
+    assert mask_4d.dtype == torch.bool
+    # Verify upper triangle and cross-doc positions are False
+    for b in range(2):
+        for i in range(32):
+            for j in range(32):
+                expected = (
+                    (j <= i)
+                    and (batch["doc_ids"][b, i].item() == batch["doc_ids"][b, j].item())
+                    and bool(batch["attention_mask"][b, j].item())
+                )
+                assert bool(mask_4d[b, 0, i, j].item()) == expected
+
+
+def test_sft_dataset_and_replay_unified_schema(tmp_path: Path) -> None:
+    tok = _train_small_test_tokenizer()
+
+    # Create synthetic raw SFT files (Alpaca ZH, Alpaca EN, Infinity-Instruct)
+    raw_dir = tmp_path / "raw"
+    (raw_dir / "sft/alpaca_zh").mkdir(parents=True)
+    (raw_dir / "sft/alpaca_en").mkdir(parents=True)
+    (raw_dir / "sft/infinity_instruct").mkdir(parents=True)
+
+    with (raw_dir / "sft/alpaca_zh/train.csv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["instruction", "input", "output"])
+        w.writeheader()
+        for i in range(12):
+            w.writerow(
+                {
+                    "instruction": f"请解释概念 {i}",
+                    "input": "",
+                    "output": f"这是关于概念 {i} 的详细中文回答。",
+                }
+            )
+
+    with (raw_dir / "sft/alpaca_en/train.csv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["instruction", "input", "output", "text"])
+        w.writeheader()
+        for i in range(12):
+            w.writerow(
+                {
+                    "instruction": f"Explain topic {i}",
+                    "input": "Keep it brief.",
+                    "output": f"Topic {i} is an important machine learning concept.",
+                    "text": "",
+                }
+            )
+
+    inf_table = pa.table(
+        {
+            "conversations": [
+                [
+                    {"from": "human", "value": "Hi, who are you?"},
+                    {"from": "gpt", "value": "I am an AI assistant."},
+                    {"from": "human", "value": "Say hello in Chinese."},
+                    {"from": "gpt", "value": "你好！"},
+                ],
+                [
+                    {"from": "human", "value": "解释一下牛顿第一定律。"},
+                    {"from": "gpt", "value": "物体在不受外力作用时保持静止或匀速直线运动。"},
+                ],
+            ],
+            "langdetect": ["en", "zh"],
+        }
+    )
+    pq.write_table(
+        inf_table, raw_dir / "sft/infinity_instruct/train-00000-of-00007.parquet"
+    )
+
+    proc_dir = tmp_path / "processed"
+    pack_pretrain_corpus(
+        [
+            "Pretrain doc one about neural architectures and scaling laws. " * 4,
+            "预训练中文语料用于阶段二回放，防止灾难性遗忘。" * 4,
+        ],
+        tokenizer=tok,
+        out_dir=proc_dir,
+        split="train",
+        seq_len=256,
+        drop_remainder=False,
+    )
+
+    dcfg = DataConfig(
+        raw_dir=str(raw_dir),
+        processed_dir=str(proc_dir),
+        sft_max_seq_len=256,
+        val_ratio=0.1,
+    )
+    stats = prepare_sft_corpus(dcfg, tokenizer=tok)
+    assert stats["train"] > 0
+
+    sft_ds = SFTDataset(proc_dir / "sft_train.jsonl", max_seq_len=256, pad_to_max_len=True)
+    pre_ds = PretrainDataset(proc_dir, split="train")
+    replay_ds = SFTReplayDataset(sft_ds, pre_ds, replay_ratio=0.10)
+
+    # Verify deterministic ~10% pretrain replay ratio
+    n_pre = sum(1 for i in range(len(replay_ds)) if replay_ds.is_pretrain_index(i))
+    ratio = n_pre / len(replay_ds)
+    assert 0.05 <= ratio <= 0.15
+
+    # Verify strict assistant-only masking in SFT sample
+    s0 = sft_ds[0]
+    assert s0["doc_ids"].sum().item() == 0
+    valid_labels = s0["labels"][s0["labels"] != -100].tolist()
+    decoded_target = tok.decode(valid_labels, skip_special_tokens=False)
+    assert "<|im_end|>" in decoded_target
+    assert "<|im_start|>" not in decoded_target
+
+    # Verify unified batching across SFT + Pretrain via DataLoader(num_workers=0)
+    loader = DataLoader(
+        replay_ds,
+        batch_size=4,
+        shuffle=False,
+        num_workers=0,
+        collate_fn=sft_collate_fn,
+    )
+    for batch in loader:
+        assert set(batch.keys()) == {"input_ids", "labels", "doc_ids", "attention_mask"}
+        assert batch["input_ids"].shape[1] == 256
+        assert batch["labels"].shape == batch["input_ids"].shape
+        assert batch["doc_ids"].shape == batch["input_ids"].shape
+        assert batch["attention_mask"].shape == batch["input_ids"].shape
+
+
+def test_dpo_dataset_formatting_and_collate(tmp_path: Path) -> None:
+    tok = _train_small_test_tokenizer()
+    raw_dir = tmp_path / "raw"
+    (raw_dir / "dpo/hh_rlhf_cn").mkdir(parents=True)
+    (raw_dir / "dpo/orca_dpo_pairs").mkdir(parents=True)
+
+    hh_records = [
+        {
+            "context": [
+                {"role": "human", "text": "什么是梯度下降？"},
+                {"role": "assistant", "text": "它是一种优化算法。"},
+                {"role": "human", "text": "能举个例子吗？"},
+            ],
+            "chosen": {"text": "比如沿着山坡最陡峭的方向下山寻找最低点。"},
+            "rejected": {"text": "不知道。"},
+        },
+        # Identical chosen/rejected must be filtered out
+        {
+            "context": [{"role": "human", "text": "Test"}],
+            "chosen": {"text": "Same"},
+            "rejected": {"text": "Same"},
+        },
+    ]
+    with (raw_dir / "dpo/hh_rlhf_cn/helpful_base_cn_train.jsonl").open("w", encoding="utf-8") as f:
+        for r in hh_records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    orca_records = [
+        {
+            "system": "You are a concise assistant.",
+            "question": "Why is water wet?",
+            "chosen": "Water adheres to surfaces due to hydrogen bonding.",
+            "rejected": "Because it is blue.",
+        }
+    ]
+    with (raw_dir / "dpo/orca_dpo_pairs/orca_rlhf.jsonl").open("w", encoding="utf-8") as f:
+        for r in orca_records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    proc_dir = tmp_path / "processed"
+    dcfg = DataConfig(
+        raw_dir=str(raw_dir),
+        processed_dir=str(proc_dir),
+        dpo_max_seq_len=256,
+        val_ratio=0.0,
+    )
+    stats = prepare_dpo_corpus(dcfg, tokenizer=tok)
+    assert stats["train"] == 2  # 1 filtered because chosen == rejected
+
+    ds = DPODataset(proc_dir / "dpo_train.jsonl", max_seq_len=256)
+    assert len(ds) == 2
+
+    # Ensure prior assistant turn in multi-turn context is masked (-100), only final chosen is unmasked
+    item0 = ds[0]
+    c_unmasked = item0["chosen_labels"][item0["chosen_labels"] != -100].tolist()
+    c_dec = tok.decode(c_unmasked, skip_special_tokens=False)
+    assert "它是一种优化算法" not in c_dec
+    assert "<|im_end|>" in c_dec
+
+    loader = DataLoader(ds, batch_size=2, shuffle=False, num_workers=0, collate_fn=dpo_collate_fn)
+    batch = next(iter(loader))
+    assert batch["chosen_input_ids"].shape[0] == 2
+    assert batch["rejected_input_ids"].shape[0] == 2
+    assert batch["chosen_labels"].shape == batch["chosen_input_ids"].shape
+    assert batch["rejected_labels"].shape == batch["rejected_input_ids"].shape
+
+
+class _RangeRequestHandler(http.server.SimpleHTTPRequestHandler):
+    supports_range = True
+
+    def log_message(self, format, *args) -> None:
+        return
+
+    def do_HEAD(self) -> None:
+        path = Path(self.translate_path(self.path))
+        if not path.is_file():
+            self.send_error(404)
+            return
+        size = path.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        path = Path(self.translate_path(self.path))
+        if not path.is_file():
+            self.send_error(404)
+            return
+        data = path.read_bytes()
+        total = len(data)
+        rng = self.headers.get("Range")
+        if self.supports_range and rng and rng.startswith("bytes="):
+            start_str = rng[6:].split("-", 1)[0]
+            start = int(start_str) if start_str else 0
+            if start >= total:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.end_headers()
+                return
+            chunk = data[start:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{total - 1}/{total}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", str(total))
+            self.end_headers()
+            self.wfile.write(data)
+
+
+def test_download_range_resume_and_parallel(tmp_path: Path) -> None:
+    srv_dir = tmp_path / "server"
+    srv_dir.mkdir()
+    payload1 = b"0123456789ABCDEF" * 1024
+    payload2 = b"HELLO_MYLLM_BILINGUAL_" * 512
+    (srv_dir / "shard1.bin").write_bytes(payload1)
+    (srv_dir / "shard2.bin").write_bytes(payload2)
+
+    handler = partial(_RangeRequestHandler, directory=str(srv_dir))
+    with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            dl_dir = tmp_path / "dl"
+            dl_dir.mkdir()
+            dest1 = dl_dir / "shard1.bin"
+            part1 = dl_dir / "shard1.bin.part"
+            # Pre-seed partial download (first 4000 bytes)
+            part1.write_bytes(payload1[:4000])
+
+            out1 = download_file(
+                f"http://127.0.0.1:{port}/shard1.bin",
+                dest_path=dest1,
+                timeout=5,
+                max_retries=2,
+            )
+            assert out1 == dest1
+            assert dest1.read_bytes() == payload1
+            assert not part1.exists()
+
+            # Second call skips verified file
+            out1_again = download_file(
+                f"http://127.0.0.1:{port}/shard1.bin",
+                dest_path=dest1,
+                expected_size=len(payload1),
+            )
+            assert out1_again == dest1
+
+            # Parallel shard download via DatasetFileSpec + custom url_resolver
+            specs = [
+                DatasetFileSpec("pretrain", "zh", "org/ds", "shard1.bin", "sub/shard1.bin"),
+                DatasetFileSpec("pretrain", "en", "org/ds", "shard2.bin", "sub/shard2.bin"),
+            ]
+            paths = download_dataset_files(
+                specs,
+                raw_dir=tmp_path / "raw_dl",
+                max_workers=2,
+                url_resolver=lambda fp, ds, ns: f"http://127.0.0.1:{port}/{fp}",
+            )
+            assert len(paths) == 2
+            assert (tmp_path / "raw_dl/sub/shard1.bin").read_bytes() == payload1
+            assert (tmp_path / "raw_dl/sub/shard2.bin").read_bytes() == payload2
+        finally:
+            httpd.shutdown()
+
+
+def test_build_dataset_specs_matches_spec() -> None:
+    specs = build_dataset_specs(DataConfig())
+    # Default: 240 fineweb_zh + 2 cosmopedia-100k + 1 khanacademy + 2 openstax + 2 wikihow
+    #          + 2 alpaca + 1 infinity + 1 orca (hh_rlhf_cn disabled by default) = 251
+    assert len(specs) == 251
+    assert any(s.dataset_id == "opencsg/Fineweb-Edu-Chinese-V2.1" for s in specs)
+    assert any(s.dataset_id == "HuggingFaceTB/cosmopedia-100k" for s in specs)
+    assert any(s.dataset_id == "AI-ModelScope/alpaca-gpt4-data-zh" for s in specs)
+    assert any(s.dataset_id == "BAAI/Infinity-Instruct" for s in specs)
+    assert not any(s.dataset_id == "AI-ModelScope/hh_rlhf_cn" for s in specs)
+    assert any(s.dataset_id == "AI-ModelScope/orca_dpo_pairs" for s in specs)
+
+    specs_with_hh = build_dataset_specs(DataConfig(include_hh_rlhf_cn=True))
+    assert len(specs_with_hh) == 255
+    assert any(s.dataset_id == "AI-ModelScope/hh_rlhf_cn" for s in specs_with_hh)
+
+
+def test_prepare_data_cli_pipeline_local_fixtures(tmp_path: Path) -> None:
+    import sys
+    sys.path.insert(0, str(Path("scripts").resolve()))
+    from prepare_data import run_prepare_pipeline
+
+    raw_dir = tmp_path / "raw"
+    (raw_dir / "pretrain/fineweb_zh").mkdir(parents=True)
+    (raw_dir / "pretrain/cosmopedia_100k").mkdir(parents=True)
+    (raw_dir / "sft/alpaca_zh").mkdir(parents=True)
+    (raw_dir / "dpo/orca_dpo_pairs").mkdir(parents=True)
+
+    zh_docs = [
+        f"这是第{i}篇中文科普文章，详细介绍了神经网络、注意力机制以及混合专家模型的工作原理。" * 3
+        for i in range(60)
+    ]
+    en_docs = [
+        f"This is English educational article number {i} explaining transformer architectures and optimization methods in detail." * 3
+        for i in range(60)
+    ]
+    pq.write_table(pa.table({"text": zh_docs}), raw_dir / "pretrain/fineweb_zh/000000.parquet")
+    pq.write_table(pa.table({"text": en_docs}), raw_dir / "pretrain/cosmopedia_100k/train-00000-of-00002.parquet")
+
+    with (raw_dir / "sft/alpaca_zh/train.csv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["instruction", "input", "output"])
+        w.writeheader()
+        for i in range(10):
+            w.writerow({"instruction": f"问题 {i}", "input": "", "output": f"回答 {i}"})
+
+    with (raw_dir / "dpo/orca_dpo_pairs/orca_rlhf.jsonl").open("w", encoding="utf-8") as f:
+        for i in range(5):
+            f.write(
+                json.dumps(
+                    {
+                        "system": "",
+                        "question": f"Explain {i}",
+                        "chosen": f"Detailed good explanation {i}.",
+                        "rejected": "Bad.",
+                    }
+                )
+                + "\n"
+            )
+
+    cfg = load_config("configs/default.yaml")
+    cfg.data.raw_dir = str(raw_dir)
+    cfg.data.cleaned_dir = str(tmp_path / "cleaned")
+    cfg.data.tokenizer_dir = str(tmp_path / "tokenizer")
+    cfg.data.processed_dir = str(tmp_path / "processed")
+    cfg.data.vocab_size = 512
+    cfg.data.min_frequency = 1
+    cfg.data.max_seq_len = 64
+    cfg.data.sft_max_seq_len = 128
+    cfg.data.dpo_max_seq_len = 128
+    cfg.data.val_ratio = 0.1
+
+    cfg_path = tmp_path / "test_cfg.yaml"
+    save_config(cfg, cfg_path)
+
+    summary = run_prepare_pipeline(cfg_path, skip_download=True, force=True)
+    assert summary["vocab_size"] <= 512
+    # With cleanup_intermediate_data=True (default), temporary raw/cleaned dirs are removed after packing
+    assert not (tmp_path / "cleaned").exists()
+    assert not (raw_dir / "pretrain").exists()
+    assert (tmp_path / "tokenizer/tokenizer.json").exists()
+    assert (tmp_path / "processed/pretrain_train_meta.json").exists()
+    assert (tmp_path / "processed/sft_train.jsonl").exists()
+    assert (tmp_path / "processed/dpo_train.jsonl").exists()
+
+    pre_ds = PretrainDataset(tmp_path / "processed", split="train")
+    assert len(pre_ds) > 0
+    sft_ds = SFTDataset(tmp_path / "processed/sft_train.jsonl", max_seq_len=128)
+    assert len(sft_ds) > 0
+    dpo_ds = DPODataset(tmp_path / "processed/dpo_train.jsonl", max_seq_len=128)
+    assert len(dpo_ds) > 0

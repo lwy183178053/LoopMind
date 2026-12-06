@@ -1,0 +1,887 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from ..config import ModelConfig
+from .core import RecurrentCore
+from .engram import MiniEngram
+from .layers import DenseBlock, RMSNorm, RotaryEmbedding
+
+
+@dataclass
+class ModelOutput:
+    """Structured model forward output supporting both attribute and dict-style access."""
+
+    loss: Optional[torch.Tensor]
+    ce_loss: Optional[torch.Tensor]
+    aux_loss: torch.Tensor
+    z_loss: torch.Tensor
+    kl_loss: torch.Tensor
+    per_loop_ce: Optional[torch.Tensor]
+    exit_probs: torch.Tensor
+    expected_loops: torch.Tensor
+    moe_loads: torch.Tensor
+    router_entropy: torch.Tensor
+    hidden_delta: torch.Tensor
+    gate_means: torch.Tensor
+    logits: Optional[torch.Tensor] = None
+    mgah_mem_conf: Optional[torch.Tensor] = None
+    mgah_exit_corr: Optional[torch.Tensor] = None
+
+    def keys(self) -> List[str]:
+        return [f.name for f in fields(self)]
+
+    def values(self) -> List[Any]:
+        return [getattr(self, f.name) for f in fields(self)]
+
+    def items(self) -> List[Tuple[str, Any]]:
+        return [(f.name, getattr(self, f.name)) for f in fields(self)]
+
+    def __getitem__(self, key: str) -> Any:
+        if hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and hasattr(self, key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.keys())
+
+
+class MyLLMLoopMoE(nn.Module):
+    """LoopMind (灵环): Prelude + Mini-Engram + Recurrent MoE Core + Coda + Weight-Tied LM Head."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.config = config
+
+        self.tok_embeddings = nn.Embedding(config.vocab_size, config.d_model)
+        self.rotary_emb = RotaryEmbedding(
+            dim=config.head_dim,
+            max_position_embeddings=config.max_seq_len,
+            base=config.rope_theta,
+        )
+
+        self.prelude = nn.ModuleList(
+            [DenseBlock(config) for _ in range(config.n_prelude)]
+        )
+        self.engram = MiniEngram(config) if config.use_engram else None
+        self.core = RecurrentCore(config)
+        self.coda = nn.ModuleList(
+            [DenseBlock(config) for _ in range(config.n_coda)]
+        )
+        self.final_norm = RMSNorm(config.d_model, eps=config.rms_norm_eps)
+        self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+
+        # Memory-Guided Adaptive Halting (MGAH) EMA calibration buffers (frozen in eval mode)
+        self.register_buffer("mgah_score_mean", torch.tensor(0.25, dtype=torch.float32))
+        self.register_buffer("mgah_score_var", torch.tensor(0.04, dtype=torch.float32))
+        self.register_buffer("mgah_ema_initialized", torch.tensor(0.0, dtype=torch.float32))
+
+        self.apply(self._init_weights)
+        self._init_special_controls()
+        if config.tie_word_embeddings:
+            self.tie_weights()
+
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        elif isinstance(module, nn.Conv1d):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, RMSNorm):
+            nn.init.ones_(module.weight)
+
+    def _init_special_controls(self) -> None:
+        nn.init.zeros_(self.core.depth_queries)
+        for gate_list in self.core.gate_a:
+            for gate in gate_list:
+                if gate.bias is not None:
+                    nn.init.constant_(gate.bias, -1.0)
+        for gate_list in self.core.gate_m:
+            for gate in gate_list:
+                if gate.bias is not None:
+                    nn.init.constant_(gate.bias, -1.0)
+        if self.core.exit_gate.exit_proj.bias is not None:
+            nn.init.zeros_(self.core.exit_gate.exit_proj.bias)
+        nn.init.zeros_(self.core.exit_gate.exit_mem_proj.weight)
+
+    def tie_weights(self) -> None:
+        self.lm_head.weight = self.tok_embeddings.weight
+
+    def get_input_embeddings(self) -> nn.Embedding:
+        return self.tok_embeddings
+
+    def set_input_embeddings(self, value: nn.Embedding) -> None:
+        self.tok_embeddings = value
+        if self.config.tie_word_embeddings:
+            self.tie_weights()
+
+    def get_output_embeddings(self) -> nn.Linear:
+        return self.lm_head
+
+    @torch.no_grad()
+    def update_load_bias(self, gamma: Optional[float] = None) -> None:
+        for layer in self.core.layers:
+            if layer.use_moe:
+                layer.moe.update_load_bias(gamma=gamma)
+
+    @staticmethod
+    def build_attention_mask(
+        q_len: int,
+        kv_len: int,
+        device: torch.device,
+        doc_ids: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        past_len: int = 0,
+    ) -> Optional[torch.Tensor]:
+        if doc_ids is None and attention_mask is None:
+            return None
+
+        q_pos = torch.arange(past_len, past_len + q_len, device=device).unsqueeze(1)
+        k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
+        mask = (k_pos <= q_pos).view(1, 1, q_len, kv_len)
+
+        if doc_ids is not None:
+            if doc_ids.shape[1] == kv_len:
+                q_docs = doc_ids[:, past_len : past_len + q_len].unsqueeze(2)
+                k_docs = doc_ids.unsqueeze(1)
+                same_doc = (q_docs == k_docs).unsqueeze(1)
+                mask = mask & same_doc
+            elif doc_ids.shape[1] == q_len and past_len == 0:
+                same_doc = (doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)).unsqueeze(1)
+                mask = mask & same_doc
+
+        if attention_mask is not None:
+            if attention_mask.shape[1] == kv_len:
+                key_valid = attention_mask.bool()[:, None, None, :]
+                mask = mask & key_valid
+            elif attention_mask.shape[1] == q_len and past_len == 0:
+                key_valid = attention_mask.bool()[:, None, None, :]
+                mask = mask & key_valid
+
+        # Guard against all-False rows (e.g. leading padding) to prevent SDPA NaN
+        has_any = mask.any(dim=-1, keepdim=True)
+        first_col = (k_pos == 0).view(1, 1, 1, kv_len)
+        mask = mask | (~has_any & first_col)
+        return mask
+
+    def _run_coda_logits(
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        x = hidden
+        for block in self.coda:
+            x, _ = block(x, cos, sin, attn_mask=attn_mask)
+        x = self.final_norm(x)
+        return self.lm_head(x)
+
+    def _coda_ce_tail(
+        self,
+        hidden: torch.Tensor,
+        labels: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        logits = self._run_coda_logits(hidden, cos, sin, attn_mask)
+        bsz, seq_len, vocab = logits.shape
+        ce = F.cross_entropy(
+            logits.view(-1, vocab).float(),
+            labels.view(-1),
+            reduction="none",
+            ignore_index=-100,
+        )
+        return ce.view(bsz, seq_len)
+
+    def _coda_logprob_tail(
+        self,
+        hidden: torch.Tensor,
+        labels: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        return -self._coda_ce_tail(hidden, labels, cos, sin, attn_mask)
+
+    def _resolve_mgah_priors(self, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        n_loops = int(self.config.n_loops)
+        fast_seq = list(getattr(self.config, "mgah_fast_prior", [0.65, 0.23, 0.08, 0.04]))
+        deep_seq = list(getattr(self.config, "mgah_deep_prior", [0.15, 0.20, 0.30, 0.35]))
+
+        if len(fast_seq) != n_loops:
+            fast_seq = [0.65 * (0.35 ** r) for r in range(n_loops)]
+        if len(deep_seq) != n_loops:
+            deep_seq = [0.65 * (0.35 ** (n_loops - 1 - r)) for r in range(n_loops)]
+
+        p_fast = torch.tensor(fast_seq, device=device, dtype=torch.float32).clamp_min(1e-6)
+        p_fast = p_fast / p_fast.sum().clamp_min(1e-8)
+        p_deep = torch.tensor(deep_seq, device=device, dtype=torch.float32).clamp_min(1e-6)
+        p_deep = p_deep / p_deep.sum().clamp_min(1e-8)
+        return p_fast, p_deep
+
+    def _compute_memory_guidance(
+        self,
+        signals: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        valid_mask: Optional[torch.Tensor] = None,
+        update_ema: Optional[bool] = None,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """
+        Convert detached Mini-Engram signals `(alpha, rho)` into:
+          - `mem_features`: `(B, T, 2)` centered bypass features for `ExitGate`
+          - `mem_conf`: `(B, T)` EMA-standardized memory hit confidence in `(0, 1)`
+          - `dynamic_prior`: `(B, T, n_loops)` per-token halting prior interpolating fast vs deep
+        Strictly stop-gradient w.r.t. Engram parameters and token-local in eval/inference mode.
+        """
+        if signals is None or not bool(getattr(self.config, "use_memory_guided_halting", True)):
+            return None, None, None
+
+        alpha_det, rho_det = signals
+        alpha_f = alpha_det.detach().float()
+        rho_f = rho_det.detach().float()
+        device = alpha_f.device
+
+        raw_score = alpha_f * rho_f.clamp(0.0, 2.0)
+
+        do_update = self.training if update_ema is None else bool(update_ema)
+        if do_update:
+            with torch.no_grad():
+                if valid_mask is not None and bool(valid_mask.any().item()):
+                    vals = raw_score[valid_mask]
+                else:
+                    vals = raw_score.reshape(-1)
+                if vals.numel() > 0:
+                    batch_mean = vals.mean()
+                    if vals.numel() >= 2:
+                        batch_var = vals.var(unbiased=False).clamp_min(1e-4)
+                    else:
+                        batch_var = torch.tensor(0.04, device=device, dtype=torch.float32)
+
+                    if float(self.mgah_ema_initialized.item()) < 0.5:
+                        self.mgah_score_mean.copy_(batch_mean.to(self.mgah_score_mean.dtype))
+                        self.mgah_score_var.copy_(batch_var.to(self.mgah_score_var.dtype))
+                        self.mgah_ema_initialized.fill_(1.0)
+                    else:
+                        m = float(getattr(self.config, "mgah_ema_momentum", 0.02))
+                        new_mean = (1.0 - m) * self.mgah_score_mean.float() + m * batch_mean
+                        new_var = ((1.0 - m) * self.mgah_score_var.float() + m * batch_var).clamp_min(1e-4)
+                        self.mgah_score_mean.copy_(new_mean.to(self.mgah_score_mean.dtype))
+                        self.mgah_score_var.copy_(new_var.to(self.mgah_score_var.dtype))
+
+        mean = self.mgah_score_mean.float()
+        var = self.mgah_score_var.float().clamp_min(1e-4)
+        z = ((raw_score - mean) / torch.sqrt(var + 1e-5)).clamp(-4.0, 4.0)
+        mem_conf = torch.sigmoid(z)
+
+        mem_features = torch.stack(
+            (
+                mem_conf - 0.5,
+                torch.log1p(rho_f.clamp(0.0, 4.0)) - 0.3,
+            ),
+            dim=-1,
+        )
+
+        p_fast, p_deep = self._resolve_mgah_priors(device)
+        c_exp = mem_conf.unsqueeze(-1)
+        dynamic_prior = c_exp * p_fast.view(1, 1, -1) + (1.0 - c_exp) * p_deep.view(1, 1, -1)
+        dynamic_prior = dynamic_prior / dynamic_prior.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        return mem_features, mem_conf, dynamic_prior
+
+    def _encode_prelude(
+        self,
+        input_ids: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        doc_ids: Optional[torch.Tensor],
+        return_signals: bool = False,
+    ) -> Any:
+        h = self.tok_embeddings(input_ids)
+        if torch.is_autocast_enabled(h.device.type):
+            h = h.to(torch.get_autocast_dtype(h.device.type))
+        engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        for idx, block in enumerate(self.prelude):
+            h, _ = block(h, cos, sin, attn_mask=attn_mask)
+            if idx == 0 and self.engram is not None:
+                if return_signals:
+                    h, engram_signals = self.engram(
+                        h,
+                        input_ids,
+                        doc_ids=doc_ids,
+                        return_signals=True,
+                    )
+                else:
+                    h = self.engram(h, input_ids, doc_ids=doc_ids)
+        if return_signals:
+            return h, engram_signals
+        return h
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        labels: Optional[torch.Tensor] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        phase: str = "A",
+        early_exit_beta: float = 0.0,
+        p_prior: Optional[Sequence[float]] = None,
+        return_logits: bool = False,
+        aux_exit_idx: Optional[int] = None,
+    ) -> ModelOutput:
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+
+        cos, sin = self.rotary_emb(self.tok_embeddings.weight, seq_len=seq_len)
+        attn_mask = self.build_attention_mask(
+            q_len=seq_len,
+            kv_len=seq_len,
+            device=device,
+            doc_ids=doc_ids,
+            attention_mask=attention_mask,
+            past_len=0,
+        )
+
+        token_mask: Optional[torch.Tensor]
+        if attention_mask is not None:
+            token_mask = attention_mask.bool()
+        elif labels is not None:
+            token_mask = labels != -100
+        else:
+            token_mask = None
+
+        if labels is not None:
+            valid_mask = labels != -100
+        elif attention_mask is not None:
+            valid_mask = attention_mask.bool()
+        else:
+            valid_mask = torch.ones((bsz, seq_len), dtype=torch.bool, device=device)
+
+        valid_f = valid_mask.float()
+        valid_count = valid_f.sum().clamp_min(1.0)
+
+        use_mgah = bool(getattr(self.config, "use_memory_guided_halting", True) and self.engram is not None)
+        if use_mgah:
+            h, engram_signals = self._encode_prelude(
+                input_ids, cos, sin, attn_mask, doc_ids, return_signals=True
+            )
+            mem_features, mem_conf, dynamic_prior = self._compute_memory_guidance(
+                engram_signals, valid_mask=valid_mask
+            )
+        else:
+            h = self._encode_prelude(input_ids, cos, sin, attn_mask, doc_ids)
+            mem_features, mem_conf, dynamic_prior = None, None, None
+
+        exit_states, exit_probs_tok, core_stats = self.core.forward_all_loops(
+            h,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            token_mask=token_mask,
+            mem_features=mem_features,
+        )
+
+        use_ckpt = self.training and self.config.grad_checkpoint and torch.is_grad_enabled()
+
+        per_loop_ce: Optional[torch.Tensor] = None
+        ce_loss: Optional[torch.Tensor] = None
+        if labels is not None:
+            def _run_coda_ce_ckpt(h_r: torch.Tensor) -> torch.Tensor:
+                if use_ckpt:
+                    def _tail(
+                        h_in: torch.Tensor,
+                        lbl: torch.Tensor,
+                        c_t: torch.Tensor,
+                        s_t: torch.Tensor,
+                        *opt_mask: torch.Tensor,
+                    ) -> torch.Tensor:
+                        am = opt_mask[0] if len(opt_mask) > 0 else None
+                        return self._coda_ce_tail(h_in, lbl, c_t, s_t, am)
+
+                    tail_args: List[torch.Tensor] = [h_r, labels, cos, sin]
+                    if attn_mask is not None:
+                        tail_args.append(attn_mask)
+                    return checkpoint(_tail, *tail_args, use_reentrant=False)
+                return self._coda_ce_tail(h_r, labels, cos, sin, attn_mask)
+
+            if phase.upper() == "A" and self.training:
+                # Phase A: primarily supervise final K_max state (1 - w_aux) while stochastically
+                # warming up 1 intermediate exit (w_aux) so shallow exits stay aligned with Coda
+                # before Phase B starts (uses torch RNG for bit-exact checkpoint resume).
+                ce_last_tok = _run_coda_ce_ckpt(exit_states[-1])
+                ce_last = (ce_last_tok * valid_f).sum() / valid_count
+
+                w_aux = float(getattr(self.config, "phase_a_aux_exit_weight", 0.15))
+                if self.config.n_loops > 1 and w_aux > 0.0:
+                    if aux_exit_idx is not None:
+                        r_aux = int(aux_exit_idx) % (self.config.n_loops - 1)
+                    else:
+                        r_aux = int(input_ids[0, 0].item()) % (self.config.n_loops - 1)
+                    ce_aux_tok = _run_coda_ce_ckpt(exit_states[r_aux])
+                    ce_aux = (ce_aux_tok * valid_f).sum() / valid_count
+                    ce_loss = (1.0 - w_aux) * ce_last + w_aux * ce_aux
+                    plc = ce_last.detach().expand(self.config.n_loops).clone()
+                    plc[r_aux] = ce_aux.detach()
+                    per_loop_ce = plc
+                else:
+                    ce_loss = ce_last
+                    per_loop_ce = ce_last.detach().expand(self.config.n_loops).clone()
+            else:
+                ce_per_loop_tok: List[torch.Tensor] = [
+                    _run_coda_ce_ckpt(exit_states[r]) for r in range(self.config.n_loops)
+                ]
+                ce_stack = torch.stack(ce_per_loop_tok, dim=0)
+                per_loop_ce_t = (ce_stack * valid_f.unsqueeze(0)).sum(dim=(1, 2)) / valid_count
+                ponder_ce = ((exit_probs_tok * ce_stack).sum(dim=0) * valid_f).sum() / valid_count
+                ce_loss = per_loop_ce_t[-1] if phase.upper() == "A" else ponder_ce
+                per_loop_ce = per_loop_ce_t.detach()
+
+        logits: Optional[torch.Tensor] = None
+        if labels is None or return_logits:
+            # Align logit computation with per-loop Coda supervision (Coda per loop, then weight)
+            if not self.config.use_early_exit:
+                logits = self._run_coda_logits(exit_states[-1], cos, sin, attn_mask)
+            else:
+                logits_acc: Optional[torch.Tensor] = None
+                for r in range(self.config.n_loops):
+                    logits_r = self._run_coda_logits(exit_states[r], cos, sin, attn_mask)
+                    w_r = exit_probs_tok[r].unsqueeze(-1).to(logits_r.dtype)
+                    term = w_r * logits_r
+                    logits_acc = term if logits_acc is None else (logits_acc + term)
+                logits = logits_acc
+
+        p_tok = exit_probs_tok.permute(1, 2, 0)
+        exit_probs_mean = ((p_tok * valid_f.unsqueeze(-1)).sum(dim=(0, 1)) / valid_count).detach()
+        loop_indices = torch.arange(
+            1, self.config.n_loops + 1, device=device, dtype=torch.float32
+        )
+        expected_loops = (exit_probs_mean * loop_indices).sum().detach()
+
+        if phase.upper() == "B" and dynamic_prior is not None:
+            prior_t = dynamic_prior
+        else:
+            if p_prior is None:
+                if phase.upper() == "A" or self.config.n_loops != 4:
+                    prior_seq = [1.0 / float(self.config.n_loops)] * self.config.n_loops
+                else:
+                    prior_seq = [0.45, 0.27, 0.16, 0.12]
+            else:
+                prior_seq = list(p_prior)
+            prior_t = torch.tensor(prior_seq, device=device, dtype=torch.float32)
+            prior_t = (prior_t / prior_t.sum().clamp_min(1e-8)).view(1, 1, -1)
+
+        kl_tok = (
+            p_tok
+            * (torch.log(p_tok.clamp_min(1e-8)) - torch.log(prior_t.clamp_min(1e-8)))
+        ).sum(dim=-1)
+        kl_loss = (kl_tok * valid_f).sum() / valid_count
+
+        mgah_mem_conf: Optional[torch.Tensor] = None
+        mgah_exit_corr: Optional[torch.Tensor] = None
+        if mem_conf is not None:
+            with torch.no_grad():
+                mgah_mem_conf = (mem_conf * valid_f).sum() / valid_count
+                exp_loops_tok = (p_tok.detach() * loop_indices.view(1, 1, -1)).sum(dim=-1)
+                c_valid = mem_conf[valid_mask]
+                e_valid = exp_loops_tok[valid_mask]
+                if c_valid.numel() >= 2:
+                    c_cent = c_valid - c_valid.mean()
+                    e_cent = e_valid - e_valid.mean()
+                    denom_corr = c_cent.pow(2).sum().sqrt() * e_cent.pow(2).sum().sqrt()
+                    if float(denom_corr.item()) > 1e-8:
+                        mgah_exit_corr = (c_cent * e_cent).sum() / denom_corr
+                    else:
+                        mgah_exit_corr = torch.zeros((), device=device, dtype=torch.float32)
+                else:
+                    mgah_exit_corr = torch.zeros((), device=device, dtype=torch.float32)
+
+        total_loss: Optional[torch.Tensor] = None
+        if ce_loss is not None:
+            total_loss = (
+                ce_loss
+                + self.config.moe_aux_loss_weight * core_stats["aux_loss"]
+                + self.config.moe_z_loss_weight * core_stats["z_loss"]
+                + float(early_exit_beta) * kl_loss
+            )
+
+        return ModelOutput(
+            loss=total_loss,
+            ce_loss=ce_loss,
+            aux_loss=core_stats["aux_loss"],
+            z_loss=core_stats["z_loss"],
+            kl_loss=kl_loss,
+            per_loop_ce=per_loop_ce,
+            exit_probs=exit_probs_mean,
+            expected_loops=expected_loops,
+            moe_loads=core_stats["moe_loads"],
+            router_entropy=core_stats["router_entropy"],
+            hidden_delta=core_stats["hidden_delta"],
+            gate_means=core_stats["gate_means"],
+            logits=logits,
+            mgah_mem_conf=mgah_mem_conf,
+            mgah_exit_corr=mgah_exit_corr,
+        )
+
+    def compute_sequence_logprobs(
+        self,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
+        """Loop-by-loop VRAM-safe differentiable sequence log-probs for DPO/SimPO."""
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+
+        cos, sin = self.rotary_emb(self.tok_embeddings.weight, seq_len=seq_len)
+        attn_mask = self.build_attention_mask(
+            q_len=seq_len,
+            kv_len=seq_len,
+            device=device,
+            doc_ids=doc_ids,
+            attention_mask=attention_mask,
+            past_len=0,
+        )
+        token_mask = attention_mask.bool() if attention_mask is not None else (labels != -100)
+
+        use_mgah = bool(getattr(self.config, "use_memory_guided_halting", True) and self.engram is not None)
+        if use_mgah:
+            h, engram_signals = self._encode_prelude(
+                input_ids, cos, sin, attn_mask, doc_ids, return_signals=True
+            )
+            mem_features, _, _ = self._compute_memory_guidance(engram_signals, valid_mask=token_mask)
+        else:
+            h = self._encode_prelude(input_ids, cos, sin, attn_mask, doc_ids)
+            mem_features = None
+
+        exit_states, exit_probs_tok, core_stats = self.core.forward_all_loops(
+            h,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            token_mask=token_mask,
+            mem_features=mem_features,
+        )
+
+        use_ckpt = self.training and self.config.grad_checkpoint and torch.is_grad_enabled()
+        tok_lp_list: List[torch.Tensor] = []
+        for r in range(self.config.n_loops):
+            if use_ckpt:
+                def _lp_tail(
+                    h_r: torch.Tensor,
+                    lbl: torch.Tensor,
+                    c_t: torch.Tensor,
+                    s_t: torch.Tensor,
+                    *opt_mask: torch.Tensor,
+                ) -> torch.Tensor:
+                    am = opt_mask[0] if len(opt_mask) > 0 else None
+                    return self._coda_logprob_tail(h_r, lbl, c_t, s_t, am)
+
+                tail_args: List[torch.Tensor] = [exit_states[r], labels, cos, sin]
+                if attn_mask is not None:
+                    tail_args.append(attn_mask)
+                lp_r = checkpoint(_lp_tail, *tail_args, use_reentrant=False)
+            else:
+                lp_r = self._coda_logprob_tail(exit_states[r], labels, cos, sin, attn_mask)
+            tok_lp_list.append(lp_r)
+
+        tok_lp_stack = torch.stack(tok_lp_list, dim=0)
+        weighted_tok_lp = (exit_probs_tok * tok_lp_stack).sum(dim=0)
+
+        valid_mask = labels != -100
+        valid_f = valid_mask.float()
+        seq_logprobs = (weighted_tok_lp * valid_f).sum(dim=-1)
+        valid_token_counts = valid_mask.sum(dim=-1)
+
+        valid_total = valid_f.sum().clamp_min(1.0)
+        p_tok = exit_probs_tok.permute(1, 2, 0)
+        exit_probs_mean = ((p_tok * valid_f.unsqueeze(-1)).sum(dim=(0, 1)) / valid_total).detach()
+        loop_indices = torch.arange(
+            1, self.config.n_loops + 1, device=device, dtype=torch.float32
+        )
+        expected_loops = (exit_probs_mean * loop_indices).sum().detach()
+
+        aux_stats = {
+            "exit_probs": exit_probs_mean,
+            "expected_loops": expected_loops,
+            "aux_loss": core_stats["aux_loss"],
+            "z_loss": core_stats["z_loss"],
+        }
+        return seq_logprobs, valid_token_counts, aux_stats
+
+    def forward_inference(
+        self,
+        input_ids: torch.Tensor,
+        kv_cache: Optional[Dict[str, Any]] = None,
+        early_exit_threshold: Optional[float] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        use_cache: bool = True,
+    ) -> Dict[str, Any]:
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+
+        past_len = int(kv_cache["past_len"]) if kv_cache is not None else 0
+        prelude_past = kv_cache["prelude_kv"] if kv_cache is not None else [None] * self.config.n_prelude
+        core_past = kv_cache["core_kv"] if kv_cache is not None else [None] * self.config.n_core_layers
+        coda_past = kv_cache["coda_kv"] if kv_cache is not None else [None] * self.config.n_coda
+        engram_state = kv_cache["engram_state"] if kv_cache is not None else None
+
+        threshold = (
+            float(early_exit_threshold)
+            if early_exit_threshold is not None
+            else float(self.config.early_exit_threshold)
+        )
+
+        h = self.tok_embeddings(input_ids)
+        if torch.is_autocast_enabled(h.device.type):
+            h = h.to(torch.get_autocast_dtype(h.device.type))
+        cos_all, sin_all = self.rotary_emb(h, seq_len=past_len + seq_len)
+        cos = cos_all[:, :, past_len : past_len + seq_len, :]
+        sin = sin_all[:, :, past_len : past_len + seq_len, :]
+
+        attn_mask = self.build_attention_mask(
+            q_len=seq_len,
+            kv_len=past_len + seq_len,
+            device=device,
+            doc_ids=doc_ids,
+            attention_mask=attention_mask,
+            past_len=past_len,
+        )
+
+        new_prelude_kv: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
+        new_engram_state = None
+        engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        use_mgah = bool(getattr(self.config, "use_memory_guided_halting", True) and self.engram is not None)
+        for idx, block in enumerate(self.prelude):
+            h, p_kv = block(
+                h,
+                cos=cos,
+                sin=sin,
+                attn_mask=attn_mask,
+                kv_cache=prelude_past[idx],
+                past_len=past_len,
+                use_cache=use_cache,
+            )
+            new_prelude_kv.append(p_kv)
+            if idx == 0 and self.engram is not None:
+                prev_toks, conv_st = engram_state if engram_state is not None else (None, None)
+                if use_mgah:
+                    h, new_engram_state, engram_signals = self.engram(
+                        h,
+                        input_ids,
+                        doc_ids=doc_ids,
+                        prev_tokens=prev_toks,
+                        conv_state=conv_st,
+                        use_cache=True,
+                        return_signals=True,
+                    )
+                else:
+                    h, new_engram_state = self.engram(
+                        h,
+                        input_ids,
+                        doc_ids=doc_ids,
+                        prev_tokens=prev_toks,
+                        conv_state=conv_st,
+                        use_cache=True,
+                    )
+
+        mem_features: Optional[torch.Tensor] = None
+        if use_mgah and engram_signals is not None:
+            mem_features, _, _ = self._compute_memory_guidance(
+                engram_signals, valid_mask=None, update_ema=False
+            )
+
+        exit_state, new_core_kv, exit_steps = self.core.forward_inference(
+            h,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            kv_cache=core_past,
+            past_len=past_len,
+            early_exit_threshold=threshold,
+            use_cache=use_cache,
+            mem_features=mem_features,
+        )
+
+        new_coda_kv: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
+        c_h = exit_state
+        for idx, block in enumerate(self.coda):
+            c_h, c_kv = block(
+                c_h,
+                cos=cos,
+                sin=sin,
+                attn_mask=attn_mask,
+                kv_cache=coda_past[idx],
+                past_len=past_len,
+                use_cache=use_cache,
+            )
+            new_coda_kv.append(c_kv)
+
+        logits = self.lm_head(self.final_norm(c_h))
+
+        new_cache = (
+            {
+                "past_len": past_len + seq_len,
+                "prelude_kv": new_prelude_kv,
+                "core_kv": new_core_kv,
+                "coda_kv": new_coda_kv,
+                "engram_state": new_engram_state,
+            }
+            if use_cache
+            else None
+        )
+
+        return {
+            "logits": logits,
+            "kv_cache": new_cache,
+            "exit_steps": exit_steps,
+        }
+
+    @staticmethod
+    def _sample_next_token(
+        logits: torch.Tensor,
+        generated_history: List[int],
+        temperature: float,
+        top_p: float,
+        repetition_penalty: float,
+    ) -> int:
+        next_logits = logits[0].float().clone()
+
+        if repetition_penalty != 1.0 and len(generated_history) > 0:
+            unique_ids = torch.tensor(
+                list(set(generated_history)),
+                device=next_logits.device,
+                dtype=torch.long,
+            )
+            scores = next_logits[unique_ids]
+            scores = torch.where(
+                scores < 0,
+                scores * repetition_penalty,
+                scores / repetition_penalty,
+            )
+            next_logits[unique_ids] = scores
+
+        if temperature <= 0.0:
+            return int(torch.argmax(next_logits, dim=-1).item())
+
+        next_logits = next_logits / float(temperature)
+        if 0.0 < top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(next_logits, descending=True)
+            sorted_probs = F.softmax(sorted_logits, dim=-1)
+            cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+            sorted_indices_to_remove = cumulative_probs > top_p
+            sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+            sorted_indices_to_remove[..., 0] = False
+            indices_to_remove = sorted_indices[sorted_indices_to_remove]
+            next_logits[indices_to_remove] = float("-inf")
+
+        probs = F.softmax(next_logits, dim=-1)
+        next_tok = torch.multinomial(probs, num_samples=1)
+        return int(next_tok.item())
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 128,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.1,
+        early_exit_threshold: Optional[float] = None,
+        eos_token_ids: Optional[Sequence[int]] = None,
+        tokenizer: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        if input_ids.ndim == 1:
+            input_ids = input_ids.unsqueeze(0)
+        if input_ids.shape[0] != 1:
+            raise ValueError("generate() currently supports batch_size=1.")
+
+        was_training = self.training
+        self.eval()
+
+        stop_ids = (
+            set(eos_token_ids)
+            if eos_token_ids is not None
+            else {self.config.eos_token_id, self.config.im_end_token_id}
+        )
+
+        out = self.forward_inference(
+            input_ids,
+            kv_cache=None,
+            early_exit_threshold=early_exit_threshold,
+            use_cache=True,
+        )
+        kv_cache = out["kv_cache"]
+        prefill_exit_steps = out["exit_steps"]
+        last_logits = out["logits"][:, -1, :]
+
+        history_ids = input_ids[0].tolist()
+        generated_tokens: List[int] = []
+        token_exit_steps: List[int] = []
+
+        for _ in range(max_new_tokens):
+            next_id = self._sample_next_token(
+                last_logits,
+                generated_history=history_ids,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+            )
+            if next_id in stop_ids:
+                break
+
+            generated_tokens.append(next_id)
+            history_ids.append(next_id)
+
+            step_input = torch.tensor([[next_id]], device=input_ids.device, dtype=torch.long)
+            step_out = self.forward_inference(
+                step_input,
+                kv_cache=kv_cache,
+                early_exit_threshold=early_exit_threshold,
+                use_cache=True,
+            )
+            kv_cache = step_out["kv_cache"]
+            last_logits = step_out["logits"][:, -1, :]
+            token_exit_steps.append(int(step_out["exit_steps"][0, 0].item()))
+
+        if was_training:
+            self.train()
+
+        n_gen = len(token_exit_steps)
+        avg_exit = float(sum(token_exit_steps) / n_gen) if n_gen > 0 else 0.0
+        exit_dist = [
+            float(sum(1 for s in token_exit_steps if s == k) / n_gen) if n_gen > 0 else 0.0
+            for k in range(1, self.config.n_loops + 1)
+        ]
+        text = ""
+        if tokenizer is not None:
+            text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
+
+        full_seq = torch.tensor([history_ids], device=input_ids.device, dtype=torch.long)
+        return {
+            "text": text,
+            "tokens": generated_tokens,
+            "sequences": full_seq,
+            "token_exit_steps": token_exit_steps,
+            "avg_exit_steps": avg_exit,
+            "exit_distribution": exit_dist,
+            "prefill_exit_steps": prefill_exit_steps,
+        }

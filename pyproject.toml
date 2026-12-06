@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "myllm"
+version = "0.2.0"
+description = "LoopMind (灵环): Custom Loop-Recurrent MoE Language Model with Dynamic Early Exit"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5.0",
+    "tokenizers>=0.20.0",
+    "safetensors>=0.4.0",
+    "peft>=0.14.0",
+    "modelscope>=1.20.0",
+    "pyyaml>=6.0",
+    "numpy>=1.26.0",
+    "pyarrow>=15.0.0",
+    "requests>=2.31.0",
+    "tqdm>=4.66.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["myllm*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-v --tb=short"

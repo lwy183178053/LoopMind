@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import random
+import signal
+from typing import Any, Dict, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from .controller import TrainingController
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def resolve_device_and_dtype(device_str: str, dtype_str: str) -> Tuple[torch.device, torch.dtype]:
+    if device_str.startswith("cuda") and not torch.cuda.is_available():
+        device = torch.device("cpu")
+    else:
+        device = torch.device(device_str)
+    dtype = getattr(torch, dtype_str, torch.bfloat16)
+    if not isinstance(dtype, torch.dtype):
+        dtype = torch.bfloat16
+    return device, dtype
+
+
+def configure_cuda_backend(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+
+def append_jsonl(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def get_vram_gb(device: torch.device) -> Tuple[float, float]:
+    if device.type != "cuda":
+        return 0.0, 0.0
+    alloc = float(torch.cuda.memory_allocated(device)) / (1024.0 ** 3)
+    peak = float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 3)
+    return alloc, peak
+
+
+def maybe_compile_model(model: nn.Module, enabled: bool, device: torch.device) -> nn.Module:
+    """Compile model with torch.compile when requested and supported (e.g., Linux CUDA)."""
+    if not enabled or device.type != "cuda":
+        return model
+    try:
+        return torch.compile(model)
+    except Exception as exc:
+        print(f"[LoopMind] torch.compile unavailable on this platform ({exc}); continuing eagerly.")
+        return model
+
+
+def register_cli_signals(controller: TrainingController, label: str = "LoopMind") -> None:
+    def _handler(signum, _frame) -> None:
+        print(f"\n[{label}] Received signal {signum}; saving checkpoint and stopping cleanly...")
+        controller.request_stop()
+
+    signal.signal(signal.SIGINT, _handler)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handler)
