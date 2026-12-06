@@ -207,3 +207,8 @@ class FineGrainedMoE(nn.Module):
                 self.load_bias[r_idx].clamp_(-5.0, 5.0)
         self._accum_counts.zero_()
         self._accum_tokens.zero_()
+
+    @torch.no_grad()
+    def reset_load_bias_accum(self) -> None:
+        self._accum_counts.zero_()
+        self._accum_tokens.zero_()

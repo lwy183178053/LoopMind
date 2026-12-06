@@ -18,6 +18,7 @@ from safetensors.torch import load_model as safetensors_load_model
 from ..config import AppConfig, ModelConfig, _filter_kwargs
 from ..data.tokenizer import BilingualTokenizer
 from ..model.architecture import MyLLMLoopMoE
+from ..train.lora_utils import ensure_fp32_moe_biases
 
 
 def _dir_size_mb(path: Path) -> float:
@@ -370,8 +371,9 @@ class ModelManager:
 
             with safe_open(str(base_weights_file), framework="pt", device="cpu") as f:
                 keys = list(f.keys())
+                key_set = set(keys)
                 if keys:
-                    ref_key = "tok_embeddings.weight" if "tok_embeddings.weight" in keys else keys[0]
+                    ref_key = "tok_embeddings.weight" if "tok_embeddings.weight" in key_set else keys[0]
                     saved_dtype = f.get_tensor(ref_key).dtype
                     if saved_dtype != next(model.parameters()).dtype:
                         model.to(dtype=saved_dtype)
@@ -383,16 +385,18 @@ class ModelManager:
                                 if mod.load_bias.dtype != bias_dtype:
                                     mod.load_bias = mod.load_bias.to(dtype=bias_dtype)
                         break
+                for buf_name in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
+                    if buf_name in key_set:
+                        buf_dtype = f.get_tensor(buf_name).dtype
+                        buf = getattr(model, buf_name, None)
+                        if isinstance(buf, torch.Tensor) and buf.dtype != buf_dtype:
+                            setattr(model, buf_name, buf.to(dtype=buf_dtype))
 
             safetensors_load_model(model, str(base_weights_file), strict=True)
             if model_cfg.tie_word_embeddings:
                 model.tie_weights()
 
-            for mod in model.modules():
-                if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
-                    if mod.load_bias.dtype != torch.float32:
-                        mod.load_bias = mod.load_bias.float()
-
+            ensure_fp32_moe_biases(model)
             self._apply_moe_biases(model, base_dir / "moe_biases.pt")
 
             if adapter_dir is not None:
@@ -404,10 +408,7 @@ class ModelManager:
                     self._apply_moe_biases(model, biases_in_ckpt)
 
             model = model.to(device=target_device, dtype=target_dtype)
-            for mod in model.modules():
-                if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
-                    if mod.load_bias.dtype != torch.float32:
-                        mod.load_bias = mod.load_bias.float()
+            ensure_fp32_moe_biases(model)
             model.eval()
 
             tok_path_candidates: List[Path] = []

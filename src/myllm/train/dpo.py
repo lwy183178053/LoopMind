@@ -398,8 +398,9 @@ class DPOTrainer:
 
                 torch.nn.utils.clip_grad_norm_(self._trainable_params, float(self.tcfg.dpo_grad_clip))
                 self.optimizer.step()
+                # Keep base load_bias strictly frozen during Stage 3 so disable_adapter() reference stays immutable
                 with torch.no_grad():
-                    unwrap_model(self.model).update_load_bias()
+                    unwrap_model(self.model).reset_load_bias_accum()
 
                 self.global_step += 1
                 self.scheduler.step(self.global_step)

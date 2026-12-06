@@ -305,6 +305,9 @@ class SFTTrainer:
                 sum_z = 0.0
                 sum_kl = 0.0
                 sum_exp_loops = 0.0
+                sum_mgah_conf = 0.0
+                sum_mgah_corr = 0.0
+                mgah_count = 0
                 per_loop_ce_acc = None
                 exit_probs_acc = None
                 moe_loads_acc = None
@@ -335,6 +338,7 @@ class SFTTrainer:
                             phase="B",
                             early_exit_beta=float(self.mcfg.early_exit_beta),
                             p_prior=self.tcfg.phase_b_prior,
+                            update_mgah_ema=False,
                         )
                     assert out.loss is not None
                     (out.loss / float(accum_steps)).backward()
@@ -345,6 +349,10 @@ class SFTTrainer:
                     sum_z += float(out.z_loss.item())
                     sum_kl += float(out.kl_loss.item())
                     sum_exp_loops += float(out.expected_loops.item())
+                    if out.mgah_mem_conf is not None and out.mgah_exit_corr is not None:
+                        sum_mgah_conf += float(out.mgah_mem_conf.item())
+                        sum_mgah_corr += float(out.mgah_exit_corr.item())
+                        mgah_count += 1
 
                     if out.per_loop_ce is not None:
                         t = out.per_loop_ce.detach().cpu().float()
@@ -403,6 +411,9 @@ class SFTTrainer:
                     "tokens_per_sec": float(step_tokens) / elapsed,
                     "timestamp": time.time(),
                 }
+                if mgah_count > 0:
+                    metrics["mgah_mem_conf"] = sum_mgah_conf / float(mgah_count)
+                    metrics["mgah_exit_corr"] = sum_mgah_corr / float(mgah_count)
 
                 if self.global_step % eval_interval == 0:
                     val_loss = self.evaluate()

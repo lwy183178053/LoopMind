@@ -522,8 +522,13 @@ class RecurrentCore(nn.Module):
             can_sparse_prefill = (
                 use_reuse_mode and r >= 1 and bsz == 1 and seq_len > 1 and bool(exited.any().item())
             )
+            # Only compact KV cache in batched decode once >= 25% of sequences have exited (avoids bandwidth overhead)
             can_sparse_batch_decode = (
-                use_reuse_mode and r >= 1 and bsz > 1 and seq_len == 1 and bool(exited.any().item())
+                use_reuse_mode
+                and r >= 1
+                and bsz > 1
+                and seq_len == 1
+                and (int(exited[:, 0].sum().item()) * 4 >= bsz)
             )
 
             if can_sparse_prefill:

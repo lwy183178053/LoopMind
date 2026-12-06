@@ -141,6 +141,12 @@ class MyLLMLoopMoE(nn.Module):
             if layer.use_moe:
                 layer.moe.update_load_bias(gamma=gamma)
 
+    @torch.no_grad()
+    def reset_load_bias_accum(self) -> None:
+        for layer in self.core.layers:
+            if layer.use_moe:
+                layer.moe.reset_load_bias_accum()
+
     @staticmethod
     def build_attention_mask(
         q_len: int,
@@ -345,6 +351,7 @@ class MyLLMLoopMoE(nn.Module):
         p_prior: Optional[Sequence[float]] = None,
         return_logits: bool = False,
         aux_exit_idx: Optional[int] = None,
+        update_mgah_ema: Optional[bool] = None,
     ) -> ModelOutput:
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -383,7 +390,7 @@ class MyLLMLoopMoE(nn.Module):
                 input_ids, cos, sin, attn_mask, doc_ids, return_signals=True
             )
             mem_features, mem_conf, dynamic_prior = self._compute_memory_guidance(
-                engram_signals, valid_mask=valid_mask
+                engram_signals, valid_mask=valid_mask, update_ema=update_mgah_ema
             )
         else:
             h = self._encode_prelude(input_ids, cos, sin, attn_mask, doc_ids)
@@ -433,7 +440,7 @@ class MyLLMLoopMoE(nn.Module):
                     if aux_exit_idx is not None:
                         r_aux = int(aux_exit_idx) % (self.config.n_loops - 1)
                     else:
-                        r_aux = int(input_ids[0, 0].item()) % (self.config.n_loops - 1)
+                        r_aux = int(input_ids.sum().item()) % (self.config.n_loops - 1)
                     ce_aux_tok = _run_coda_ce_ckpt(exit_states[r_aux])
                     ce_aux = (ce_aux_tok * valid_f).sum() / valid_count
                     ce_loss = (1.0 - w_aux) * ce_last + w_aux * ce_aux
@@ -566,7 +573,10 @@ class MyLLMLoopMoE(nn.Module):
             h, engram_signals = self._encode_prelude(
                 input_ids, cos, sin, attn_mask, doc_ids, return_signals=True
             )
-            mem_features, _, _ = self._compute_memory_guidance(engram_signals, valid_mask=token_mask)
+            # Freeze MGAH EMA during sequence logprob scoring so DPO policy & disable_adapter() ref stay strictly identical
+            mem_features, _, _ = self._compute_memory_guidance(
+                engram_signals, valid_mask=token_mask, update_ema=False
+            )
         else:
             h = self._encode_prelude(input_ids, cos, sin, attn_mask, doc_ids)
             mem_features = None

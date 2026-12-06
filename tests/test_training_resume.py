@@ -427,16 +427,24 @@ def test_stage2_sft_replay_masking_and_loop_controls_persistence(tmp_path: Path)
     assert 0.08 <= (n_pre / len(replay_ds)) <= 0.12
 
     trainer = SFTTrainer(cfg, max_steps=2, train_dataset=replay_ds)
-    # Verify routed_experts are frozen, LoRA + loop controls are trainable
+    # Verify routed_experts are frozen, LoRA + loop controls (incl. exit_mem_proj) are trainable
     trainable_names = [n for n, p in trainer.model.named_parameters() if p.requires_grad]
     assert any("lora_" in n for n in trainable_names)
     assert any("depth_queries" in n for n in trainable_names)
     assert any("exit_proj" in n for n in trainable_names)
+    assert any("exit_mem_proj" in n for n in trainable_names)
     assert any("routers" in n for n in trainable_names)
     assert not any("routed_experts" in n for n in trainable_names)
 
+    # MGAH EMA stats calibrated in Stage 1 must stay frozen during Stage 2 SFT
+    sft_base = unwrap_model(trainer.model)
+    ema_mean_before_sft = sft_base.mgah_score_mean.detach().clone()
+    ema_var_before_sft = sft_base.mgah_score_var.detach().clone()
+
     res1 = trainer.train()
     assert res1["global_step"] == 2
+    assert torch.equal(sft_base.mgah_score_mean, ema_mean_before_sft)
+    assert torch.equal(sft_base.mgah_score_var, ema_var_before_sft)
     step2_dir = tmp_path / "checkpoints/stage2/step_000002"
     assert (step2_dir / "adapter/adapter_model.safetensors").exists()
     assert (step2_dir / "loop_controls.safetensors").exists()
@@ -482,8 +490,35 @@ def test_stage3_non_destructive_merge_dpo_and_simpo(tmp_path: Path):
 
     # Standard DPO with disable_adapter() + pause/resume
     dpo_a = DPOTrainer(cfg, max_steps=2, train_dataset=dpo_ds)
+    dpo_base = unwrap_model(dpo_a.model)
+    with torch.no_grad():
+        # Give exit_mem_proj non-zero weights so any EMA drift immediately breaks pol_lp == ref_lp
+        dpo_base.core.exit_gate.exit_mem_proj.weight.fill_(1.25)
+    ema_mean_before_dpo = dpo_base.mgah_score_mean.detach().clone()
+    ema_var_before_dpo = dpo_base.mgah_score_var.detach().clone()
+    load_bias_before_dpo = dpo_base.core.layers[0].moe.load_bias.detach().clone()
+
+    # Step 0 exact Reference Model equivalence: in .train() mode with zero-init LoRA, pol_lp == ref_lp
+    dpo_a.model.train()
+    sample0 = dpo_a._collate_fn([dpo_ds[0], dpo_ds[1]])
+    pol_lp0, _, _ = dpo_a.model.compute_sequence_logprobs(
+        sample0["chosen_input_ids"], sample0["chosen_labels"], attention_mask=sample0["chosen_attention_mask"]
+    )
+    with dpo_a.model.disable_adapter():
+        with torch.no_grad():
+            ref_lp0, _, _ = dpo_a.model.compute_sequence_logprobs(
+                sample0["chosen_input_ids"], sample0["chosen_labels"], attention_mask=sample0["chosen_attention_mask"]
+            )
+    torch.testing.assert_close(pol_lp0.detach(), ref_lp0, atol=1e-6, rtol=1e-6)
+    assert torch.equal(dpo_base.mgah_score_mean, ema_mean_before_dpo)
+    assert torch.equal(dpo_base.mgah_score_var, ema_var_before_dpo)
+
     res_a = dpo_a.train()
     assert res_a["global_step"] == 2
+    # Both MGAH EMA and MoE load_bias must stay strictly immutable across DPO steps
+    assert torch.equal(dpo_base.mgah_score_mean, ema_mean_before_dpo)
+    assert torch.equal(dpo_base.mgah_score_var, ema_var_before_dpo)
+    assert torch.equal(dpo_base.core.layers[0].moe.load_bias, load_bias_before_dpo)
 
     # Stage 1 weights on disk must be completely untouched
     s1_sha_after = hashlib.sha256(s1_weights.read_bytes()).hexdigest()
