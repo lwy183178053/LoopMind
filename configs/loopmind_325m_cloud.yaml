@@ -131,8 +131,8 @@ train:
     - 0.27
     - 0.16
     - 0.12
-  sft_micro_batch_size: 8
-  sft_grad_accum_steps: 4
+  sft_micro_batch_size: 4
+  sft_grad_accum_steps: 8
   sft_total_steps: 3500
   sft_warmup_steps: 150
   sft_lr: 0.0002
@@ -143,8 +143,8 @@ train:
   sft_eval_interval: 250
   sft_save_interval: 500
   sft_log_interval: 20
-  dpo_micro_batch_size: 4
-  dpo_grad_accum_steps: 4
+  dpo_micro_batch_size: 2
+  dpo_grad_accum_steps: 8
   dpo_total_steps: 600
   dpo_warmup_steps: 40
   dpo_lr: 0.00002
