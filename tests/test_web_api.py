@@ -610,4 +610,26 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
             t_done = [ev for ev in t_events if ev.get("type") == "done"][-1]
             assert t_done["early_exit_threshold"] == pytest.approx(0.92)
 
+        # 11. Concurrent multi-dialog requests: status endpoint must stay non-blocking during active stream
+        import concurrent.futures
+
+        def _run_stream(prompt_text: str) -> int:
+            with client.stream(
+                "POST",
+                "/api/infer/generate/stream",
+                json={"prompt": prompt_text, "max_new_tokens": 6, "temperature": 0.0},
+            ) as sr:
+                assert sr.status_code == 200
+                lines = [ln for ln in sr.iter_lines() if ln.startswith("data: ")]
+                assert lines[-1] == "data: [DONE]"
+                return len(lines)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(_run_stream, "Hello world")
+            f2 = pool.submit(_run_stream, "你好世界")
+            f_status = pool.submit(lambda: client.get("/api/model/status").status_code)
+            assert f_status.result(timeout=10) == 200
+            assert f1.result(timeout=20) >= 2
+            assert f2.result(timeout=20) >= 2
+
         assert client.post("/api/model/unload").status_code == 200

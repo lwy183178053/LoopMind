@@ -108,6 +108,7 @@ class ModelManager:
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         self.config = config or AppConfig()
         self._lock = threading.RLock()
+        self._meta_lock = threading.RLock()
         self.model: Optional[torch.nn.Module] = None
         self.tokenizer: Optional[BilingualTokenizer] = None
         self.device: Optional[torch.device] = None
@@ -510,27 +511,29 @@ class ModelManager:
             else:
                 stage_label = ckpt.parent.name
 
-            self.model = model
-            self.tokenizer = tokenizer
-            self.device = target_device
-            self.dtype = target_dtype
-            self._loaded_info = {
-                "loaded": True,
-                "checkpoint_path": str(ckpt.resolve()),
-                "base_path": str(base_dir.resolve()),
-                "lora_path": str(adapter_dir.resolve()) if adapter_dir is not None else None,
-                "has_lora": adapter_dir is not None,
-                "device": str(target_device),
-                "dtype": str(target_dtype).replace("torch.", ""),
-                "stage": stage_label,
-                "step": ts.get("global_step") or _parse_step_from_name(ckpt.name) or 0,
-                "vocab_size": model_cfg.vocab_size,
-                "max_seq_len": model_cfg.max_seq_len,
-                "n_loops": model_cfg.n_loops,
-                "param_count": sum(p.numel() for p in model.parameters()),
-            }
+            with self._meta_lock:
+                self.model = model
+                self.tokenizer = tokenizer
+                self.device = target_device
+                self.dtype = target_dtype
+                self._loaded_info = {
+                    "loaded": True,
+                    "checkpoint_path": str(ckpt.resolve()),
+                    "base_path": str(base_dir.resolve()),
+                    "lora_path": str(adapter_dir.resolve()) if adapter_dir is not None else None,
+                    "has_lora": adapter_dir is not None,
+                    "device": str(target_device),
+                    "dtype": str(target_dtype).replace("torch.", ""),
+                    "stage": stage_label,
+                    "step": ts.get("global_step") or _parse_step_from_name(ckpt.name) or 0,
+                    "vocab_size": model_cfg.vocab_size,
+                    "max_seq_len": model_cfg.max_seq_len,
+                    "n_loops": model_cfg.n_loops,
+                    "param_count": sum(p.numel() for p in model.parameters()),
+                }
+                loaded_snapshot = dict(self._loaded_info)
             return {
-                **self._loaded_info,
+                **loaded_snapshot,
                 "vram": self.get_vram_stats(),
             }
 
@@ -539,17 +542,18 @@ class ModelManager:
             vram_before = self.get_vram_stats()
             had_model = self.model is not None
 
-            if self.model is not None:
+            with self._meta_lock:
+                old_model = self.model
+                self.model = None
+                self.tokenizer = None
+                self.device = None
+                self.dtype = None
+                self._loaded_info = None
+            if old_model is not None:
                 try:
-                    # Move off GPU first if needed, then drop references
-                    del self.model
+                    del old_model
                 except Exception:
                     pass
-                self.model = None
-            self.tokenizer = None
-            self.device = None
-            self.dtype = None
-            self._loaded_info = None
 
             gc.collect()
             if torch.cuda.is_available():
@@ -576,7 +580,7 @@ class ModelManager:
             }
 
     def get_status(self) -> Dict[str, Any]:
-        with self._lock:
+        with self._meta_lock:
             if self.model is None or self._loaded_info is None:
                 return {
                     "loaded": False,
@@ -587,10 +591,11 @@ class ModelManager:
                     "dtype": None,
                     "vram": self.get_vram_stats(),
                 }
-            return {
-                **self._loaded_info,
-                "vram": self.get_vram_stats(),
-            }
+            snapshot = dict(self._loaded_info)
+        return {
+            **snapshot,
+            "vram": self.get_vram_stats(),
+        }
 
     def _decode_token_items(
         self, token_ids: Sequence[int], exit_steps: Sequence[int]
@@ -673,27 +678,28 @@ class ModelManager:
         system_prompt: Optional[str] = None,
         enable_thinking: Optional[bool] = None,
     ) -> str:
-        with self._lock:
-            if self.tokenizer is None:
-                raise RuntimeError("No model/tokenizer is currently loaded.")
-            normalized: List[Dict[str, str]] = []
-            if system_prompt and (
-                len(messages) == 0 or messages[0].get("role", "").strip() != "system"
-            ):
-                normalized.append({"role": "system", "content": system_prompt})
-            for msg in messages:
-                normalized.append(
-                    {
-                        "role": str(msg.get("role", "user")).strip(),
-                        "content": str(msg.get("content", "")),
-                    }
-                )
-            prompt = self.tokenizer.apply_chat_template(
-                normalized, add_generation_prompt=True
+        with self._meta_lock:
+            tok = self.tokenizer
+        if tok is None:
+            raise RuntimeError("No model/tokenizer is currently loaded.")
+        normalized: List[Dict[str, str]] = []
+        if system_prompt and (
+            len(messages) == 0 or messages[0].get("role", "").strip() != "system"
+        ):
+            normalized.append({"role": "system", "content": system_prompt})
+        for msg in messages:
+            normalized.append(
+                {
+                    "role": str(msg.get("role", "user")).strip(),
+                    "content": str(msg.get("content", "")),
+                }
             )
-            if enable_thinking is True:
-                prompt += "<think>\n"
-            return prompt
+        prompt = tok.apply_chat_template(
+            normalized, add_generation_prompt=True
+        )
+        if enable_thinking is True:
+            prompt += "<think>\n"
+        return prompt
 
     @torch.inference_mode()
     def generate(
@@ -814,7 +820,11 @@ class ModelManager:
         cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Yield incremental delta events `{"type": "delta", "delta": ..., "exit_step": ...}` and a final `done` event."""
+        if cancel_event is not None and cancel_event.is_set():
+            return
         with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return
             if self.model is None or self.tokenizer is None or self.device is None:
                 raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
 

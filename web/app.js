@@ -21,8 +21,7 @@
     enableThinking: false,
     reasoningEffort: "medium", // "low" | "medium" | "high" | "custom"
     showLoopBadges: false,
-    isGenerating: false,
-    abortController: null,
+    activeStreams: new Map(), // sessionId -> { abortController, msg }
     isComposing: false,
     stageFilter: "all",
     checkpoints: [],
@@ -434,23 +433,41 @@
     return sess;
   }
 
+  function isSessionGenerating(sessionId) {
+    return Boolean(sessionId && state.activeStreams.has(sessionId));
+  }
+
+  function isActiveSessionGenerating() {
+    return isSessionGenerating(state.activeSessionId);
+  }
+
   function startNewChat() {
-    if (state.isGenerating) return;
+    if (state.activeSessionId === null) {
+      el.chatInput.focus();
+      showToast("已在空白新对话中");
+      return;
+    }
     state.activeSessionId = null;
     renderHistorySidebar();
     renderChatView();
+    updateSendButtonState();
     el.chatInput.focus();
   }
 
   function selectSession(sessionId) {
-    if (state.isGenerating) return;
+    if (state.activeSessionId === sessionId) return;
     state.activeSessionId = sessionId;
     renderHistorySidebar();
     renderChatView();
+    updateSendButtonState();
   }
 
   function deleteSession(sessionId) {
-    if (state.isGenerating) return;
+    const active = state.activeStreams.get(sessionId);
+    if (active && active.abortController) {
+      active.abortController.abort();
+      state.activeStreams.delete(sessionId);
+    }
     state.sessions = state.sessions.filter((s) => s.id !== sessionId);
     if (state.activeSessionId === sessionId) {
       state.activeSessionId = null;
@@ -458,6 +475,7 @@
     saveSessionsToStorage();
     renderHistorySidebar();
     renderChatView();
+    updateSendButtonState();
   }
 
   function getTimeGroupLabel(ts) {
@@ -527,6 +545,13 @@
         e.stopPropagation();
         deleteSession(sess.id);
       });
+
+      if (isSessionGenerating(sess.id)) {
+        const liveDot = document.createElement("span");
+        liveDot.className = "history-item-live-dot";
+        liveDot.title = "后台生成/排队中";
+        item.appendChild(liveDot);
+      }
 
       item.appendChild(titleSpan);
       item.appendChild(delBtn);
@@ -609,7 +634,7 @@
         footer.appendChild(copyBtn);
       }
 
-      if (index === totalCount - 1 && !state.isGenerating) {
+      if (index === totalCount - 1 && !isActiveSessionGenerating()) {
         const regenBtn = document.createElement("button");
         regenBtn.className = "msg-action-btn";
         regenBtn.type = "button";
@@ -910,16 +935,17 @@
   }
 
   function updateSendButtonState() {
+    const generatingHere = isActiveSessionGenerating();
     const hasText = el.chatInput.value.trim().length > 0;
-    el.btnSend.disabled = !state.isGenerating && !hasText;
-    el.btnSend.classList.toggle("is-stopping", state.isGenerating);
-    el.btnSend.title = state.isGenerating ? "停止生成" : "发送 (Enter)";
-    el.btnSend.setAttribute("aria-label", state.isGenerating ? "停止生成" : "发送消息");
+    el.btnSend.disabled = !generatingHere && !hasText;
+    el.btnSend.classList.toggle("is-stopping", generatingHere);
+    el.btnSend.title = generatingHere ? "停止当前对话生成" : "发送 (Enter)";
+    el.btnSend.setAttribute("aria-label", generatingHere ? "停止当前对话生成" : "发送消息");
     const arrow = el.btnSend.querySelector(".icon-send-arrow");
     const stopIcon = el.btnSend.querySelector(".icon-stop-square");
     if (arrow && stopIcon) {
-      arrow.classList.toggle("hidden", state.isGenerating);
-      stopIcon.classList.toggle("hidden", !state.isGenerating);
+      arrow.classList.toggle("hidden", generatingHere);
+      stopIcon.classList.toggle("hidden", !generatingHere);
     }
   }
 
@@ -993,7 +1019,8 @@
     renderDeepThinkButton();
   }
 
-  function updateStreamingMessageDOM(msg) {
+  function updateStreamingMessageDOM(sess, msg) {
+    if (sess.id !== state.activeSessionId) return;
     const rows = el.chatMessages.querySelectorAll(".msg-row.msg-assistant");
     const lastRow = rows[rows.length - 1];
     if (!lastRow) {
@@ -1021,15 +1048,18 @@
   }
 
   async function runInferenceForSession(sess) {
-    state.isGenerating = true;
+    if (isSessionGenerating(sess.id)) return;
     const abortCtrl = new AbortController();
-    state.abortController = abortCtrl;
-    updateSendButtonState();
-
     const streamingMsg = { role: "assistant", content: "", tokens: [], pending: true };
+    state.activeStreams.set(sess.id, { abortController: abortCtrl, msg: streamingMsg });
+
     sess.messages.push(streamingMsg);
     sess.updatedAt = Date.now();
-    renderChatView();
+    renderHistorySidebar();
+    if (sess.id === state.activeSessionId) {
+      renderChatView();
+    }
+    updateSendButtonState();
 
     const params = getInferenceParams();
     const useCustomThr = state.reasoningEffort === "custom";
@@ -1106,7 +1136,7 @@
         requestAnimationFrame(() => {
           rafScheduled = false;
           if (streamingMsg.pending) {
-            updateStreamingMessageDOM(streamingMsg);
+            updateStreamingMessageDOM(sess, streamingMsg);
           }
         });
       };
@@ -1192,13 +1222,15 @@
         abortedByUser = true;
         streamingMsg.pending = false;
         if (!streamingMsg.content) {
-          sess.messages.pop();
+          const idx = sess.messages.indexOf(streamingMsg);
+          if (idx !== -1) sess.messages.splice(idx, 1);
         }
         sess.updatedAt = Date.now();
         saveSessionsToStorage();
         showToast("已停止生成");
       } else {
-        sess.messages.pop();
+        const idx = sess.messages.indexOf(streamingMsg);
+        if (idx !== -1) sess.messages.splice(idx, 1);
         sess.messages.push({
           role: "assistant",
           content: "推理请求失败：" + (err && err.message ? err.message : String(err)),
@@ -1207,19 +1239,20 @@
         sess.updatedAt = Date.now();
       }
     } finally {
-      state.isGenerating = false;
-      state.abortController = null;
+      state.activeStreams.delete(sess.id);
       updateSendButtonState();
       renderHistorySidebar();
-      renderChatView();
-      if (abortedByUser) {
-        el.chatInput.focus();
+      if (sess.id === state.activeSessionId) {
+        renderChatView();
+        if (abortedByUser) {
+          el.chatInput.focus();
+        }
       }
     }
   }
 
   async function handleSendMessage() {
-    if (state.isGenerating) return;
+    if (isActiveSessionGenerating()) return;
     const text = el.chatInput.value.trim();
     if (!text) return;
 
@@ -1243,7 +1276,7 @@
   }
 
   async function regenerateLastReply() {
-    if (state.isGenerating) return;
+    if (isActiveSessionGenerating()) return;
     if (!state.modelStatus.loaded) {
       showToast("请先加载一个本地模型权重", true);
       openModal();
@@ -1419,9 +1452,10 @@
     });
 
     el.btnSend.addEventListener("click", () => {
-      if (state.isGenerating) {
-        if (state.abortController) {
-          state.abortController.abort();
+      if (isActiveSessionGenerating()) {
+        const active = state.activeStreams.get(state.activeSessionId);
+        if (active && active.abortController) {
+          active.abortController.abort();
         }
         return;
       }
