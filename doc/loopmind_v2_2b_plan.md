@@ -1,0 +1,170 @@
+# LoopMind v2（灵环 2B）架构规格与单卡 A100 训练规划
+
+> **定位**：基于 LoopMind-325M 全流程验证经验与最新 Loop Transformer（如 GLM-5.4、Ouro）工程教训升级的下一代主力端侧/本地大模型。  
+> **目标硬件**：单张免费 NVIDIA A100（80GB 优先；兼容 40GB）完成预训练与长上下文退火 + 本地 RTX 5070（12 GB）全速推理与 LoRA 后训练。  
+> **选定方案**：方案 A — **`d_model = 2048`，`4 : 10 : 4 × 3 轮`，细粒度 MoE `1 共享 + 24 路由 (Top-4)`**（总参 **`2.21B`** / 单字唯一激活 **`0.88B`**）。
+
+---
+
+## 1. 核心架构参数（方案 A 定稿）
+
+| 模块 | 参数项 | 选定值 | 设计理由与对比 |
+|---|---|---|---|
+| **主干宽度** | `d_model` | **`2048`** | 对标 Qwen3-1.7B / DeepSeek-V2-Lite，语义通道宽裕 |
+| **注意力 (GQA)** | `n_q_heads / n_kv_heads / head_dim` | **`16 / 4 / 128`** | 4:1 GQA 省显存；`head_dim = 128` 拥有 64 组 RoPE 频率，16K~32K 长文召回远强于 `64` |
+| **层结构 (`4:10:4`)** | `n_prelude / n_core_layers / n_coda` | **`4 / 10 / 4`** | **18 物理层**；前后各 4 个独立层专职浅层理解与流畅表达，防止共享挤压 |
+| **循环深度** | `n_loops` | **`3` 轮** | 有效深度：**第 1 轮 `18` 层 / 第 2 轮 `28` 层 / 第 3 轮 `38` 层**，天然对应 `Low / Medium / High` 三档 |
+| **前置/后置 Dense FFN** | `d_ff_dense` | **`5632`**（SwiGLU） | 约 `2.75 × d_model`，保证通用文笔、指令遵循不偏科 |
+| **Core 细粒度 MoE** | `n_shared / n_routed / top_k` | **`1 共享 + 24 路由 (Top-4)`** | `d_ff_shared = 1024`，`d_ff_expert = 1024`，细粒度专家专精分工强于粗粒度 Top-2 |
+| **Mini-Engram 记忆** | `engram_buckets / engram_dim` | **`131,072 × 256`**（2g + 3g） | ~67M 几乎零计算开销的静态知识外挂；独立优化器组 `4× AdamW LR, WD=0.0`；`conv.weight` 零初始化 |
+| **词表** | `vocab_size` | **`49,152`**（64 的倍数） | 落在 `uint16`（0..65535）省存储，中文压缩率较 32K 提升约 15% |
+| **特殊 Token 预留** | 控制 / 思考 / 工具 / 多模态 | 完整预留（见下节） | 预留 `<think>`、`<tool_call>` 及 4 个 `<\|image_*\|>` 槽位，未来零痛外挂 SigLIP |
+| **循环增强机制** | 门控 / 残差 / 早停 / KV | **GLM 逐 Token 门控 + Kimi AttnRes + MGAH 记忆引导早停 + `reuse_loop0` 完整历史 KV（+256 滑窗增量 KV）** | 保持全注意力 FlashAttention（绝不用稀疏索引复用，避免超长上下文丢工具定义） |
+| **初始化** | 参数初始化策略 | **μP + 残差输出深度缩放** | 输入矩阵 `std = 1 / sqrt(d_in)`，残差输出 `o_proj / down_proj` 额外除以 `sqrt(2 × 38)`；控制门保持零步恒等保护 |
+| **上下文扩展** | `max_seq_len` / `rope_theta` | **`2048/4096 → 16384 → 32768`** | `rope_theta`: `100,000 → 1,000,000`（ABF 渐进扩窗） |
+
+### 1.1 特殊 Token 词表槽位规划（训练新 BPE 分词器时固化）
+- `0..7`：`<pad>`, `<bos>`, `<eos>`, `<|im_start|>`, `<|im_end|>`, `<unk>`, `<think>`, `</think>`
+- `8..15`：`<|tool_list_start|>`, `<|tool_list_end|>`, `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`, `<|reserved_0|>`, `<|reserved_1|>`
+- `16..19`：`<|image_start|>`, `<|image_pad|>`, `<|image_end|>`, `<|vision_sep|>`（纯文本训练阶段零开销，未来接 SigLIP 视觉编码器直接启用）
+
+### 1.2 精确参数量与显存预算
+
+| 指标 | 数值 | 备注 |
+|---|---|---|
+| **总参数量** | **`2.21B`** | Embedding `100.7M` + Engram `67.1M` + Dense 8 层 `361M` + Core MoE 10 层 `1.68B` |
+| **单字唯一激活参数** | **`0.88B`** | 仅激活 4/24 路由专家 + 1 共享专家 |
+| **3 轮满算等效计算量** | **`1.72B`** | 日常 MGAH 平均早停在 `~2.0` 轮时，实际等效仅 **`~1.30B`** |
+| **推理显存（BF16 权重）** | **`4.42 GB`** | 本地 RTX 5070（12 GB）轻松常驻 |
+| **32K 上下文 KV-Cache** | **`1.12 GB`** | 18 物理层 × `reuse_loop0` 共享，较标准 38 层模型省 **2.1×** 显存 |
+| **本地 5070 满载 32K 推理** | **`~5.6 GB`** | 12 GB 显卡余量超 6 GB，可同时多开对话 |
+| **训练静态显存（BF16+FP32 优化器）** | **`27.2 GB`** | A100 80GB 宽裕运行；A100 40GB 开 `grad_checkpoint=true` 可安全运行 |
+
+---
+
+## 2. 吸取 GLM-5.4 经验：保留什么 vs 坚决避什么坑
+
+| 维度 | GLM-5.4 实测表现 / 槽点 | LoopMind v2 应对方案 |
+|---|---|---|
+| **循环速度与过度思考** | 无按词早停，每个字硬算满 2 轮 + 过度长考，用户普遍嫌慢、烧 Token | 坚持 **MGAH 记忆引导按 Token 动态早停** + 前端/API 严格解耦独立 `enable_thinking` 开关与 `Low/Medium/High` 循环档位 |
+| **长上下文工具遗忘** | 第 2 轮复用第 1 轮稀疏注意力索引，超长文偶发丢开头工具定义 | 1.5B~2B 规模下**绝不使用稀疏索引复用**，使用全注意力 FlashAttention + 完整历史 KV（+256 局部滑窗更新） |
+| **偏科与文笔发僵** | 后期过度偏向 Coding RL，日常对话发僵、人情味下降 | 预训练与 SFT 严控中英通用/代码/数学均衡比例 + 10% 预训练 Replay + 通用中文偏好 DPO |
+| **循环架构优点** | 足够厚的前后非循环层 + 逐 Token 门控精炼，复杂代码/逻辑审查极细心 | 保留 **`4 : 10 : 4`** 厚前后层 + 逐 Token 门控渐进更新 + 3 轮克制循环 |
+
+---
+
+## 3. 四阶段加速训练流程（单张 A100 80GB 约 14~18 天吃满 20B~25B）
+
+借鉴 GLM-5.4「**先直通高速吃知识 → 再开循环练深思**」的提速策略，比全程 3 轮从头硬跑节省约 **30% 训练时间**：
+
+### Stage 1A：1 轮直通高速打底（前 50% 语料，`0 → 10B` tokens，约 5~6 天）
+- **机制**：`n_loops_active = 1`（相当于标准 18 层 `2.21B / 0.88B` 激活 MoE，单卡 A100 80G 预计 **`~20,000 tok/s ≈ 1.7B/天`**），上下文 `2048`（或 `4096`），`rope_theta = 100,000`。
+- **目标**：用最高吞吐快速把词表、中英知识、代码语法、MoE 24 专家专业分工与 Engram 记忆桶全部灌满；同时持续预热 MGAH EMA 统计量（不介入早停）。
+- **优化器**：`MuonAdamW`（`muon_lr = 3e-3`，`adamw_lr = 6e-4`，`engram_lr = 2.4e-3, wd = 0.0`），WSD 平台期 `1.0×` LR，总批次 `262,144` ~ `524,288` tokens/step。
+
+### Stage 1B：激活 3 轮循环 + MGAH 联合训练（中段 35% 语料，`10B → 18B` tokens，约 7~8 天）
+- **机制**：开启全部 `n_loops = 3`（有效深度 `18 → 38` 层），激活各轮独立 Norm / Router / 逐 Token 门控（偏置 `-1.0` 起步温和打开，零步平稳过渡不掉 Loss）与 Kimi AttnRes。
+- **阶段细分**：
+  - 前半段（Phase A-Loop，`10B → 13B`）：均匀 KL 锚定 + 辅助退出监督，让第 1、2、3 轮都学会稳定出高质量表征；
+  - 后半段（Phase B-MGAH，`13B → 18B`）：启用 MGAH 记忆引导双先验（`fast_prior = [0.70, 0.22, 0.08]`，`deep_prior = [0.15, 0.30, 0.55]`），学会“简单词 1 轮秒过、难题 3 轮深思”。
+- **保存点**：在 `18B` 处保存满学习率完整优化器快照 `stable_end`。
+
+### Stage 1C：高质退火 + 渐进长上下文扩展（最后 15% 语料，`18B → 22B` tokens，约 3~4 天）
+- **两步渐进扩窗（ABF）**：
+  1. `18B → 20.5B`：上下文 `8192`，`rope_theta = 500,000`，语料切为超高纯度合成教材 + 数学推理 + 整仓库代码拼接，WSD 开始缓降；
+  2. `20.5B → 22B`：上下文 `16384`（A100 80GB 充裕时冲 **`32768`**），`rope_theta = 1,000,000`，WSD 余弦退火至 `0.05× LR`，产出最终 **v2 超级底座**！
+
+### Stage 2 & 3：均衡后训练（本地 RTX 5070 或 A100 半天收官）
+- **Stage 2 Super-SFT（支持 4K ~ 16K）**：
+  - 均衡混训：**通用中英指令 35% + 深度 CoT (`<think>`) 35% + 工具调用 (`<tool_call>`) 20% + 长文检索/总结 10%** + **10% 预训练 Replay 防遗忘**。
+  - 解冻 LoRA (`r=32, alpha=64`) + 循环控制参数（`norms / gates / depth_queries / exit_gate / routers`）+ 特殊 Token 嵌入行（`0..15`），冻结 `routed_experts` 与 MGAH EMA。
+  - 训练同时支持开/关显式 `<think>` 思考模式。
+- **Stage 3 人类偏好对齐（DPO / SimPO）**：
+  - `Zhihu-RLHF` + `Infinity-Preference` + 代码/推理正负偏好对，拉齐自然中文对话质感、去“机器人味”与拒答/幻觉控制。
+
+---
+
+## 4. `20B ~ 25B` 语料配比与滚动省盘流水线
+
+### 4.1 预训练语料配方（全开源免审核，`hf-mirror` / 魔搭直下）
+
+| 类别 | 占比 | 目标 Token 量 | 核心数据源 |
+|---|---|---|---|
+| **中文高质量知识** | ~50% | `11B` | `opencsg/Fineweb-Edu-Chinese-V2.1`（4_5 高分档后续分片）、`BAAI/CCI3-HQ` |
+| **英文高质量教材** | ~25% | `5.5B` | `HuggingFaceTB/smollm-corpus`（`cosmopedia-v2` + `fineweb-edu-dedup`）、`FineWeb-Edu` |
+| **代码专项** | ~12% | `2.7B` | `smollm-corpus/python-edu`、`bigcode/starcoderdata`（Python/JS/TS/C++/SQL/Markdown 精选） |
+| **数学与逻辑专项** | ~10% | `2.3B` | `HuggingFaceTB/finemath`（`finemath-4plus`）、`open-web-math` |
+| **长文/代码仓库退火** | ~3% | `0.8B+` | 长篇维基/学术论文/同仓库多文件拼接（8K~32K 原生连续块） |
+
+### 4.2 滚动分桶喂料器（Rolling Shard Pipeline）
+- 按 `2B tokens / 桶` 切片（每桶 `tokens.bin` 仅 `4 GB`，优化边界索引后总计 `~4.2 GB/桶`）。
+- 若 A100 磁盘 `< 150 GB`：后台 CPU 边下载清洗下一桶 → GPU 吃完当前桶立刻自动清理旧桶 → `--reset-cursor` 无缝衔接下一桶；**50 GB 硬盘即可吃满 25B~50B tokens，GPU 零空等**。
+
+---
+
+## 5. 可选扩展：低成本升级多模态与知识蒸馏
+
+1. **可选提分大杀器 — On-Policy / Logit 知识蒸馏**：
+   - 若希望在 `20B` 预算内直接摸到 `100B+` 语料的效果，可在 Stage 1C 退火或 Stage 2 阶段引入强教师模型（如 Qwen3-32B / DeepSeek）的 Top-K Logits 软标签蒸馏，同等 token 效率可再翻 `2× ~ 3×`。
+2. **可选后期外挂视觉多模态（纯文本收官后再做）**：
+   - 冻结开源 **`SigLIP-SO400M`** + 轻量 2 层 MLP 投影器（~6M），利用预留的 `<|image_*|>` token，1 天即可完成视觉对齐与图文/OCR/截图代码问答微调，完全不伤纯文本底座。
+
+---
+
+## 6. 客观评测体系（EvalScope）与跑分预期
+
+统一使用项目已集成的 [eval_evalscope.py](file:///e:/AllProject/python项目/MyLLM/scripts/eval_evalscope.py) 在 8 个维度做客观打分：
+- **中文综合知识**：`C-Eval`、`CMMLU`
+- **数学与逻辑推理**：`GSM8K`、`MATH-500`
+- **代码能力**：`HumanEval`、`MBPP`
+- **指令与工具能力**：`IFEval`、`BFCL`（Function Calling 准确率）
+- **长上下文召回**：`Needle-in-a-Haystack`（4K / 16K / 32K）
+
+### 现实且客观的战力定位（吃满 `20B ~ 25B` 高纯度语料 + 4K CoT/Tools 后训练）
+- **明显超越**：`TinyLlama-1.1B (3T)`、`OpenELM-1.1B`、`Pythia-2.8B`、`Qwen1.5-0.5B` 等早代千亿 token 级与 0.5B 级开源模型。
+- **正面竞争 / 追平**：`Llama-3.2-1B-Instruct`、`SmolLM-1.7B`、`Qwen2-0.5B-Instruct`、`Gemma-2B (v1)` 梯队。
+- **局部跨级亮点**：凭借 38 有效层循环 + 精选 R1-Distill CoT + 3.2 万工具数据，在 **GSM8K（目标 55%~70%）**、**中文指令流畅度**、**工具调用规范性** 上可逼近 `Qwen2.5-1.5B-Instruct` 的体验。
+- **客观差距（数据量天花板）**：`Qwen3-1.7B` 吃了 `36T`（36 万亿）tokens，是 `20B` 的 ~1,800 倍，因此在**冷门百科/长尾知识题（C-Eval/CMMLU）**上仍会有客观差距；架构本身已完全对标，后续若持续喂到 `100B+` tokens 或叠加教师模型 Logit 蒸馏即可直接正面硬刚。
+
+---
+
+## 7. v2 配置文件草案（待拿到 A100 后生成 `configs/loopmind_2b_v2.yaml`）
+
+```yaml
+model:
+  model_name: LoopMind-2B
+  vocab_size: 49152
+  d_model: 2048
+  max_seq_len: 4096          # Stage 1C 扩至 16384 / 32768
+  n_q_heads: 16
+  n_kv_heads: 4
+  head_dim: 128
+  rope_theta: 100000.0       # 16K/32K 时扩至 1000000.0
+  n_prelude: 4
+  n_core_layers: 10
+  n_coda: 4
+  n_loops: 3                 # Stage 1A 先 1 轮直通，Stage 1B/1C 开启 3 轮
+  early_exit_threshold: 0.78
+  loop_kv_mode: reuse_loop0  # v2 升级支持 +256 局部滑窗更新 KV
+  d_ff_dense: 5632
+  n_shared_experts: 1
+  d_ff_shared_expert: 1024
+  n_routed_experts: 24
+  top_k: 4
+  d_ff_expert: 1024
+  engram_buckets: 131072
+  engram_dim: 256
+  engram_conv_kernel: 4
+  tie_word_embeddings: true
+  use_engram: true
+  use_moe: true
+  use_early_exit: true
+  use_memory_guided_halting: true
+  mgah_fast_prior: [0.70, 0.22, 0.08]
+  mgah_deep_prior: [0.15, 0.30, 0.55]
+  loop_independent_norm: true
+  loop_independent_router: true
+  loop_gated_update: true
+  residual_mode: attnres
+  init_mode: mup_depth_scaled
+```
