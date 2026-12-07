@@ -428,6 +428,7 @@ def test_dpo_dataset_formatting_and_collate(tmp_path: Path) -> None:
         processed_dir=str(proc_dir),
         dpo_max_seq_len=256,
         val_ratio=0.0,
+        include_loopmind_identity=False,
     )
     stats = prepare_dpo_corpus(dcfg, tokenizer=tok)
     assert stats["train"] == 2  # 1 filtered because chosen == rejected
@@ -556,17 +557,19 @@ def test_download_range_resume_and_parallel(tmp_path: Path) -> None:
 def test_build_dataset_specs_matches_spec() -> None:
     specs = build_dataset_specs(DataConfig())
     # Default: 240 fineweb_zh + 2 cosmopedia-100k + 1 khanacademy + 2 openstax + 2 wikihow
-    #          + 2 alpaca + 1 infinity + 1 orca (hh_rlhf_cn disabled by default) = 251
-    assert len(specs) == 251
+    #          + 2 alpaca + 1 infinity_instruct + 1 infinity_preference + 1 zhihu_rlhf + 1 orca = 253
+    assert len(specs) == 253
     assert any(s.dataset_id == "opencsg/Fineweb-Edu-Chinese-V2.1" for s in specs)
     assert any(s.dataset_id == "HuggingFaceTB/cosmopedia-100k" for s in specs)
     assert any(s.dataset_id == "AI-ModelScope/alpaca-gpt4-data-zh" for s in specs)
     assert any(s.dataset_id == "BAAI/Infinity-Instruct" for s in specs)
+    assert any(s.dataset_id == "BAAI/Infinity-Preference" for s in specs)
+    assert any(s.dataset_id == "AI-ModelScope/zhihu_rlhf_3k" for s in specs)
     assert not any(s.dataset_id == "AI-ModelScope/hh_rlhf_cn" for s in specs)
     assert any(s.dataset_id == "AI-ModelScope/orca_dpo_pairs" for s in specs)
 
     specs_with_hh = build_dataset_specs(DataConfig(include_hh_rlhf_cn=True))
-    assert len(specs_with_hh) == 255
+    assert len(specs_with_hh) == 257
     assert any(s.dataset_id == "AI-ModelScope/hh_rlhf_cn" for s in specs_with_hh)
 
 

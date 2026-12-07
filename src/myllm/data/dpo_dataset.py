@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset
 
@@ -18,6 +20,7 @@ from myllm.data.cleaners import (
     is_clean_conversation,
     is_val_split,
 )
+from myllm.data.identity import build_loopmind_identity_dpo_pairs
 from myllm.data.tokenizer import BilingualTokenizer
 
 
@@ -102,6 +105,76 @@ def _load_orca_dpo_file(path: Path) -> List[Tuple[List[Dict[str, str]], str, str
                 ctx.append({"role": "system", "content": sys_txt})
             ctx.append({"role": "user", "content": question})
             pairs.append((ctx, chosen, rejected))
+    return pairs
+
+
+def _load_infinity_preference_file(path: Path) -> List[Tuple[List[Dict[str, str]], str, str]]:
+    """Load `BAAI/Infinity-Preference` parquet (`chosen`/`rejected` OpenAI-style message lists)."""
+    pairs: List[Tuple[List[Dict[str, str]], str, str]] = []
+    if not path.exists():
+        return pairs
+    pf = pq.ParquetFile(path)
+    for rb in pf.iter_batches(batch_size=2048):
+        for rec in rb.to_pylist():
+            raw_c = rec.get("chosen")
+            raw_r = rec.get("rejected")
+            if not isinstance(raw_c, list) or not isinstance(raw_r, list) or len(raw_c) < 2 or len(raw_r) < 2:
+                continue
+
+            def _norm_role(r: object) -> Optional[str]:
+                s = str(r or "").lower().strip()
+                if s in ("human", "user"):
+                    return "user"
+                if s in ("assistant", "gpt"):
+                    return "assistant"
+                if s == "system":
+                    return "system"
+                return None
+
+            c_last = raw_c[-1]
+            r_last = raw_r[-1]
+            if not isinstance(c_last, dict) or not isinstance(r_last, dict):
+                continue
+            if _norm_role(c_last.get("role")) != "assistant" or _norm_role(r_last.get("role")) != "assistant":
+                continue
+
+            chosen = _extract_text_field(c_last.get("content"))
+            rejected = _extract_text_field(r_last.get("content"))
+            if not chosen or not rejected or chosen == rejected:
+                continue
+
+            ctx: List[Dict[str, str]] = []
+            for turn in raw_c[:-1]:
+                if not isinstance(turn, dict):
+                    continue
+                role = _norm_role(turn.get("role"))
+                txt = _extract_text_field(turn.get("content"))
+                if role and txt:
+                    ctx.append({"role": role, "content": txt})
+            if not ctx or not any(m["role"] == "user" for m in ctx):
+                prompt_fb = clean_text(str(rec.get("prompt") or ""))
+                if not prompt_fb:
+                    continue
+                ctx = [{"role": "user", "content": prompt_fb}]
+            pairs.append((ctx, chosen, rejected))
+    return pairs
+
+
+def _load_zhihu_rlhf_file(path: Path) -> List[Tuple[List[Dict[str, str]], str, str]]:
+    """Load `AI-ModelScope/zhihu_rlhf_3k` TSV (`prompt`, `chosen`, `rejected`)."""
+    pairs: List[Tuple[List[Dict[str, str]], str, str]] = []
+    if not path.exists():
+        return pairs
+    csv.field_size_limit(10 * 1024 * 1024)
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for rec in reader:
+            prompt = clean_text(str(rec.get("prompt") or ""))
+            chosen = _extract_text_field(rec.get("chosen"))
+            rejected = _extract_text_field(rec.get("rejected"))
+            if not prompt or not chosen or not rejected or chosen == rejected:
+                continue
+            pairs.append(([{"role": "user", "content": prompt}], chosen, rejected))
     return pairs
 
 
@@ -204,6 +277,12 @@ def prepare_dpo_corpus(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     all_pairs: List[Tuple[List[Dict[str, str]], str, str]] = []
+    if cfg.include_infinity_preference:
+        all_pairs.extend(
+            _load_infinity_preference_file(raw_root / "dpo/infinity_preference/train-00000-of-00001.parquet")
+        )
+    if cfg.include_zhihu_rlhf:
+        all_pairs.extend(_load_zhihu_rlhf_file(raw_root / "dpo/zhihu_rlhf_3k/zhihu_3k_rlfh.tsv"))
     for fname in (
         "helpful_base_cn_train.jsonl",
         "helpful_base_en_train.jsonl",
@@ -246,6 +325,12 @@ def prepare_dpo_corpus(
             en_pairs.append((ctx, chosen, rejected))
 
     balanced = balance_bilingual_lists(zh_pairs, en_pairs, zh_ratio=cfg.zh_en_balance_ratio)
+    if cfg.include_loopmind_identity:
+        balanced = list(balanced) + build_loopmind_identity_dpo_pairs(
+            brand_en=cfg.model_brand_name,
+            brand_zh=cfg.model_brand_zh,
+            repeat=max(1, cfg.identity_repeat_count),
+        )
 
     train_path = out_dir / "dpo_train.jsonl"
     val_path = out_dir / "dpo_val.jsonl"

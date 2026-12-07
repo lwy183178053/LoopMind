@@ -94,6 +94,8 @@ class DataConfig:
     include_cosmopedia_wikihow: bool = True
     include_wikitext: bool = False
     include_hh_rlhf_cn: bool = False
+    include_infinity_preference: bool = True
+    include_zhihu_rlhf: bool = True
     infinity_instruct_max_samples: int = 80000
     sft_max_seq_len: int = 1024
     dpo_max_seq_len: int = 1024

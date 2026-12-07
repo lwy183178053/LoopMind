@@ -169,6 +169,30 @@ def build_dataset_specs(cfg: DataConfig) -> List[DatasetFileSpec]:
                 )
             )
 
+    # DPO ZH/EN: BAAI/Infinity-Preference (high-quality modern preference pairs)
+    if cfg.include_infinity_preference:
+        specs.append(
+            DatasetFileSpec(
+                stage="dpo",
+                lang="bilingual",
+                dataset_id="BAAI/Infinity-Preference",
+                remote_path="train-00000-of-00001.parquet",
+                local_rel_path="dpo/infinity_preference/train-00000-of-00001.parquet",
+            )
+        )
+
+    # DPO ZH: AI-ModelScope/zhihu_rlhf_3k (native Chinese Zhihu Q&A preference pairs)
+    if cfg.include_zhihu_rlhf:
+        specs.append(
+            DatasetFileSpec(
+                stage="dpo",
+                lang="zh",
+                dataset_id="AI-ModelScope/zhihu_rlhf_3k",
+                remote_path="zhihu_3k_rlfh.tsv",
+                local_rel_path="dpo/zhihu_rlhf_3k/zhihu_3k_rlfh.tsv",
+            )
+        )
+
     # DPO EN: AI-ModelScope/orca_dpo_pairs
     specs.append(
         DatasetFileSpec(

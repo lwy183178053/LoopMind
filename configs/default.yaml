@@ -86,6 +86,8 @@ data:
   include_cosmopedia_wikihow: true
   include_wikitext: false
   include_hh_rlhf_cn: false
+  include_infinity_preference: true
+  include_zhihu_rlhf: true
   infinity_instruct_max_samples: 80000
   sft_max_seq_len: 1024
   dpo_max_seq_len: 1024
