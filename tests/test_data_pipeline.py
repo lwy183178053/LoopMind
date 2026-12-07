@@ -103,7 +103,7 @@ def test_config_and_peft_compat(tmp_path: Path) -> None:
     assert cloud_cfg.train.use_compile is True
     assert cloud_cfg.train.use_bf16_weights is True
     assert cloud_cfg.train.pretrain_micro_batch_size == 6
-    assert cloud_cfg.train.pretrain_total_steps == 16000
+    assert cloud_cfg.train.pretrain_total_steps == 24000
 
 
 def test_cleaners_dedup_lang_and_split() -> None:

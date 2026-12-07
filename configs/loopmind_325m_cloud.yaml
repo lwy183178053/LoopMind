@@ -1,7 +1,7 @@
 # LoopMind-325M (灵环) — Cloud Linux RTX 4090 (24 GB) Benchmarked High-Speed Preset
 # Uses Core No-GC + Coda-only GC + in-place full-loop torch.compile + native BF16 weights (with FP32
-# master copies inside MuonAdamW) + B=6 x accum=10 (~61.4K tok/step, ~17.6-19.3 GB VRAM, ~15.3K tok/s).
-# 16,000 steps ≈ 0.98B tokens (~18-19 hours on 4090); Phase A 0..70%, Phase B 70..100% (WSD decay 85..100%).
+# master copies inside MuonAdamW) + B=6 x accum=10 (~61.4K tok/step, ~17.7-19.3 GB VRAM, ~15.8K tok/s).
+# 24,000 steps ≈ 1.475B tokens (100% of clean 1.465B corpus); Phase A 0..70%, Phase B 70..100% (WSD decay 85..100%).
 
 model:
   model_name: LoopMind-325M
@@ -114,7 +114,7 @@ train:
   keep_last_checkpoints: 2
   pretrain_micro_batch_size: 6
   pretrain_grad_accum_steps: 10
-  pretrain_total_steps: 16000
+  pretrain_total_steps: 24000
   pretrain_warmup_steps: 400
   pretrain_phase_a_ratio: 0.70
   pretrain_decay_start_ratio: 0.85

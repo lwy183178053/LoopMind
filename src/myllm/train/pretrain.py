@@ -126,6 +126,14 @@ class PretrainTrainer:
             self.best_val_loss = ts.get("best_val_loss")
             self.metrics_history = list(loaded.get("metrics_history", []))
             self._last_saved_step = self.global_step
+            # Support seamless WSD schedule extension when resuming with a larger `pretrain_total_steps`
+            if self.scheduler.total_steps != self.schedule_total_steps:
+                self.scheduler.total_steps = self.schedule_total_steps
+                self.scheduler.decay_start_step = max(
+                    self.scheduler.warmup_steps,
+                    min(self.schedule_total_steps, self.decay_start_steps),
+                )
+                self.scheduler._apply_lr(self.global_step)
 
         self.model = maybe_compile_model(
             self._raw_model,
