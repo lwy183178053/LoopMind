@@ -136,10 +136,12 @@ class TrainConfig:
     pretrain_save_stable_snapshot: bool = True
     pretrain_muon_lr: float = 3e-3
     pretrain_adamw_lr: float = 6e-4
+    pretrain_engram_lr_mult: float = 4.0
     pretrain_weight_decay: float = 0.01
     pretrain_min_lr_ratio: float = 0.05
     pretrain_grad_clip: float = 1.0
     pretrain_eval_interval: int = 500
+    pretrain_eval_max_batches: int = 100
     pretrain_save_interval: int = 1000
     pretrain_log_interval: int = 20
     pretrain_probe_interval: int = 2000

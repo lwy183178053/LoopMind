@@ -81,6 +81,7 @@ class PretrainTrainer:
             self._raw_model,
             muon_lr=self.tcfg.pretrain_muon_lr,
             adamw_lr=self.tcfg.pretrain_adamw_lr,
+            engram_lr_mult=float(getattr(self.tcfg, "pretrain_engram_lr_mult", 4.0)),
             weight_decay=self.tcfg.pretrain_weight_decay,
         )
         self.scheduler = WSDScheduler(
@@ -181,9 +182,12 @@ class PretrainTrainer:
         muon_lr = 0.0
         adamw_lr = 0.0
         for g in self.optimizer.param_groups:
-            if g.get("group_type") == "muon":
+            gtype = g.get("group_type")
+            if gtype == "muon":
                 muon_lr = float(g["lr"])
-            else:
+            elif gtype == "adamw":
+                adamw_lr = float(g["lr"])
+            elif adamw_lr == 0.0:
                 adamw_lr = float(g["lr"])
         return muon_lr, adamw_lr
 
@@ -208,12 +212,18 @@ class PretrainTrainer:
         return ckpt_dir
 
     @torch.no_grad()
-    def evaluate(self, max_batches: int = 20) -> Optional[float]:
+    def evaluate(self, max_batches: Optional[int] = None) -> Optional[float]:
         if self.val_dataset is None or len(self.val_dataset) == 0:
+            self._last_eval_metrics = {}
             return None
         was_training = self.model.training
         self.model.eval()
 
+        limit = (
+            int(getattr(self.tcfg, "pretrain_eval_max_batches", 100))
+            if max_batches is None
+            else int(max_batches)
+        )
         loader = DataLoader(
             self.val_dataset,
             batch_size=self.tcfg.pretrain_micro_batch_size,
@@ -223,8 +233,10 @@ class PretrainTrainer:
         )
         phase, p_prior, ee_beta = self.get_phase_params(self.global_step)
         losses: List[float] = []
+        ce_last_losses: List[float] = []
+        ponder_losses: List[float] = []
         for idx, batch in enumerate(loader):
-            if idx >= max_batches:
+            if limit > 0 and idx >= limit:
                 break
             with torch.amp.autocast(
                 device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
@@ -240,12 +252,26 @@ class PretrainTrainer:
                 )
             if out.ce_loss is not None:
                 losses.append(float(out.ce_loss.item()))
+            if out.per_loop_ce is not None and out.per_loop_ce.numel() > 0:
+                ce_last_losses.append(float(out.per_loop_ce[-1].item()))
+            if out.ponder_ce is not None:
+                ponder_losses.append(float(out.ponder_ce.item()))
+            elif out.ce_loss is not None:
+                ponder_losses.append(float(out.ce_loss.item()))
 
         if was_training:
             self.model.train()
         if not losses:
+            self._last_eval_metrics = {}
             return None
         val_loss = float(sum(losses) / len(losses))
+        val_ce_last = float(sum(ce_last_losses) / len(ce_last_losses)) if ce_last_losses else val_loss
+        val_ponder_ce = float(sum(ponder_losses) / len(ponder_losses)) if ponder_losses else val_loss
+        self._last_eval_metrics = {
+            "val_loss": val_loss,
+            "val_ce_last": val_ce_last,
+            "val_ponder_ce": val_ponder_ce,
+        }
         if self.best_val_loss is None or val_loss < self.best_val_loss:
             self.best_val_loss = val_loss
         return val_loss
@@ -396,6 +422,7 @@ class PretrainTrainer:
                 self.optimizer.step()
                 with torch.no_grad():
                     self._raw_model.update_load_bias()
+                    self._raw_model.update_mgah_ema()
 
                 self.global_step += 1
                 self.scheduler.step(self.global_step)
@@ -437,10 +464,14 @@ class PretrainTrainer:
                     metrics["mgah_mem_conf"] = sum_mgah_conf / float(mgah_count)
                     metrics["mgah_exit_corr"] = sum_mgah_corr / float(mgah_count)
 
-                if self.global_step % eval_interval == 0:
-                    val_loss = self.evaluate()
+                is_final_step = self.global_step >= self.schedule_total_steps
+                if self.global_step % eval_interval == 0 or is_final_step:
+                    val_loss = self.evaluate(max_batches=0 if is_final_step else None)
                     if val_loss is not None:
                         metrics["val_loss"] = val_loss
+                        if getattr(self, "_last_eval_metrics", None):
+                            metrics["val_ce_last"] = self._last_eval_metrics["val_ce_last"]
+                            metrics["val_ponder_ce"] = self._last_eval_metrics["val_ponder_ce"]
 
                 if self.global_step % probe_interval == 0:
                     probes = self.run_probes()

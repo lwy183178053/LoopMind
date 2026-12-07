@@ -118,10 +118,12 @@ train:
   pretrain_save_stable_snapshot: true
   pretrain_muon_lr: 0.003
   pretrain_adamw_lr: 0.0006
+  pretrain_engram_lr_mult: 4.0
   pretrain_weight_decay: 0.01
   pretrain_min_lr_ratio: 0.05
   pretrain_grad_clip: 1.0
   pretrain_eval_interval: 500
+  pretrain_eval_max_batches: 100
   pretrain_save_interval: 1000
   pretrain_log_interval: 20
   pretrain_probe_interval: 2000

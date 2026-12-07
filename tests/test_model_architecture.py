@@ -537,20 +537,37 @@ def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
     )
     model = MyLLMLoopMoE(cfg).train()
 
-    # Zero-init guarantee on exit_mem_proj
+    # Zero-init guarantee on exit_mem_proj, engram.conv.weight, and per-exit-depth depth_queries shape
+    assert model.core.exit_gate.exit_mem_proj.weight.shape == (cfg.n_loops - 1, 2)
     assert torch.all(model.core.exit_gate.exit_mem_proj.weight == 0.0)
+    assert torch.all(model.engram.conv.weight == 0.0)
+    assert model.core.depth_queries.shape == (2 * cfg.n_loops - 1, cfg.d_model)
 
-    # 1. Stopgrad check: isolate exit_mem_proj + dynamic_prior by zeroing exit_proj.weight
+    # 0. Phase A isolation: exit_mem_proj receives ZERO gradient during Phase A while EMA accumulates
+    inp = torch.randint(10, cfg.vocab_size, (2, 16))
+    lbl = torch.randint(10, cfg.vocab_size, (2, 16))
+    out_a = model(inp, labels=lbl, phase="A", early_exit_beta=0.02)
+    out_a.loss.backward()
+    assert model.core.exit_gate.exit_mem_proj.weight.grad is None
+    assert float(model._mgah_accum_count.item()) > 0.0
+    model.update_mgah_ema()
+    assert float(model.mgah_ema_initialized.item()) == 1.0
+    assert float(model._mgah_accum_count.item()) == 0.0
+
+    # 1. Stopgrad check: isolate loop-conditioned exit_mem_proj + dynamic_prior by zeroing exit_proj.weight
     with torch.no_grad():
         model.core.exit_gate.exit_proj.weight.zero_()
         model.core.exit_gate.exit_proj.bias.fill_(-0.2)
-        model.core.exit_gate.exit_mem_proj.weight.copy_(torch.tensor([[1.5, 0.8]]))
+        model.core.exit_gate.exit_mem_proj.weight.copy_(
+            torch.tensor([[1.5, 0.8], [0.5, 0.2], [-0.4, -0.1]])
+        )
+        # Give per-exit-depth AttnRes queries distinct non-zero values to verify train == inference parity
+        model.core.depth_queries.normal_(0.0, 0.25)
 
-    inp = torch.randint(10, cfg.vocab_size, (2, 16))
-    lbl = torch.randint(10, cfg.vocab_size, (2, 16))
     out = model(inp, labels=lbl, phase="B", early_exit_beta=1.0)
     assert out.mgah_mem_conf is not None and torch.isfinite(out.mgah_mem_conf)
     assert out.mgah_exit_corr is not None and torch.isfinite(out.mgah_exit_corr)
+    assert out.ponder_ce is not None and torch.isfinite(out.ponder_ce)
 
     model.zero_grad(set_to_none=True)
     out.kl_loss.backward()
@@ -585,7 +602,9 @@ def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
         torch.manual_seed(505)
         model.core.exit_gate.exit_proj.weight.normal_(0.0, 0.3)
         model.core.exit_gate.exit_proj.bias.fill_(0.15)
-        model.core.exit_gate.exit_mem_proj.weight.copy_(torch.tensor([[2.0, 1.0]]))
+        model.core.exit_gate.exit_mem_proj.weight.copy_(
+            torch.tensor([[2.0, 1.0], [0.8, -0.3], [-0.5, 0.4]])
+        )
 
         inp_pre = torch.randint(10, cfg.vocab_size, (1, 16))
         sparse_out = model.forward_inference(inp_pre, early_exit_threshold=0.55, use_cache=True)
@@ -711,3 +730,34 @@ def test_rotary_embedding_preserves_fp32_after_bf16_cast():
     cos_bf, sin_bf = rope_bf(x, seq_len=2048)
     torch.testing.assert_close(cos_bf, cos_ref, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(sin_bf, sin_ref, atol=1e-6, rtol=1e-6)
+
+
+def test_miniengram_doc_boundary_zero_vector_no_pad_collision():
+    """Doc/sequence boundaries must zero out e_2g/e_3g rather than hashing pad_token_id=0."""
+    torch.manual_seed(707)
+    cfg = _small_config()
+    engram = MiniEngram(cfg).eval()
+    with torch.no_grad():
+        engram.table_2g.weight.fill_(1.0)
+        engram.table_3g.weight.fill_(1.0)
+        engram.conv.weight.zero_()
+
+    # Position 0 and doc-1 start (position 4) have no valid predecessor within their document;
+    # changing table_2g/table_3g must have ZERO effect on those boundary tokens!
+    h = torch.randn(1, 8, cfg.d_model)
+    ids = torch.tensor([[10, 11, 12, 13, 14, 15, 16, 17]])
+    doc_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
+
+    out1, sig1 = engram(h, ids, doc_ids=doc_ids, return_signals=True)
+    with torch.no_grad():
+        engram.table_2g.weight.fill_(5.0)
+        engram.table_3g.weight.fill_(5.0)
+    out2, sig2 = engram(h, ids, doc_ids=doc_ids, return_signals=True)
+
+    # First token of doc 0 (pos 0) and first token of doc 1 (pos 4) must equal exact `h` with rho == 0
+    torch.testing.assert_close(out1[:, [0, 4], :], h[:, [0, 4], :], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(out2[:, [0, 4], :], h[:, [0, 4], :], atol=1e-6, rtol=1e-6)
+    assert sig1[1][0, 0].item() == 0.0 and sig1[1][0, 4].item() == 0.0
+    # Interior tokens (pos 2, 3, 6, 7) MUST change when tables change
+    assert (out2[:, 2, :] - out1[:, 2, :]).abs().max().item() > 1e-3
+    assert (out2[:, 6, :] - out1[:, 6, :]).abs().max().item() > 1e-3

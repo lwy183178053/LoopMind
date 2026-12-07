@@ -27,27 +27,37 @@ class CoreMoEBlock(nn.Module):
 
 
 class ExitGate(nn.Module):
-    """Ouro / PonderNet adaptive early-exit stopping gate with optional Engram memory bypass."""
+    """Ouro / PonderNet adaptive early-exit stopping gate with loop-conditioned Engram memory bypass."""
 
-    def __init__(self, d_model: int, eps: float = 1e-6, mem_feature_dim: int = 2) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        n_loops: int = 4,
+        eps: float = 1e-6,
+        mem_feature_dim: int = 2,
+    ) -> None:
         super().__init__()
+        self.n_loops = max(1, int(n_loops))
+        self.n_exit_decisions = max(1, self.n_loops - 1)
         self.exit_norm = RMSNorm(d_model, eps=eps)
         self.exit_proj = nn.Linear(d_model, 1, bias=True)
-        self.exit_mem_proj = nn.Linear(mem_feature_dim, 1, bias=False)
+        # Per-loop memory modulation: distinct projection for each halting decision r = 0..n_loops-2
+        self.exit_mem_proj = nn.Linear(mem_feature_dim, self.n_exit_decisions, bias=False)
 
     def forward(
         self,
         x: torch.Tensor,
         mem_features: Optional[torch.Tensor] = None,
+        loop_idx: int = 0,
     ) -> torch.Tensor:
         logits = self.exit_proj(self.exit_norm(x)).float()
-        if mem_features is not None:
-            logits = logits + self.exit_mem_proj(
-                mem_features.to(
-                    device=x.device,
-                    dtype=self.exit_mem_proj.weight.dtype,
-                )
+        if mem_features is not None and 0 <= loop_idx < self.n_exit_decisions:
+            w_r = self.exit_mem_proj.weight[loop_idx]
+            mem_bias = F.linear(
+                mem_features.to(device=x.device, dtype=w_r.dtype),
+                w_r.unsqueeze(0),
             ).float()
+            logits = logits + mem_bias
         return torch.sigmoid(logits)
 
     @staticmethod
@@ -123,11 +133,13 @@ class RecurrentCore(nn.Module):
             ]
         )
 
-        # Kimi AttnRes: indices 0..n_loops-2 for loops r=1..n_loops-1, index -1 for ExitAttnRes
+        # Kimi AttnRes:
+        #   - indices `0 .. n_loops - 2`: cross-depth aggregation entering Loops `r = 1 .. n_loops - 1`
+        #   - indices `n_loops - 1 + r` (`r = 0 .. n_loops - 1`): dedicated per-exit-depth ExitAttnRes query
         self.depth_norm = RMSNorm(self.d_model, eps=eps)
-        self.depth_queries = nn.Parameter(torch.zeros(self.n_loops, self.d_model))
+        self.depth_queries = nn.Parameter(torch.zeros(2 * self.n_loops - 1, self.d_model))
 
-        self.exit_gate = ExitGate(self.d_model, eps=eps)
+        self.exit_gate = ExitGate(self.d_model, n_loops=self.n_loops, eps=eps)
 
     def attnres_aggregate(
         self,
@@ -242,7 +254,7 @@ class RecurrentCore(nn.Module):
 
             gate_vals.append(torch.stack((g_a_mean, g_m_mean)))
 
-        lambda_r = self.exit_gate(x, mem_features=mem_features)
+        lambda_r = self.exit_gate(x, mem_features=mem_features, loop_idx=loop_idx)
         aux_sum = torch.stack(aux_losses).sum()
         z_sum = torch.stack(z_losses).sum()
         entropy_layer = torch.stack(entropies)
@@ -379,7 +391,7 @@ class RecurrentCore(nn.Module):
             lambdas.append(lambda_r)
 
             if self.config.residual_mode == "attnres":
-                exit_state_r = self.attnres_aggregate(history, self.depth_queries[-1])
+                exit_state_r = self.attnres_aggregate(history, self.depth_queries[self.n_loops - 1 + r])
             else:
                 exit_state_r = x_r
             exit_states.append(exit_state_r)
@@ -519,8 +531,13 @@ class RecurrentCore(nn.Module):
         use_reuse_mode = self.config.loop_kv_mode == "reuse_loop0"
 
         for r in range(self.n_loops):
+            # Only compact prefill with 4D masked SDPA once >= 25% of tokens have exited
             can_sparse_prefill = (
-                use_reuse_mode and r >= 1 and bsz == 1 and seq_len > 1 and bool(exited.any().item())
+                use_reuse_mode
+                and r >= 1
+                and bsz == 1
+                and seq_len > 1
+                and (int(exited[0].sum().item()) * 4 >= seq_len)
             )
             # Only compact KV cache in batched decode once >= 25% of sequences have exited (avoids bandwidth overhead)
             can_sparse_batch_decode = (
@@ -567,7 +584,7 @@ class RecurrentCore(nn.Module):
                 history.append(x_full)
 
                 mem_act = mem_features[:, active_pos, :] if mem_features is not None else None
-                lambda_act = self.exit_gate(x_act, mem_features=mem_act)
+                lambda_act = self.exit_gate(x_act, mem_features=mem_act, loop_idx=r)
                 surv_act = surv[:, active_pos, :]
                 if r < self.n_loops - 1:
                     p_act = surv_act * lambda_act
@@ -588,7 +605,9 @@ class RecurrentCore(nn.Module):
                     newly_pos = active_pos[exit_local]
                     if self.config.residual_mode == "attnres":
                         hist_new = [h[:, newly_pos, :] for h in history]
-                        exit_new = self.attnres_aggregate(hist_new, self.depth_queries[-1])
+                        exit_new = self.attnres_aggregate(
+                            hist_new, self.depth_queries[self.n_loops - 1 + r]
+                        )
                     else:
                         exit_new = x_act[:, exit_local, :]
                     exit_state[:, newly_pos, :] = exit_new
@@ -623,7 +642,7 @@ class RecurrentCore(nn.Module):
                 history.append(x_full)
 
                 mem_act = mem_features[active_b] if mem_features is not None else None
-                lambda_act = self.exit_gate(x_act, mem_features=mem_act)
+                lambda_act = self.exit_gate(x_act, mem_features=mem_act, loop_idx=r)
                 surv_act = surv[active_b]
                 if r < self.n_loops - 1:
                     p_act = surv_act * lambda_act
@@ -644,7 +663,9 @@ class RecurrentCore(nn.Module):
                     newly_b = active_b[exit_local]
                     if self.config.residual_mode == "attnres":
                         hist_new = [h[newly_b] for h in history]
-                        exit_new = self.attnres_aggregate(hist_new, self.depth_queries[-1])
+                        exit_new = self.attnres_aggregate(
+                            hist_new, self.depth_queries[self.n_loops - 1 + r]
+                        )
                     else:
                         exit_new = x_act[exit_local]
                     exit_state[newly_b] = exit_new
@@ -674,7 +695,7 @@ class RecurrentCore(nn.Module):
                 )
                 history.append(x)
 
-                lambda_r = self.exit_gate(x, mem_features=mem_features)
+                lambda_r = self.exit_gate(x, mem_features=mem_features, loop_idx=r)
                 if r < self.n_loops - 1:
                     p_r = surv * lambda_r
                     surv = (surv - p_r).clamp_min(0.0)
@@ -691,7 +712,9 @@ class RecurrentCore(nn.Module):
 
                 if should_exit.any():
                     if self.config.residual_mode == "attnres":
-                        exit_state_r = self.attnres_aggregate(history, self.depth_queries[-1])
+                        exit_state_r = self.attnres_aggregate(
+                            history, self.depth_queries[self.n_loops - 1 + r]
+                        )
                     else:
                         exit_state_r = x
                     exit_state = torch.where(should_exit.unsqueeze(-1), exit_state_r, exit_state)

@@ -24,6 +24,14 @@ _MUON_EXCLUDE_SUBSTRINGS = (
 )
 
 
+def is_engram_table_parameter(name: str, param: torch.Tensor) -> bool:
+    """Return True iff `param` is a sparse MiniEngram N-gram lookup table (zero WD, higher LR)."""
+    if not param.requires_grad:
+        return False
+    lowered = name.lower()
+    return "engram" in lowered and ("table_2g" in lowered or "table_3g" in lowered)
+
+
 def is_muon_parameter(name: str, param: torch.Tensor) -> bool:
     """Return True iff `param` belongs to the Muon 2D hidden matrix partition."""
     if not param.requires_grad or param.ndim != 2:
@@ -113,6 +121,7 @@ class MuonAdamW(Optimizer):
         model_or_params: Union[nn.Module, Iterable[Tuple[str, nn.Parameter]]],
         muon_lr: float = 3e-3,
         adamw_lr: float = 6e-4,
+        engram_lr_mult: float = 4.0,
         momentum: float = 0.95,
         nesterov: bool = True,
         ns_steps: int = 5,
@@ -120,9 +129,21 @@ class MuonAdamW(Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.01,
     ) -> None:
-        muon_params, adamw_params = partition_parameters(model_or_params)
+        if isinstance(model_or_params, nn.Module):
+            named_list = list(model_or_params.named_parameters())
+        else:
+            named_list = list(model_or_params)
+
+        muon_params, adamw_all = partition_parameters(named_list)
+        engram_ids: Set[int] = {
+            id(p) for name, p in named_list if is_engram_table_parameter(name, p)
+        }
+        engram_table_params = [p for p in adamw_all if id(p) in engram_ids]
+        adamw_params = [p for p in adamw_all if id(p) not in engram_ids]
+
         self.muon_count = len(muon_params)
-        self.adamw_count = len(adamw_params)
+        self.adamw_count = len(adamw_all)
+        self.engram_count = len(engram_table_params)
 
         param_groups: List[Dict[str, Any]] = []
         if muon_params:
@@ -148,6 +169,19 @@ class MuonAdamW(Optimizer):
                     "betas": (float(betas[0]), float(betas[1])),
                     "eps": float(eps),
                     "weight_decay": float(weight_decay),
+                }
+            )
+        if engram_table_params:
+            engram_lr = float(adamw_lr) * float(engram_lr_mult)
+            param_groups.append(
+                {
+                    "params": engram_table_params,
+                    "group_type": "engram_adamw",
+                    "lr": engram_lr,
+                    "initial_lr": engram_lr,
+                    "betas": (float(betas[0]), float(betas[1])),
+                    "eps": float(eps),
+                    "weight_decay": 0.0,
                 }
             )
 

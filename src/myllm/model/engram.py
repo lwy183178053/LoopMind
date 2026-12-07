@@ -51,7 +51,14 @@ class MiniEngram(nn.Module):
         input_ids: torch.Tensor,
         doc_ids: Optional[torch.Tensor] = None,
         prev_tokens: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         device = input_ids.device
         t_0 = input_ids.to(torch.int64)
 
@@ -59,37 +66,43 @@ class MiniEngram(nn.Module):
             prev = prev_tokens.to(device=device, dtype=torch.int64)
             if prev.shape[1] < 2:
                 pad_cols = 2 - prev.shape[1]
-                prev = F.pad(prev, (pad_cols, 0), value=0)
+                prev = F.pad(prev, (pad_cols, 0), value=-1)
             else:
                 prev = prev[:, -2:]
             t_ext = torch.cat((prev, t_0), dim=1)
         else:
-            t_ext = F.pad(t_0, (2, 0), value=0)
+            t_ext = F.pad(t_0, (2, 0), value=-1)
         t_m1 = t_ext[:, 1:-1]
         t_m2 = t_ext[:, 0:-2]
+
+        # Valid history masks eliminate bucket-0 collisions at doc/sequence boundaries
+        valid_m1 = t_m1 >= 0
+        valid_m2 = valid_m1 & (t_m2 >= 0)
 
         if doc_ids is not None:
             doc_ext = F.pad(doc_ids.to(device=device, dtype=torch.int64), (2, 0), value=-1)
             same_m1 = doc_ext[:, 2:] == doc_ext[:, 1:-1]
             same_m2 = same_m1 & (doc_ext[:, 1:-1] == doc_ext[:, :-2])
-            zeros = torch.zeros_like(t_0)
-            t_m1 = torch.where(same_m1, t_m1, zeros)
-            t_m2 = torch.where(same_m2, t_m2, zeros)
+            valid_m1 = valid_m1 & same_m1
+            valid_m2 = valid_m2 & same_m2
+
+        t_m1_safe = t_m1.clamp_min(0)
+        t_m2_safe = t_m2.clamp_min(0)
 
         buckets = self.engram_buckets
-        idx_2a = ((t_m1 * _PRIMES_2G_A[0]) ^ (t_0 * _PRIMES_2G_A[1])) % buckets
-        idx_2b = ((t_m1 * _PRIMES_2G_B[0]) ^ (t_0 * _PRIMES_2G_B[1])) % buckets
+        idx_2a = ((t_m1_safe * _PRIMES_2G_A[0]) ^ (t_0 * _PRIMES_2G_A[1])) % buckets
+        idx_2b = ((t_m1_safe * _PRIMES_2G_B[0]) ^ (t_0 * _PRIMES_2G_B[1])) % buckets
         idx_3a = (
-            (t_m2 * _PRIMES_3G_A[0])
-            ^ (t_m1 * _PRIMES_3G_A[1])
+            (t_m2_safe * _PRIMES_3G_A[0])
+            ^ (t_m1_safe * _PRIMES_3G_A[1])
             ^ (t_0 * _PRIMES_3G_A[2])
         ) % buckets
         idx_3b = (
-            (t_m2 * _PRIMES_3G_B[0])
-            ^ (t_m1 * _PRIMES_3G_B[1])
+            (t_m2_safe * _PRIMES_3G_B[0])
+            ^ (t_m1_safe * _PRIMES_3G_B[1])
             ^ (t_0 * _PRIMES_3G_B[2])
         ) % buckets
-        return idx_2a, idx_2b, idx_3a, idx_3b
+        return idx_2a, idx_2b, idx_3a, idx_3b, valid_m1, valid_m2
 
     def forward(
         self,
@@ -106,7 +119,7 @@ class MiniEngram(nn.Module):
         Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]],
     ]:
         bsz, seq_len, _ = h.shape
-        idx_2a, idx_2b, idx_3a, idx_3b = self._compute_ngram_indices(
+        idx_2a, idx_2b, idx_3a, idx_3b, valid_m1, valid_m2 = self._compute_ngram_indices(
             input_ids=input_ids,
             doc_ids=doc_ids,
             prev_tokens=prev_tokens,
@@ -114,6 +127,8 @@ class MiniEngram(nn.Module):
 
         e_2g = 0.5 * (self.table_2g(idx_2a) + self.table_2g(idx_2b))
         e_3g = 0.5 * (self.table_3g(idx_3a) + self.table_3g(idx_3b))
+        e_2g = e_2g * valid_m1.unsqueeze(-1).to(e_2g.dtype)
+        e_3g = e_3g * valid_m2.unsqueeze(-1).to(e_3g.dtype)
         e = torch.cat((e_2g, e_3g), dim=-1).to(h.dtype)
 
         k_e = self.W_k(e)
@@ -153,14 +168,15 @@ class MiniEngram(nn.Module):
                 w_tap = w[:, self.kernel_size - 1 - d].view(1, 1, -1).to(u_norm.dtype)
                 conv_out = conv_out + (u_tap * mask.unsqueeze(-1).to(u_norm.dtype)) * w_tap
 
-        out = h + u_e + F.silu(conv_out)
+        delta_mem = u_e + F.silu(conv_out)
+        out = h + delta_mem
 
         signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         if return_signals:
             with torch.no_grad():
                 alpha_det = alpha.squeeze(-1).detach().float()
                 rho_det = (
-                    u_e.detach().float().norm(dim=-1)
+                    delta_mem.detach().float().norm(dim=-1)
                     / h.detach().float().norm(dim=-1).clamp_min(1e-6)
                 )
                 signals = (alpha_det, rho_det)
@@ -172,12 +188,15 @@ class MiniEngram(nn.Module):
             return out
 
         with torch.no_grad():
+            cur_toks = input_ids.to(torch.int64)
             if prev_tokens is not None:
-                all_toks = torch.cat((prev_tokens.to(input_ids.device), input_ids), dim=1)
+                all_toks = torch.cat(
+                    (prev_tokens.to(device=input_ids.device, dtype=torch.int64), cur_toks), dim=1
+                )
             else:
-                all_toks = input_ids
+                all_toks = cur_toks
             if all_toks.shape[1] < 2:
-                new_prev_tokens = F.pad(all_toks, (2 - all_toks.shape[1], 0), value=0)
+                new_prev_tokens = F.pad(all_toks, (2 - all_toks.shape[1], 0), value=-1)
             else:
                 new_prev_tokens = all_toks[:, -2:]
             new_conv_state = u_cat[:, -pad_len:, :].detach()

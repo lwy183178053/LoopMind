@@ -142,7 +142,14 @@ def ensure_fp32_moe_biases(model: nn.Module) -> None:
             val = getattr(mod, attr, None)
             if isinstance(val, torch.Tensor) and val.dtype != torch.float32:
                 setattr(mod, attr, val.float())
-    for buf_name in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
+    for buf_name in (
+        "mgah_score_mean",
+        "mgah_score_var",
+        "mgah_ema_initialized",
+        "_mgah_accum_sum",
+        "_mgah_accum_sq_sum",
+        "_mgah_accum_count",
+    ):
         buf = getattr(base, buf_name, None)
         if isinstance(buf, torch.Tensor) and buf.dtype != torch.float32:
             setattr(base, buf_name, buf.float())

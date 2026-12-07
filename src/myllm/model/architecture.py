@@ -33,6 +33,7 @@ class ModelOutput:
     logits: Optional[torch.Tensor] = None
     mgah_mem_conf: Optional[torch.Tensor] = None
     mgah_exit_corr: Optional[torch.Tensor] = None
+    ponder_ce: Optional[torch.Tensor] = None
 
     def keys(self) -> List[str]:
         return [f.name for f in fields(self)]
@@ -87,6 +88,10 @@ class MyLLMLoopMoE(nn.Module):
         self.register_buffer("mgah_score_mean", torch.tensor(0.25, dtype=torch.float32))
         self.register_buffer("mgah_score_var", torch.tensor(0.04, dtype=torch.float32))
         self.register_buffer("mgah_ema_initialized", torch.tensor(0.0, dtype=torch.float32))
+        # Non-persistent step-level EMA accumulators (flushed once per optimizer step)
+        self.register_buffer("_mgah_accum_sum", torch.tensor(0.0, dtype=torch.float32), persistent=False)
+        self.register_buffer("_mgah_accum_sq_sum", torch.tensor(0.0, dtype=torch.float32), persistent=False)
+        self.register_buffer("_mgah_accum_count", torch.tensor(0.0, dtype=torch.float32), persistent=False)
 
         self.apply(self._init_weights)
         self._init_special_controls()
@@ -120,6 +125,9 @@ class MyLLMLoopMoE(nn.Module):
         if self.core.exit_gate.exit_proj.bias is not None:
             nn.init.zeros_(self.core.exit_gate.exit_proj.bias)
         nn.init.zeros_(self.core.exit_gate.exit_mem_proj.weight)
+        if self.engram is not None:
+            # Zero-init depthwise conv weight (DeepSeek Engram p.10) for step-0 identity preservation
+            nn.init.zeros_(self.engram.conv.weight)
 
     def tie_weights(self) -> None:
         self.lm_head.weight = self.tok_embeddings.weight
@@ -146,6 +154,46 @@ class MyLLMLoopMoE(nn.Module):
         for layer in self.core.layers:
             if layer.use_moe:
                 layer.moe.reset_load_bias_accum()
+
+    @torch.no_grad()
+    def update_mgah_ema(self) -> None:
+        """Flush step-level accumulated MGAH raw scores into EMA buffers (once per optimizer step)."""
+        total_count = self._mgah_accum_count.float()
+        total_sum = self._mgah_accum_sum.float()
+        total_sq = self._mgah_accum_sq_sum.float()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            stats_vec = torch.stack((total_sum, total_sq, total_count))
+            torch.distributed.all_reduce(stats_vec, op=torch.distributed.ReduceOp.SUM)
+            total_sum, total_sq, total_count = stats_vec[0], stats_vec[1], stats_vec[2]
+
+        count_val = float(total_count.item())
+        if count_val > 0.0:
+            step_mean = total_sum / total_count
+            if count_val >= 2.0:
+                step_var = (total_sq / total_count - step_mean * step_mean).clamp_min(1e-4)
+            else:
+                step_var = torch.tensor(0.04, device=total_count.device, dtype=torch.float32)
+
+            if float(self.mgah_ema_initialized.item()) < 0.5:
+                self.mgah_score_mean.copy_(step_mean.to(self.mgah_score_mean.dtype))
+                self.mgah_score_var.copy_(step_var.to(self.mgah_score_var.dtype))
+                self.mgah_ema_initialized.fill_(1.0)
+            else:
+                m = float(getattr(self.config, "mgah_ema_momentum", 0.02))
+                new_mean = (1.0 - m) * self.mgah_score_mean.float() + m * step_mean
+                new_var = ((1.0 - m) * self.mgah_score_var.float() + m * step_var).clamp_min(1e-4)
+                self.mgah_score_mean.copy_(new_mean.to(self.mgah_score_mean.dtype))
+                self.mgah_score_var.copy_(new_var.to(self.mgah_score_var.dtype))
+
+        self._mgah_accum_sum.zero_()
+        self._mgah_accum_sq_sum.zero_()
+        self._mgah_accum_count.zero_()
+
+    @torch.no_grad()
+    def reset_mgah_ema_accum(self) -> None:
+        self._mgah_accum_sum.zero_()
+        self._mgah_accum_sq_sum.zero_()
+        self._mgah_accum_count.zero_()
 
     @staticmethod
     def build_attention_mask(
@@ -291,7 +339,9 @@ class MyLLMLoopMoE(nn.Module):
         rho_f = rho_det.detach().float()
         device = alpha_f.device
 
-        raw_score = alpha_f * rho_f.clamp(0.0, 2.0)
+        # Geometric mean sqrt(alpha * rho_total) removes quadratic alpha^2 damping while incorporating
+        # both context-key gate match (alpha) and full post-conv memory injection (rho_total).
+        raw_score = torch.sqrt((alpha_f * rho_f.clamp(0.0, 2.0)).clamp_min(0.0))
 
         do_update = self.training if update_ema is None else bool(update_ema)
         if do_update:
@@ -301,22 +351,11 @@ class MyLLMLoopMoE(nn.Module):
                 else:
                     vals = raw_score.reshape(-1)
                 if vals.numel() > 0:
-                    batch_mean = vals.mean()
-                    if vals.numel() >= 2:
-                        batch_var = vals.var(unbiased=False).clamp_min(1e-4)
-                    else:
-                        batch_var = torch.tensor(0.04, device=device, dtype=torch.float32)
-
-                    if float(self.mgah_ema_initialized.item()) < 0.5:
-                        self.mgah_score_mean.copy_(batch_mean.to(self.mgah_score_mean.dtype))
-                        self.mgah_score_var.copy_(batch_var.to(self.mgah_score_var.dtype))
-                        self.mgah_ema_initialized.fill_(1.0)
-                    else:
-                        m = float(getattr(self.config, "mgah_ema_momentum", 0.02))
-                        new_mean = (1.0 - m) * self.mgah_score_mean.float() + m * batch_mean
-                        new_var = ((1.0 - m) * self.mgah_score_var.float() + m * batch_var).clamp_min(1e-4)
-                        self.mgah_score_mean.copy_(new_mean.to(self.mgah_score_mean.dtype))
-                        self.mgah_score_var.copy_(new_var.to(self.mgah_score_var.dtype))
+                    self._mgah_accum_sum.add_(vals.sum().to(self._mgah_accum_sum.dtype))
+                    self._mgah_accum_sq_sum.add_(
+                        (vals * vals).sum().to(self._mgah_accum_sq_sum.dtype)
+                    )
+                    self._mgah_accum_count.add_(float(vals.numel()))
 
         mean = self.mgah_score_mean.float()
         var = self.mgah_score_var.float().clamp_min(1e-4)
@@ -426,13 +465,15 @@ class MyLLMLoopMoE(nn.Module):
             h = self._encode_prelude(input_ids, cos, sin, attn_mask, doc_ids)
             mem_features, mem_conf, dynamic_prior = None, None, None
 
+        # Keep exit_mem_proj untouched (zero) throughout Phase A uniform-prior warmup; engage bypass in Phase B+
+        core_mem_features = None if phase.upper() == "A" else mem_features
         exit_states, exit_probs_tok, core_stats = self.core.forward_all_loops(
             h,
             cos=cos,
             sin=sin,
             attn_mask=attn_mask,
             token_mask=token_mask,
-            mem_features=mem_features,
+            mem_features=core_mem_features,
         )
 
         use_coda_ckpt = (
@@ -443,6 +484,7 @@ class MyLLMLoopMoE(nn.Module):
 
         per_loop_ce: Optional[torch.Tensor] = None
         ce_loss: Optional[torch.Tensor] = None
+        ponder_ce_out: Optional[torch.Tensor] = None
         if labels is not None:
             def _run_coda_ce_ckpt(h_r: torch.Tensor) -> torch.Tensor:
                 if use_coda_ckpt:
@@ -498,6 +540,7 @@ class MyLLMLoopMoE(nn.Module):
                 ponder_ce = ((exit_probs_tok * ce_stack).sum(dim=0) * valid_f).sum() / valid_count
                 ce_loss = per_loop_ce_t[-1] if phase.upper() == "A" else ponder_ce
                 per_loop_ce = per_loop_ce_t.detach()
+                ponder_ce_out = ponder_ce.detach()
 
         logits: Optional[torch.Tensor] = None
         if labels is None or return_logits:
@@ -589,6 +632,7 @@ class MyLLMLoopMoE(nn.Module):
             logits=logits,
             mgah_mem_conf=mgah_mem_conf,
             mgah_exit_corr=mgah_exit_corr,
+            ponder_ce=ponder_ce_out,
         )
 
     def compute_sequence_logprobs(

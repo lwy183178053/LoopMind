@@ -1,7 +1,8 @@
-# LoopMind-325M (灵环) — Cloud Linux RTX 4090 (24 GB) Benchmarked High-Speed Preset
-# Uses Core No-GC + Coda-only GC + in-place full-loop torch.compile + native BF16 weights (with FP32
-# master copies inside MuonAdamW) + B=6 x accum=10 (~61.4K tok/step, ~17.7-19.3 GB VRAM, ~15.8K tok/s).
-# 24,000 steps ≈ 1.475B tokens (100% of clean 1.465B corpus); Phase A 0..70%, Phase B 70..100% (WSD decay 85..100%).
+# LoopMind-325M (灵环) — Cloud Linux RTX 5090 (32 GB) Benchmarked High-Speed Preset
+# Uses Core + Coda No-GC + in-place full-loop torch.compile + native BF16 weights (with FP32
+# master copies inside MuonAdamW) + B=8 x accum=8 (65,536 tok/step, ~24.0-27.4 GB VRAM,
+# ~24.6K tok/s Phase A / ~20.9K tok/s Phase B).
+# 22,500 steps ≈ 1.475B tokens (100% of clean 1.465B corpus); Phase A 0..70%, Phase B 70..100% (WSD decay 85..100%).
 
 model:
   model_name: LoopMind-325M
@@ -52,7 +53,7 @@ model:
   residual_mode: attnres
   use_mtp: false
   grad_checkpoint: false
-  coda_grad_checkpoint: true
+  coda_grad_checkpoint: false
   moe_bias_gamma: 0.001
   moe_aux_loss_weight: 0.0001
   moe_z_loss_weight: 0.0001
@@ -112,19 +113,21 @@ train:
   checkpoints_dir: checkpoints
   logs_dir: logs
   keep_last_checkpoints: 2
-  pretrain_micro_batch_size: 6
-  pretrain_grad_accum_steps: 10
-  pretrain_total_steps: 24000
+  pretrain_micro_batch_size: 8
+  pretrain_grad_accum_steps: 8
+  pretrain_total_steps: 22500
   pretrain_warmup_steps: 400
   pretrain_phase_a_ratio: 0.70
   pretrain_decay_start_ratio: 0.85
   pretrain_save_stable_snapshot: true
   pretrain_muon_lr: 0.003
   pretrain_adamw_lr: 0.0006
+  pretrain_engram_lr_mult: 4.0
   pretrain_weight_decay: 0.01
   pretrain_min_lr_ratio: 0.05
   pretrain_grad_clip: 1.0
   pretrain_eval_interval: 500
+  pretrain_eval_max_batches: 100
   pretrain_save_interval: 1000
   pretrain_log_interval: 20
   pretrain_probe_interval: 2000

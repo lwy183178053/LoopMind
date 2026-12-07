@@ -222,10 +222,17 @@ def test_muon_adamw_disjoint_partition_and_newton_schulz():
     out_tiny = zeropower_via_newtonschulz5(tiny, steps=5)
     assert torch.isfinite(out_tiny).all()
 
-    # Optimizer step + state_dict roundtrip
-    opt = MuonAdamW(model, muon_lr=3e-3, adamw_lr=6e-4, weight_decay=0.01)
+    # Optimizer step + Engram zero-WD / 4x-LR group + state_dict roundtrip
+    opt = MuonAdamW(model, muon_lr=3e-3, adamw_lr=6e-4, engram_lr_mult=4.0, weight_decay=0.01)
     assert opt.muon_count == len(muon_params)
     assert opt.adamw_count == len(adamw_params)
+    assert opt.engram_count == 2
+    engram_groups = [g for g in opt.param_groups if g.get("group_type") == "engram_adamw"]
+    assert len(engram_groups) == 1
+    assert engram_groups[0]["weight_decay"] == 0.0
+    assert engram_groups[0]["lr"] == pytest.approx(6e-4 * 4.0, rel=1e-6)
+    engram_group_ids = {id(p) for p in engram_groups[0]["params"]}
+    assert engram_group_ids == {id(model.engram.table_2g.weight), id(model.engram.table_3g.weight)}
 
     x = torch.randint(0, cfg.vocab_size, (2, 12))
     loss = model(x, labels=x).loss
@@ -365,6 +372,11 @@ def test_atomic_checkpoint_and_bit_exact_stage1_resume(tmp_path: Path):
     assert trainer2b.metrics_history[2]["phase"] == "A"
     assert trainer2b.metrics_history[3]["phase"] == "B"
     assert trainer2b.metrics_history[3]["kl_loss"] >= 0.0
+    # Unbiased continuous validation metrics must be recorded on eval steps
+    assert "val_ce_last" in trainer2b.metrics_history[1]
+    assert "val_ponder_ce" in trainer2b.metrics_history[1]
+    assert "val_ce_last" in trainer2b.metrics_history[3]
+    assert "val_ponder_ce" in trainer2b.metrics_history[3]
 
     # Compare final weights & MoE load_bias buffers
     for (n1, p1), (n2, p2) in zip(trainer1.model.named_parameters(), trainer2b.model.named_parameters()):
