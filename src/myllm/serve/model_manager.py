@@ -888,9 +888,19 @@ class ModelManager:
             tok_per_sec = round(n_gen / (elapsed_ms / 1000.0), 2) if n_gen > 0 else 0.0
             finish_reason = "length" if (n_gen >= max_new and not hit_stop_str) else "stop"
 
+            text = self.tokenizer.decode(token_ids, skip_special_tokens=True)
+            if stop_seqs:
+                for s in stop_seqs:
+                    idx_s = text.find(s)
+                    if idx_s != -1:
+                        text = text[:idx_s]
+
             yield {
                 "type": "done",
+                "text": text,
                 "raw_text": full_vis,
+                "tokens": self._decode_token_items(token_ids, exit_steps),
+                "token_exit_steps": exit_steps,
                 "prompt_tokens": len(ids),
                 "completion_tokens": n_gen,
                 "avg_exit_steps": round(avg_exit, 4),

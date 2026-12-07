@@ -1,18 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..config import AppConfig, load_config
 from .model_manager import ModelManager
-from .openai_api import register_openai_routes
+from .openai_api import _async_stream_from_sync, register_openai_routes
 
 
 class LoadModelRequest(BaseModel):
@@ -25,7 +26,7 @@ class LoadModelRequest(BaseModel):
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
-    max_new_tokens: Optional[int] = Field(default=None, ge=1, le=1024)
+    max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
@@ -40,7 +41,7 @@ class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(..., min_length=1)
     system_prompt: Optional[str] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
-    max_new_tokens: Optional[int] = Field(default=None, ge=1, le=1024)
+    max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
@@ -179,6 +180,50 @@ def create_app(
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _sse_stream_response(prompt: str, kwargs: Dict[str, Any]) -> StreamingResponse:
+        async def _event_gen() -> AsyncIterator[str]:
+            async for ev in _async_stream_from_sync(mm, prompt, kwargs):
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/infer/generate/stream")
+    async def infer_generate_stream(req: GenerateRequest) -> StreamingResponse:
+        if not mm.get_status().get("loaded"):
+            raise HTTPException(status_code=400, detail="No model is currently loaded.")
+        kwargs = {
+            "early_exit_threshold": req.early_exit_threshold,
+            "max_new_tokens": req.max_new_tokens,
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "repetition_penalty": req.repetition_penalty,
+        }
+        return _sse_stream_response(req.prompt, kwargs)
+
+    @app.post("/api/infer/chat/stream")
+    async def infer_chat_stream(req: ChatRequest) -> StreamingResponse:
+        if not mm.get_status().get("loaded"):
+            raise HTTPException(status_code=400, detail="No model is currently loaded.")
+        msgs = [{"role": m.role, "content": m.content} for m in req.messages]
+        prompt = mm.build_chat_prompt(msgs, system_prompt=req.system_prompt)
+        kwargs = {
+            "early_exit_threshold": req.early_exit_threshold,
+            "max_new_tokens": req.max_new_tokens,
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "repetition_penalty": req.repetition_penalty,
+        }
+        return _sse_stream_response(prompt, kwargs)
 
     register_openai_routes(app, mm, cfg)
 

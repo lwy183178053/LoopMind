@@ -261,6 +261,33 @@ def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
         assert isinstance(chat_res["text"], str)
         assert "avg_exit_steps" in chat_res
 
+        # 4b. Web UI SSE streaming endpoints (/api/infer/generate/stream & /api/infer/chat/stream)
+        with client.stream(
+            "POST",
+            "/api/infer/generate/stream",
+            json={"prompt": "Hello world", "max_new_tokens": 6, "temperature": 0.0},
+        ) as s_gen:
+            assert s_gen.status_code == 200
+            s_lines = [ln for ln in s_gen.iter_lines() if ln.startswith("data: ")]
+            assert s_lines[-1] == "data: [DONE]"
+            s_events = [json.loads(ln[6:]) for ln in s_lines[:-1]]
+            assert any(ev.get("type") == "done" for ev in s_events)
+            done_ev = [ev for ev in s_events if ev.get("type") == "done"][-1]
+            assert isinstance(done_ev.get("text"), str)
+            assert isinstance(done_ev.get("tokens"), list)
+            assert "avg_exit_steps" in done_ev
+
+        with client.stream(
+            "POST",
+            "/api/infer/chat/stream",
+            json={"messages": [{"role": "user", "content": "你好"}], "max_new_tokens": 6, "temperature": 0.0},
+        ) as s_chat:
+            assert s_chat.status_code == 200
+            c_lines = [ln for ln in s_chat.iter_lines() if ln.startswith("data: ")]
+            assert c_lines[-1] == "data: [DONE]"
+            c_events = [json.loads(ln[6:]) for ln in c_lines[:-1]]
+            assert any(ev.get("type") == "done" for ev in c_events)
+
         # 5. Unload and verify VRAM release
         r_unload = client.post("/api/model/unload")
         assert r_unload.status_code == 200

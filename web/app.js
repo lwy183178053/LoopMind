@@ -14,6 +14,7 @@
     mode: "chat", // "chat" | "raw"
     showLoopBadges: false,
     isGenerating: false,
+    abortController: null,
     isComposing: false,
     stageFilter: "all",
     checkpoints: [],
@@ -521,15 +522,15 @@
     const contentEl = document.createElement("div");
     contentEl.className = "msg-content";
 
-    if (msg.pending) {
+    if (msg.pending && !msg.content) {
       contentEl.innerHTML =
         '<div class="typing-dots" aria-label="正在思考"><span></span><span></span><span></span></div>';
     } else if (msg.error) {
       contentEl.innerHTML = '<div class="msg-error-text">' + escapeHtml(msg.content) + "</div>";
     } else if (state.showLoopBadges && Array.isArray(msg.tokens) && msg.tokens.length > 0) {
-      contentEl.innerHTML = renderLoopTokensHtml(msg.tokens);
+      contentEl.innerHTML = renderLoopTokensHtml(msg.tokens) + (msg.pending ? '<span class="streaming-caret"></span>' : "");
     } else {
-      contentEl.innerHTML = renderMarkdown(msg.content || "");
+      contentEl.innerHTML = renderMarkdown(msg.content || "") + (msg.pending ? '<span class="streaming-caret"></span>' : "");
       contentEl.querySelectorAll(".code-copy-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           const codeEl = btn.closest(".code-block") && btn.closest(".code-block").querySelector("code");
@@ -755,12 +756,27 @@
 
   // ==================== Backend Actions ====================
 
-  async function refreshModelStatus() {
+  function syncModeForStage(stage, showHint) {
+    const st = String(stage || "").toLowerCase();
+    if (st === "stage1" || st === "1") {
+      setChatMode("raw");
+      if (showHint) {
+        showToast("已加载纯底座权重，已自动切至「底座续写」模式");
+      }
+    } else if (st === "stage2" || st === "stage3" || st === "2" || st === "3") {
+      setChatMode("chat");
+    }
+  }
+
+  async function refreshModelStatus(isInitial) {
     try {
       const st = await apiJson("/api/model/status");
       state.modelStatus = st;
       if (st.vram && !st.vram.cuda_available) {
         el.ckptDevice.value = "cpu";
+      }
+      if (isInitial && st.loaded) {
+        syncModeForStage(st.stage, false);
       }
       renderModelStatusUI();
       renderCheckpointList();
@@ -796,7 +812,14 @@
         }),
       });
       state.modelStatus = res;
-      showToast("已加载 " + ckpt.id);
+      const loadedStage = String(ckpt.stage || res.stage || "").toLowerCase();
+      if (loadedStage === "stage1" || loadedStage === "1") {
+        syncModeForStage("stage1", false);
+        showToast("已加载 " + ckpt.id + "（纯底座，已自动切至「底座续写」模式）");
+      } else {
+        syncModeForStage(loadedStage, false);
+        showToast("已加载 " + ckpt.id);
+      }
       closeModal();
     } catch (err) {
       showToast("加载失败：" + err.message, true);
@@ -833,18 +856,21 @@
 
   function updateSendButtonState() {
     const hasText = el.chatInput.value.trim().length > 0;
-    el.btnSend.disabled = state.isGenerating || !hasText;
+    el.btnSend.disabled = !state.isGenerating && !hasText;
+    el.btnSend.classList.toggle("is-stopping", state.isGenerating);
+    el.btnSend.title = state.isGenerating ? "停止生成" : "发送 (Enter)";
+    el.btnSend.setAttribute("aria-label", state.isGenerating ? "停止生成" : "发送消息");
     const arrow = el.btnSend.querySelector(".icon-send-arrow");
-    const spinner = el.btnSend.querySelector(".send-spinner");
-    if (arrow && spinner) {
+    const stopIcon = el.btnSend.querySelector(".icon-stop-square");
+    if (arrow && stopIcon) {
       arrow.classList.toggle("hidden", state.isGenerating);
-      spinner.classList.toggle("hidden", !state.isGenerating);
+      stopIcon.classList.toggle("hidden", !state.isGenerating);
     }
   }
 
   function getInferenceParams() {
     const threshold = Math.min(0.99, Math.max(0.3, parseFloat(el.paramThreshold.value) || 0.8));
-    const maxNew = Math.min(512, Math.max(8, parseInt(el.paramMaxTokens.value, 10) || 256));
+    const maxNew = Math.min(2048, Math.max(8, parseInt(el.paramMaxTokens.value, 10) || 256));
     const temperature = Math.min(2.0, Math.max(0.0, parseFloat(el.paramTemp.value)));
     const topP = Math.min(1.0, Math.max(0.05, parseFloat(el.paramTopP.value) || 0.9));
     const repPen = Math.min(2.0, Math.max(1.0, parseFloat(el.paramRepPenalty.value) || 1.1));
@@ -875,80 +901,215 @@
     el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀..." : "给 LoopMind 发送消息";
   }
 
+  function updateStreamingMessageDOM(msg) {
+    const rows = el.chatMessages.querySelectorAll(".msg-row.msg-assistant");
+    const lastRow = rows[rows.length - 1];
+    if (!lastRow) {
+      renderChatView();
+      return;
+    }
+    const contentEl = lastRow.querySelector(".msg-content");
+    if (!contentEl) return;
+
+    const nearBottom =
+      el.chatScroll.scrollHeight - el.chatScroll.scrollTop - el.chatScroll.clientHeight < 120;
+
+    if (!msg.content) {
+      contentEl.innerHTML =
+        '<div class="typing-dots" aria-label="正在思考"><span></span><span></span><span></span></div>';
+    } else if (state.showLoopBadges && Array.isArray(msg.tokens) && msg.tokens.length > 0) {
+      contentEl.innerHTML = renderLoopTokensHtml(msg.tokens) + '<span class="streaming-caret"></span>';
+    } else {
+      contentEl.innerHTML = renderMarkdown(msg.content) + '<span class="streaming-caret"></span>';
+    }
+
+    if (nearBottom) {
+      el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+    }
+  }
+
   async function runInferenceForSession(sess) {
     state.isGenerating = true;
+    const abortCtrl = new AbortController();
+    state.abortController = abortCtrl;
     updateSendButtonState();
 
-    const pendingMsg = { role: "assistant", content: "", pending: true };
-    sess.messages.push(pendingMsg);
+    const streamingMsg = { role: "assistant", content: "", tokens: [], pending: true };
+    sess.messages.push(streamingMsg);
     sess.updatedAt = Date.now();
     renderChatView();
 
     const params = getInferenceParams();
+    let endpoint;
+    let payload;
+    if (state.mode === "raw") {
+      const lastUser = [...sess.messages].reverse().find((m) => m.role === "user");
+      endpoint = "/api/infer/generate/stream";
+      payload = {
+        prompt: lastUser ? lastUser.content : "",
+        early_exit_threshold: params.early_exit_threshold,
+        max_new_tokens: params.max_new_tokens,
+        temperature: params.temperature,
+        top_p: params.top_p,
+        repetition_penalty: params.repetition_penalty,
+      };
+    } else {
+      const apiMessages = sess.messages
+        .filter((m) => !m.pending && !m.error && (m.role === "user" || m.role === "assistant"))
+        .map((m) => ({ role: m.role, content: m.content }));
+      endpoint = "/api/infer/chat/stream";
+      payload = {
+        messages: apiMessages,
+        system_prompt: params.system_prompt,
+        early_exit_threshold: params.early_exit_threshold,
+        max_new_tokens: params.max_new_tokens,
+        temperature: params.temperature,
+        top_p: params.top_p,
+        repetition_penalty: params.repetition_penalty,
+      };
+    }
+
+    let finalMeta = null;
+    let finalTokens = null;
+    let finalText = null;
+    let abortedByUser = false;
 
     try {
-      let data;
-      if (state.mode === "raw") {
-        const lastUser = [...sess.messages].reverse().find((m) => m.role === "user");
-        data = await apiJson("/api/infer/generate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            prompt: lastUser ? lastUser.content : "",
-            early_exit_threshold: params.early_exit_threshold,
-            max_new_tokens: params.max_new_tokens,
-            temperature: params.temperature,
-            top_p: params.top_p,
-            repetition_penalty: params.repetition_penalty,
-          }),
-        });
-      } else {
-        const apiMessages = sess.messages
-          .filter((m) => !m.pending && !m.error && (m.role === "user" || m.role === "assistant"))
-          .map((m) => ({ role: m.role, content: m.content }));
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: abortCtrl.signal,
+      });
 
-        data = await apiJson("/api/infer/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            messages: apiMessages,
-            system_prompt: params.system_prompt,
-            early_exit_threshold: params.early_exit_threshold,
-            max_new_tokens: params.max_new_tokens,
-            temperature: params.temperature,
-            top_p: params.top_p,
-            repetition_penalty: params.repetition_penalty,
-          }),
-        });
+      if (!res.ok) {
+        let errDetail = "HTTP " + res.status;
+        try {
+          const errJson = await res.json();
+          errDetail = (errJson && (errJson.detail || errJson.message)) || errDetail;
+        } catch (_) {}
+        throw new Error(typeof errDetail === "string" ? errDetail : JSON.stringify(errDetail));
       }
 
-      sess.messages.pop();
-      sess.messages.push({
-        role: "assistant",
-        content: data.text || "",
-        tokens: Array.isArray(data.tokens) ? data.tokens : [],
-        meta: {
-          avg_exit_steps: data.avg_exit_steps,
-          tokens_per_sec: data.tokens_per_sec,
-          latency_ms: data.latency_ms,
-          completion_tokens: data.completion_tokens,
-        },
-      });
+      if (!res.body) {
+        throw new Error("浏览器不支持流式响应体");
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let rafScheduled = false;
+
+      const scheduleRender = () => {
+        if (rafScheduled) return;
+        rafScheduled = true;
+        requestAnimationFrame(() => {
+          rafScheduled = false;
+          if (streamingMsg.pending) {
+            updateStreamingMessageDOM(streamingMsg);
+          }
+        });
+      };
+
+      const processLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) return;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === "[DONE]") return;
+
+        let ev;
+        try {
+          ev = JSON.parse(dataStr);
+        } catch (_) {
+          return;
+        }
+
+        if (ev.type === "delta") {
+          const piece = ev.delta == null ? "" : String(ev.delta);
+          if (piece) {
+            streamingMsg.content += piece;
+            streamingMsg.tokens.push({
+              text: piece,
+              exit_step: Number(ev.exit_step || 1),
+            });
+            scheduleRender();
+          }
+        } else if (ev.type === "done") {
+          if (typeof ev.text === "string") {
+            finalText = ev.text;
+          }
+          if (Array.isArray(ev.tokens)) {
+            finalTokens = ev.tokens;
+          }
+          finalMeta = {
+            avg_exit_steps: ev.avg_exit_steps,
+            tokens_per_sec: ev.tokens_per_sec,
+            latency_ms: ev.latency_ms,
+            completion_tokens: ev.completion_tokens,
+          };
+        } else if (ev.type === "error") {
+          throw new Error(ev.error || "流式推理异常");
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || "";
+        for (let i = 0; i < lines.length; i++) {
+          processLine(lines[i]);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        const tailLines = buffer.split(/\r?\n/);
+        for (let i = 0; i < tailLines.length; i++) {
+          processLine(tailLines[i]);
+        }
+      }
+
+      streamingMsg.pending = false;
+      if (finalText !== null) {
+        streamingMsg.content = finalText;
+      }
+      if (finalTokens !== null) {
+        streamingMsg.tokens = finalTokens;
+      }
+      if (finalMeta !== null) {
+        streamingMsg.meta = finalMeta;
+      }
       sess.updatedAt = Date.now();
       saveSessionsToStorage();
     } catch (err) {
-      sess.messages.pop();
-      sess.messages.push({
-        role: "assistant",
-        content: "推理请求失败：" + err.message,
-        error: true,
-      });
-      sess.updatedAt = Date.now();
+      if (err && err.name === "AbortError") {
+        abortedByUser = true;
+        streamingMsg.pending = false;
+        if (!streamingMsg.content) {
+          sess.messages.pop();
+        }
+        sess.updatedAt = Date.now();
+        saveSessionsToStorage();
+        showToast("已停止生成");
+      } else {
+        sess.messages.pop();
+        sess.messages.push({
+          role: "assistant",
+          content: "推理请求失败：" + (err && err.message ? err.message : String(err)),
+          error: true,
+        });
+        sess.updatedAt = Date.now();
+      }
     } finally {
       state.isGenerating = false;
+      state.abortController = null;
       updateSendButtonState();
       renderHistorySidebar();
       renderChatView();
+      if (abortedByUser) {
+        el.chatInput.focus();
+      }
     }
   }
 
@@ -997,7 +1158,7 @@
 
   function openModal() {
     el.modelModal.classList.remove("hidden");
-    refreshModelStatus();
+    refreshModelStatus(true);
     refreshCheckpoints();
   }
 
@@ -1144,7 +1305,15 @@
       }
     });
 
-    el.btnSend.addEventListener("click", handleSendMessage);
+    el.btnSend.addEventListener("click", () => {
+      if (state.isGenerating) {
+        if (state.abortController) {
+          state.abortController.abort();
+        }
+        return;
+      }
+      handleSendMessage();
+    });
   }
 
   // ==================== Boot ====================
@@ -1159,7 +1328,7 @@
     renderChatView();
     renderModelStatusUI();
     updateSendButtonState();
-    refreshModelStatus();
+    refreshModelStatus(true);
     refreshCheckpoints();
   }
 

@@ -956,6 +956,30 @@ select {
   cursor: not-allowed;
 }
 
+.btn-send.is-stopping {
+  background: #ef4444;
+}
+
+.btn-send.is-stopping:hover {
+  background: #dc2626;
+}
+
+.streaming-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -2px;
+  background: var(--accent);
+  animation: caretBlink 0.9s steps(2, start) infinite;
+}
+
+@keyframes caretBlink {
+  to {
+    opacity: 0;
+  }
+}
+
 .send-spinner {
   width: 15px;
   height: 15px;
