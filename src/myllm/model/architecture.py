@@ -913,6 +913,74 @@ class MyLLMLoopMoE(nn.Module):
         return int(next_tok.item())
 
     @torch.no_grad()
+    def generate_stream(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 128,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.1,
+        early_exit_threshold: Optional[float] = None,
+        eos_token_ids: Optional[Sequence[int]] = None,
+    ) -> Iterator[Tuple[int, int]]:
+        """Yield `(token_id, exit_step)` incrementally one token at a time (batch_size=1)."""
+        if input_ids.ndim == 1:
+            input_ids = input_ids.unsqueeze(0)
+        if input_ids.shape[0] != 1:
+            raise ValueError("generate_stream() currently supports batch_size=1.")
+
+        was_training = self.training
+        self.eval()
+        try:
+            stop_ids = (
+                set(eos_token_ids)
+                if eos_token_ids is not None
+                else {self.config.eos_token_id, self.config.im_end_token_id}
+            )
+
+            out = self.forward_inference(
+                input_ids,
+                kv_cache=None,
+                early_exit_threshold=early_exit_threshold,
+                use_cache=True,
+            )
+            kv_cache = out["kv_cache"]
+            last_logits = out["logits"][:, -1, :]
+            last_exit_step = int(out["exit_steps"][0, -1].item())
+            history_ids = input_ids[0].tolist()
+
+            for step_idx in range(max_new_tokens):
+                next_id = self._sample_next_token(
+                    last_logits,
+                    generated_history=history_ids,
+                    temperature=temperature,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                )
+                if next_id in stop_ids:
+                    break
+
+                history_ids.append(next_id)
+                yield next_id, last_exit_step
+
+                if step_idx + 1 >= max_new_tokens:
+                    break
+
+                step_input = torch.tensor([[next_id]], device=input_ids.device, dtype=torch.long)
+                step_out = self.forward_inference(
+                    step_input,
+                    kv_cache=kv_cache,
+                    early_exit_threshold=early_exit_threshold,
+                    use_cache=True,
+                )
+                kv_cache = step_out["kv_cache"]
+                last_logits = step_out["logits"][:, -1, :]
+                last_exit_step = int(step_out["exit_steps"][0, 0].item())
+        finally:
+            if was_training:
+                self.train()
+
+    @torch.no_grad()
     def generate(
         self,
         input_ids: torch.Tensor,

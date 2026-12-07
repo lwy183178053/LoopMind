@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 from peft import PeftModel
@@ -585,111 +585,70 @@ class ModelManager:
             )
         return items
 
-    @torch.inference_mode()
-    def generate(
+    def _decode_visible(self, token_ids: Sequence[int]) -> str:
+        """Decode tokens preserving `<think>` and `<tool_call>` tags while stripping framing control tokens."""
+        assert self.tokenizer is not None
+        strip_ids = {
+            self.tokenizer.pad_token_id,
+            self.tokenizer.bos_token_id,
+            self.tokenizer.eos_token_id,
+            self.tokenizer.im_start_token_id,
+            self.tokenizer.im_end_token_id,
+        }
+        filtered = [int(t) for t in token_ids if int(t) not in strip_ids]
+        if not filtered:
+            return ""
+        return self.tokenizer.decode(filtered, skip_special_tokens=False)
+
+    def _prepare_prompt_and_params(
         self,
         prompt: str,
-        early_exit_threshold: Optional[float] = None,
-        max_new_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        repetition_penalty: Optional[float] = None,
-    ) -> Dict[str, Any]:
-        with self._lock:
-            if self.model is None or self.tokenizer is None or self.device is None:
-                raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
+        early_exit_threshold: Optional[float],
+        max_new_tokens: Optional[int],
+        temperature: Optional[float],
+        top_p: Optional[float],
+        repetition_penalty: Optional[float],
+    ) -> Tuple[List[int], float, int, float, float, float]:
+        assert self.tokenizer is not None
+        thr = (
+            float(early_exit_threshold)
+            if early_exit_threshold is not None
+            else float(self.config.serve.default_early_exit_threshold)
+        )
+        thr = max(0.30, min(0.99, thr))
+        max_new = (
+            int(max_new_tokens)
+            if max_new_tokens is not None
+            else int(self.config.serve.default_max_new_tokens)
+        )
+        max_seq_len = int(self._loaded_info.get("max_seq_len", 1024)) if self._loaded_info else 1024
+        max_new = max(1, min(max_seq_len, max_new))
+        temp = (
+            float(temperature)
+            if temperature is not None
+            else float(self.config.serve.default_temperature)
+        )
+        tp = float(top_p) if top_p is not None else float(self.config.serve.default_top_p)
+        rep = (
+            float(repetition_penalty)
+            if repetition_penalty is not None
+            else float(self.config.serve.default_repetition_penalty)
+        )
 
-            thr = (
-                float(early_exit_threshold)
-                if early_exit_threshold is not None
-                else float(self.config.serve.default_early_exit_threshold)
-            )
-            thr = max(0.30, min(0.99, thr))
-            max_new = (
-                int(max_new_tokens)
-                if max_new_tokens is not None
-                else int(self.config.serve.default_max_new_tokens)
-            )
-            max_new = max(1, min(1024, max_new))
-            temp = (
-                float(temperature)
-                if temperature is not None
-                else float(self.config.serve.default_temperature)
-            )
-            tp = float(top_p) if top_p is not None else float(self.config.serve.default_top_p)
-            rep = (
-                float(repetition_penalty)
-                if repetition_penalty is not None
-                else float(self.config.serve.default_repetition_penalty)
-            )
+        ids = self.tokenizer.encode(prompt, add_bos=False, add_eos=False)
+        if not ids:
+            ids = [self.tokenizer.bos_token_id]
+        if len(ids) >= max_seq_len:
+            ids = ids[-(max_seq_len - 1) :]
+        available_budget = max(1, max_seq_len - len(ids))
+        max_new = min(max_new, available_budget)
+        return ids, thr, max_new, temp, tp, rep
 
-            ids = self.tokenizer.encode(prompt, add_bos=False, add_eos=False)
-            if not ids:
-                ids = [self.tokenizer.bos_token_id]
-
-            max_seq_len = int(self._loaded_info.get("max_seq_len", 1024)) if self._loaded_info else 1024
-            if len(ids) >= max_seq_len:
-                ids = ids[-(max_seq_len - 1) :]
-            available_budget = max(1, max_seq_len - len(ids))
-            max_new = min(max_new, available_budget)
-
-            input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
-
-            if self.device.type == "cuda":
-                torch.cuda.synchronize()
-            t0 = time.perf_counter()
-
-            # Call generate on PeftModel / MyLLMLoopMoE
-            gen_fn = getattr(self.model, "generate", None)
-            if gen_fn is None:
-                raise RuntimeError("Loaded model does not expose generate().")
-            out = gen_fn(
-                input_ids,
-                max_new_tokens=max_new,
-                temperature=temp,
-                top_p=tp,
-                repetition_penalty=rep,
-                early_exit_threshold=thr,
-                eos_token_ids=(
-                    self.tokenizer.eos_token_id,
-                    self.tokenizer.im_end_token_id,
-                ),
-                tokenizer=self.tokenizer,
-            )
-
-            if self.device.type == "cuda":
-                torch.cuda.synchronize()
-            elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
-
-            token_ids = [int(t) for t in out["tokens"]]
-            exit_steps = [int(s) for s in out["token_exit_steps"]]
-            n_gen = len(token_ids)
-            tok_per_sec = round(n_gen / (elapsed_ms / 1000.0), 2) if n_gen > 0 else 0.0
-
-            return {
-                "text": out["text"],
-                "token_ids": token_ids,
-                "tokens": self._decode_token_items(token_ids, exit_steps),
-                "token_exit_steps": exit_steps,
-                "avg_exit_steps": round(float(out["avg_exit_steps"]), 4),
-                "exit_distribution": [round(float(p), 4) for p in out["exit_distribution"]],
-                "latency_ms": round(elapsed_ms, 2),
-                "tokens_per_sec": tok_per_sec,
-                "prompt_tokens": len(ids),
-                "completion_tokens": n_gen,
-                "early_exit_threshold": thr,
-            }
-
-    def chat(
+    def build_chat_prompt(
         self,
         messages: Sequence[Dict[str, str]],
         system_prompt: Optional[str] = None,
-        early_exit_threshold: Optional[float] = None,
-        max_new_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        repetition_penalty: Optional[float] = None,
-    ) -> Dict[str, Any]:
+    ) -> str:
         with self._lock:
             if self.tokenizer is None:
                 raise RuntimeError("No model/tokenizer is currently loaded.")
@@ -705,9 +664,241 @@ class ModelManager:
                         "content": str(msg.get("content", "")),
                     }
                 )
-            prompt = self.tokenizer.apply_chat_template(
+            return self.tokenizer.apply_chat_template(
                 normalized, add_generation_prompt=True
             )
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        prompt: str,
+        early_exit_threshold: Optional[float] = None,
+        max_new_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        stop: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self.model is None or self.tokenizer is None or self.device is None:
+                raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
+
+            ids, thr, max_new, temp, tp, rep = self._prepare_prompt_and_params(
+                prompt,
+                early_exit_threshold,
+                max_new_tokens,
+                temperature,
+                top_p,
+                repetition_penalty,
+            )
+            input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
+            stop_seqs = [s for s in (stop or []) if s]
+
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+
+            stream_fn = getattr(self.model, "generate_stream", None)
+            if stream_fn is None:
+                raise RuntimeError("Loaded model does not expose generate_stream().")
+
+            token_ids: List[int] = []
+            exit_steps: List[int] = []
+            hit_stop_str = False
+            for tid, estep in stream_fn(
+                input_ids,
+                max_new_tokens=max_new,
+                temperature=temp,
+                top_p=tp,
+                repetition_penalty=rep,
+                early_exit_threshold=thr,
+                eos_token_ids=(
+                    self.tokenizer.eos_token_id,
+                    self.tokenizer.im_end_token_id,
+                ),
+            ):
+                token_ids.append(int(tid))
+                exit_steps.append(int(estep))
+                if stop_seqs:
+                    cur_vis = self._decode_visible(token_ids)
+                    if any(s in cur_vis for s in stop_seqs):
+                        hit_stop_str = True
+                        break
+
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
+
+            n_gen = len(token_ids)
+            n_loops = int(self._loaded_info.get("n_loops", 4)) if self._loaded_info else 4
+            avg_exit = float(sum(exit_steps) / n_gen) if n_gen > 0 else 0.0
+            exit_dist = [
+                round(float(sum(1 for s in exit_steps if s == k) / n_gen), 4) if n_gen > 0 else 0.0
+                for k in range(1, n_loops + 1)
+            ]
+            tok_per_sec = round(n_gen / (elapsed_ms / 1000.0), 2) if n_gen > 0 else 0.0
+
+            text = self.tokenizer.decode(token_ids, skip_special_tokens=True)
+            raw_text = self._decode_visible(token_ids)
+            if stop_seqs:
+                for s in stop_seqs:
+                    idx_s = text.find(s)
+                    if idx_s != -1:
+                        text = text[:idx_s]
+                    idx_r = raw_text.find(s)
+                    if idx_r != -1:
+                        raw_text = raw_text[:idx_r]
+
+            finish_reason = "length" if (n_gen >= max_new and not hit_stop_str) else "stop"
+
+            return {
+                "text": text,
+                "raw_text": raw_text,
+                "token_ids": token_ids,
+                "tokens": self._decode_token_items(token_ids, exit_steps),
+                "token_exit_steps": exit_steps,
+                "avg_exit_steps": round(avg_exit, 4),
+                "exit_distribution": exit_dist,
+                "latency_ms": round(elapsed_ms, 2),
+                "tokens_per_sec": tok_per_sec,
+                "prompt_tokens": len(ids),
+                "completion_tokens": n_gen,
+                "early_exit_threshold": thr,
+                "finish_reason": finish_reason,
+            }
+
+    @torch.inference_mode()
+    def stream_generate(
+        self,
+        prompt: str,
+        early_exit_threshold: Optional[float] = None,
+        max_new_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        stop: Optional[Sequence[str]] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Yield incremental delta events `{"type": "delta", "delta": ..., "exit_step": ...}` and a final `done` event."""
+        with self._lock:
+            if self.model is None or self.tokenizer is None or self.device is None:
+                raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
+
+            ids, thr, max_new, temp, tp, rep = self._prepare_prompt_and_params(
+                prompt,
+                early_exit_threshold,
+                max_new_tokens,
+                temperature,
+                top_p,
+                repetition_penalty,
+            )
+            input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
+            stop_seqs = [s for s in (stop or []) if s]
+            max_stop_len = max((len(s) for s in stop_seqs), default=0)
+
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+
+            stream_fn = getattr(self.model, "generate_stream", None)
+            if stream_fn is None:
+                raise RuntimeError("Loaded model does not expose generate_stream().")
+
+            token_ids: List[int] = []
+            exit_steps: List[int] = []
+            emitted_len = 0
+            hit_stop_str = False
+            full_vis = ""
+
+            for tid, estep in stream_fn(
+                input_ids,
+                max_new_tokens=max_new,
+                temperature=temp,
+                top_p=tp,
+                repetition_penalty=rep,
+                early_exit_threshold=thr,
+                eos_token_ids=(
+                    self.tokenizer.eos_token_id,
+                    self.tokenizer.im_end_token_id,
+                ),
+            ):
+                token_ids.append(int(tid))
+                exit_steps.append(int(estep))
+                full_vis = self._decode_visible(token_ids)
+
+                if stop_seqs:
+                    stop_pos = -1
+                    for s in stop_seqs:
+                        pos = full_vis.find(s)
+                        if pos != -1 and (stop_pos == -1 or pos < stop_pos):
+                            stop_pos = pos
+                    if stop_pos != -1:
+                        hit_stop_str = True
+                        full_vis = full_vis[:stop_pos]
+                        if len(full_vis) > emitted_len:
+                            chunk = full_vis[emitted_len:]
+                            emitted_len = len(full_vis)
+                            yield {"type": "delta", "delta": chunk, "exit_step": int(estep)}
+                        break
+
+                # Hold back incomplete UTF-8 replacement chars or trailing stop-sequence prefix
+                safe_end = len(full_vis)
+                if max_stop_len > 1:
+                    safe_end = max(emitted_len, safe_end - (max_stop_len - 1))
+                while safe_end > emitted_len and full_vis[safe_end - 1] == "\ufffd":
+                    safe_end -= 1
+
+                if safe_end > emitted_len:
+                    chunk = full_vis[emitted_len:safe_end]
+                    emitted_len = safe_end
+                    yield {"type": "delta", "delta": chunk, "exit_step": int(estep)}
+
+            # Flush any buffered tail once generation finishes cleanly
+            if len(full_vis) > emitted_len:
+                yield {
+                    "type": "delta",
+                    "delta": full_vis[emitted_len:],
+                    "exit_step": int(exit_steps[-1]) if exit_steps else 1,
+                }
+
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
+            n_gen = len(token_ids)
+            n_loops = int(self._loaded_info.get("n_loops", 4)) if self._loaded_info else 4
+            avg_exit = float(sum(exit_steps) / n_gen) if n_gen > 0 else 0.0
+            exit_dist = [
+                round(float(sum(1 for s in exit_steps if s == k) / n_gen), 4) if n_gen > 0 else 0.0
+                for k in range(1, n_loops + 1)
+            ]
+            tok_per_sec = round(n_gen / (elapsed_ms / 1000.0), 2) if n_gen > 0 else 0.0
+            finish_reason = "length" if (n_gen >= max_new and not hit_stop_str) else "stop"
+
+            yield {
+                "type": "done",
+                "raw_text": full_vis,
+                "prompt_tokens": len(ids),
+                "completion_tokens": n_gen,
+                "avg_exit_steps": round(avg_exit, 4),
+                "exit_distribution": exit_dist,
+                "latency_ms": round(elapsed_ms, 2),
+                "tokens_per_sec": tok_per_sec,
+                "early_exit_threshold": thr,
+                "finish_reason": finish_reason,
+            }
+
+    def chat(
+        self,
+        messages: Sequence[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        early_exit_threshold: Optional[float] = None,
+        max_new_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        stop: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            prompt = self.build_chat_prompt(messages, system_prompt=system_prompt)
             return self.generate(
                 prompt=prompt,
                 early_exit_threshold=early_exit_threshold,
@@ -715,4 +906,5 @@ class ModelManager:
                 temperature=temperature,
                 top_p=top_p,
                 repetition_penalty=repetition_penalty,
+                stop=stop,
             )

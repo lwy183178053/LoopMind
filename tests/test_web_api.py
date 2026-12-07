@@ -308,3 +308,148 @@ def test_cross_platform_linux_base_ref_resolution(tmp_path: Path) -> None:
 
     resolved_s3 = _resolve_existing_path("/root/autodl-tmp/MyLLM/checkpoints/stage3/merged_sft_base", s3_final)
     assert resolved_s3 == s3_merged.resolve()
+
+
+def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
+    """Verify /v1/models, /v1/chat/completions (sync & SSE), /v1/responses (sync & SSE), and structured parsing."""
+    from myllm.serve.openai_api import parse_structured_output
+
+    # 1. Verify <think> and <tool_call> parser
+    raw_sample = (
+        "<think>\n先查北京天气。\n</think>\n"
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "北京"}}\n</tool_call>'
+    )
+    vis, reasoning, tcs = parse_structured_output(raw_sample)
+    assert vis == ""
+    assert reasoning == "先查北京天气。"
+    assert len(tcs) == 1
+    assert tcs[0]["function"]["name"] == "get_weather"
+    assert json.loads(tcs[0]["function"]["arguments"]) == {"city": "北京"}
+
+    cfg = _make_tiny_config(tmp_path)
+    _create_tiny_tokenizer(Path(cfg.data.tokenizer_dir))
+    paths = _create_stage1_and_stage2_checkpoints(cfg)
+
+    app = create_app(config=cfg)
+    with TestClient(app) as client:
+        # 2. /v1/models lists model + checkpoints
+        r_models = client.get("/v1/models")
+        assert r_models.status_code == 200
+        m_body = r_models.json()
+        assert m_body["object"] == "list"
+        model_ids = {m["id"] for m in m_body["data"]}
+        assert cfg.model.model_name in model_ids
+        assert "stage1/step_000010" in model_ids
+
+        # 3. Calling before loading returns OpenAI-formatted error
+        r_err = client.post(
+            "/v1/chat/completions",
+            json={"model": "LoopMind-325M", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_err.status_code == 400
+        assert r_err.json()["error"]["code"] == "model_not_loaded"
+
+        r_err_resp = client.post(
+            "/v1/responses",
+            json={"model": "LoopMind-325M", "input": "hi"},
+        )
+        assert r_err_resp.status_code == 400
+        assert r_err_resp.json()["error"]["code"] == "model_not_loaded"
+
+        # Load Stage 1 checkpoint
+        assert client.post("/api/model/load", json={"checkpoint_path": str(paths["stage1"])}).status_code == 200
+
+        # 4. /v1/chat/completions (non-streaming, multimodal content parts + tools)
+        r_cc = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "LoopMind-325M",
+                "messages": [
+                    {"role": "system", "content": "You are LoopMind."},
+                    {"role": "user", "content": [{"type": "text", "text": "Hello world"}]},
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get city weather",
+                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                        },
+                    }
+                ],
+                "max_tokens": 6,
+                "temperature": 0.0,
+                "early_exit_threshold": 0.8,
+            },
+        )
+        assert r_cc.status_code == 200, r_cc.text
+        cc = r_cc.json()
+        assert cc["object"] == "chat.completion"
+        assert cc["id"].startswith("chatcmpl-")
+        assert cc["choices"][0]["message"]["role"] == "assistant"
+        assert cc["usage"]["prompt_tokens"] > 0
+        assert "loopmind" in cc and "avg_exit_steps" in cc["loopmind"]
+
+        # 5. /v1/chat/completions (streaming SSE + include_usage)
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "LoopMind-325M",
+                "messages": [{"role": "user", "content": "你好"}],
+                "max_tokens": 6,
+                "temperature": 0.0,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        ) as resp_stream:
+            assert resp_stream.status_code == 200
+            lines = [ln for ln in resp_stream.iter_lines() if ln.startswith("data: ")]
+            assert lines[-1] == "data: [DONE]"
+            chunks = [json.loads(ln[6:]) for ln in lines[:-1]]
+            assert chunks[0]["object"] == "chat.completion.chunk"
+            assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+            assert chunks[-1]["choices"][0]["finish_reason"] in ("stop", "length")
+            assert "usage" in chunks[-1]
+
+        # 6. /v1/responses (non-streaming string input + instructions)
+        r_rsp = client.post(
+            "/v1/responses",
+            json={
+                "model": "LoopMind-325M",
+                "instructions": "Be concise.",
+                "input": "Hello world",
+                "max_output_tokens": 6,
+                "temperature": 0.0,
+            },
+        )
+        assert r_rsp.status_code == 200, r_rsp.text
+        rsp = r_rsp.json()
+        assert rsp["object"] == "response"
+        assert rsp["id"].startswith("resp_")
+        assert rsp["status"] == "completed"
+        assert isinstance(rsp["output_text"], str)
+        assert rsp["output"][0]["type"] == "message"
+        assert rsp["usage"]["input_tokens"] > 0
+        assert "loopmind" in rsp
+
+        # 7. /v1/responses (streaming SSE events)
+        with client.stream(
+            "POST",
+            "/v1/responses",
+            json={
+                "model": "LoopMind-325M",
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": "你好"}]}],
+                "max_output_tokens": 6,
+                "temperature": 0.0,
+                "stream": True,
+            },
+        ) as rsp_stream:
+            assert rsp_stream.status_code == 200
+            events = [ln[7:] for ln in rsp_stream.iter_lines() if ln.startswith("event: ")]
+            assert "response.created" in events
+            assert "response.output_text.done" in events
+            assert events[-1] == "response.completed"
+
+        assert client.post("/api/model/unload").status_code == 200

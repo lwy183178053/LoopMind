@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from ..config import AppConfig, load_config
 from .model_manager import ModelManager
+from .openai_api import register_openai_routes
 
 
 class LoadModelRequest(BaseModel):
@@ -178,5 +179,7 @@ def create_app(
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    register_openai_routes(app, mm, cfg)
 
     return app
