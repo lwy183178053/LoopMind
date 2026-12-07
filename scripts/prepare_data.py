@@ -390,7 +390,9 @@ def run_prepare_pipeline(
     need_pretrain_pack = "pretrain" in active_stages and (
         force or not (proc_dir / "pretrain_train_meta.json").exists()
     )
-    need_tokenizer = force or not (tok_dir / "tokenizer.json").exists()
+    need_tokenizer = (not (tok_dir / "tokenizer.json").exists()) or (
+        force and "pretrain" in active_stages
+    )
     need_clean_pretrain = (need_pretrain_pack or need_tokenizer) and (
         force or not (cleaned_train.exists() and cleaned_val.exists())
     )
