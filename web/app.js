@@ -6,12 +6,20 @@
   const STORAGE_KEY_SIDEBAR = "myllm_sidebar_collapsed_v1";
   const MAX_SAVED_SESSIONS = 50;
 
+  const EFFORT_PRESETS = {
+    low: 0.55,
+    medium: 0.78,
+    high: 0.92,
+  };
+
   const state = {
     sessions: [],
     activeSessionId: null,
     searchQuery: "",
     sidebarCollapsed: false,
     mode: "chat", // "chat" | "raw"
+    enableThinking: false,
+    reasoningEffort: "medium", // "low" | "medium" | "high" | "custom"
     showLoopBadges: false,
     isGenerating: false,
     abortController: null,
@@ -62,6 +70,7 @@
     chatInput: $("chat-input"),
     btnSend: $("btn-send"),
     btnDeepThink: $("btn-deep-think"),
+    effortSegmented: $("effort-segmented"),
     btnLoopBadges: $("btn-loop-badges"),
     btnParamsPopover: $("btn-params-popover"),
     modeIndicator: $("mode-indicator"),
@@ -305,6 +314,52 @@
     return html;
   }
 
+  function splitThinkBlocks(rawText) {
+    const src = String(rawText == null ? "" : rawText);
+    const openIdx = src.indexOf("<think>");
+    if (openIdx === -1) {
+      return { hasThink: false, thinking: "", closed: true, answer: src };
+    }
+    const afterOpen = src.slice(openIdx + 7);
+    const closeIdx = afterOpen.indexOf("</think>");
+    if (closeIdx === -1) {
+      return {
+        hasThink: true,
+        thinking: afterOpen.replace(/^\r?\n/, ""),
+        closed: false,
+        answer: src.slice(0, openIdx).trim(),
+      };
+    }
+    const thinking = afterOpen.slice(0, closeIdx).trim();
+    const answer = (src.slice(0, openIdx) + afterOpen.slice(closeIdx + 8)).replace(/^\r?\n+/, "");
+    return { hasThink: true, thinking: thinking, closed: true, answer: answer };
+  }
+
+  function renderAssistantHtml(rawText, isStreaming) {
+    const parsed = splitThinkBlocks(rawText);
+    if (!parsed.hasThink) {
+      return renderMarkdown(parsed.answer) + (isStreaming ? '<span class="streaming-caret"></span>' : "");
+    }
+
+    const thinkingNow = isStreaming && !parsed.closed;
+    const summaryLabel = thinkingNow ? "正在深度思考..." : "已深度思考";
+    const caretInThink = thinkingNow ? '<span class="streaming-caret"></span>' : "";
+    const thinkCard =
+      '<details class="think-card' + (thinkingNow ? " is-streaming" : "") + '" open>' +
+      '<summary class="think-summary">' + summaryLabel + "</summary>" +
+      '<div class="think-body">' + escapeHtml(parsed.thinking) + caretInThink + "</div>" +
+      "</details>";
+
+    if (!parsed.closed) {
+      return thinkCard;
+    }
+
+    const answerHtml = parsed.answer.trim()
+      ? renderMarkdown(parsed.answer)
+      : (isStreaming ? "" : "<p><em>（思考完成，无额外正文输出）</em></p>");
+    return thinkCard + answerHtml + (isStreaming ? '<span class="streaming-caret"></span>' : "");
+  }
+
   function renderLoopTokensHtml(tokens) {
     if (!Array.isArray(tokens) || tokens.length === 0) return "";
     let html = '<div class="token-stream">';
@@ -530,7 +585,7 @@
     } else if (state.showLoopBadges && Array.isArray(msg.tokens) && msg.tokens.length > 0) {
       contentEl.innerHTML = renderLoopTokensHtml(msg.tokens) + (msg.pending ? '<span class="streaming-caret"></span>' : "");
     } else {
-      contentEl.innerHTML = renderMarkdown(msg.content || "") + (msg.pending ? '<span class="streaming-caret"></span>' : "");
+      contentEl.innerHTML = renderAssistantHtml(msg.content || "", Boolean(msg.pending));
       contentEl.querySelectorAll(".code-copy-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           const codeEl = btn.closest(".code-block") && btn.closest(".code-block").querySelector("code");
@@ -886,11 +941,47 @@
     };
   }
 
-  function syncThresholdUI(val) {
-    const clamped = Math.min(0.99, Math.max(0.3, Number(val) || 0.8));
+  function syncThresholdUI(val, keepEffortMode) {
+    const clamped = Math.min(0.99, Math.max(0.3, Number(val) || 0.78));
     el.paramThreshold.value = clamped.toFixed(2);
     el.valThreshold.textContent = clamped.toFixed(2);
-    el.btnDeepThink.classList.toggle("active", clamped >= 0.75);
+    if (!keepEffortMode) {
+      let matched = "custom";
+      const keys = Object.keys(EFFORT_PRESETS);
+      for (let i = 0; i < keys.length; i++) {
+        if (Math.abs(EFFORT_PRESETS[keys[i]] - clamped) < 0.005) {
+          matched = keys[i];
+          break;
+        }
+      }
+      state.reasoningEffort = matched;
+      renderEffortButtons();
+    }
+  }
+
+  function renderEffortButtons() {
+    if (!el.effortSegmented) return;
+    el.effortSegmented.querySelectorAll(".effort-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.effort === state.reasoningEffort);
+    });
+  }
+
+  function setReasoningEffort(effort, openPopoverOnCustom) {
+    const norm = String(effort || "medium").toLowerCase();
+    state.reasoningEffort = norm === "low" || norm === "medium" || norm === "high" ? norm : "custom";
+    if (EFFORT_PRESETS[state.reasoningEffort] != null) {
+      syncThresholdUI(EFFORT_PRESETS[state.reasoningEffort], true);
+    }
+    renderEffortButtons();
+    if (state.reasoningEffort === "custom" && openPopoverOnCustom) {
+      toggleParamsPopover(true);
+    }
+  }
+
+  function renderDeepThinkButton() {
+    const isRaw = state.mode === "raw";
+    el.btnDeepThink.classList.toggle("active", !isRaw && state.enableThinking);
+    el.btnDeepThink.classList.toggle("is-muted", isRaw);
   }
 
   function setChatMode(mode) {
@@ -899,6 +990,7 @@
     el.modeRawBtn.classList.toggle("active", state.mode === "raw");
     el.modeIndicator.classList.toggle("hidden", state.mode !== "raw");
     el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀..." : "给 LoopMind 发送消息";
+    renderDeepThinkButton();
   }
 
   function updateStreamingMessageDOM(msg) {
@@ -920,7 +1012,7 @@
     } else if (state.showLoopBadges && Array.isArray(msg.tokens) && msg.tokens.length > 0) {
       contentEl.innerHTML = renderLoopTokensHtml(msg.tokens) + '<span class="streaming-caret"></span>';
     } else {
-      contentEl.innerHTML = renderMarkdown(msg.content) + '<span class="streaming-caret"></span>';
+      contentEl.innerHTML = renderAssistantHtml(msg.content, true);
     }
 
     if (nearBottom) {
@@ -940,6 +1032,7 @@
     renderChatView();
 
     const params = getInferenceParams();
+    const useCustomThr = state.reasoningEffort === "custom";
     let endpoint;
     let payload;
     if (state.mode === "raw") {
@@ -947,12 +1040,15 @@
       endpoint = "/api/infer/generate/stream";
       payload = {
         prompt: lastUser ? lastUser.content : "",
-        early_exit_threshold: params.early_exit_threshold,
+        reasoning_effort: state.reasoningEffort,
         max_new_tokens: params.max_new_tokens,
         temperature: params.temperature,
         top_p: params.top_p,
         repetition_penalty: params.repetition_penalty,
       };
+      if (useCustomThr) {
+        payload.early_exit_threshold = params.early_exit_threshold;
+      }
     } else {
       const apiMessages = sess.messages
         .filter((m) => !m.pending && !m.error && (m.role === "user" || m.role === "assistant"))
@@ -961,12 +1057,16 @@
       payload = {
         messages: apiMessages,
         system_prompt: params.system_prompt,
-        early_exit_threshold: params.early_exit_threshold,
+        reasoning_effort: state.reasoningEffort,
+        enable_thinking: state.enableThinking,
         max_new_tokens: params.max_new_tokens,
         temperature: params.temperature,
         top_p: params.top_p,
         repetition_penalty: params.repetition_penalty,
       };
+      if (useCustomThr) {
+        payload.early_exit_threshold = params.early_exit_threshold;
+      }
     }
 
     let finalMeta = null;
@@ -1028,14 +1128,18 @@
           const piece = ev.delta == null ? "" : String(ev.delta);
           if (piece) {
             streamingMsg.content += piece;
-            streamingMsg.tokens.push({
-              text: piece,
-              exit_step: Number(ev.exit_step || 1),
-            });
+            if (!ev.synthetic) {
+              streamingMsg.tokens.push({
+                text: piece,
+                exit_step: Number(ev.exit_step || 1),
+              });
+            }
             scheduleRender();
           }
         } else if (ev.type === "done") {
-          if (typeof ev.text === "string") {
+          if (typeof ev.raw_text === "string" && ev.raw_text.includes("<think>")) {
+            finalText = ev.raw_text;
+          } else if (typeof ev.text === "string") {
             finalText = ev.text;
           }
           if (Array.isArray(ev.tokens)) {
@@ -1046,6 +1150,7 @@
             tokens_per_sec: ev.tokens_per_sec,
             latency_ms: ev.latency_ms,
             completion_tokens: ev.completion_tokens,
+            early_exit_threshold: ev.early_exit_threshold,
           };
         } else if (ev.type === "error") {
           throw new Error(ev.error || "流式推理异常");
@@ -1237,13 +1342,21 @@
 
     // Composer toggles & params
     el.btnDeepThink.addEventListener("click", () => {
-      const cur = parseFloat(el.paramThreshold.value) || 0.8;
-      if (cur >= 0.75) {
-        syncThresholdUI(0.50);
-      } else {
-        syncThresholdUI(0.85);
+      if (state.mode === "raw") {
+        showToast("深度思考开关仅在「多轮对话」模式下生效（纯底座续写无思考标签）");
+        return;
       }
+      state.enableThinking = !state.enableThinking;
+      renderDeepThinkButton();
     });
+
+    if (el.effortSegmented) {
+      el.effortSegmented.addEventListener("click", (e) => {
+        const btn = e.target.closest(".effort-btn");
+        if (!btn) return;
+        setReasoningEffort(btn.dataset.effort, true);
+      });
+    }
 
     el.btnLoopBadges.addEventListener("click", () => {
       state.showLoopBadges = !state.showLoopBadges;
@@ -1321,8 +1434,9 @@
   function init() {
     loadSessionsFromStorage();
     applySidebarState();
-    syncThresholdUI(0.80);
+    setReasoningEffort("medium", false);
     setChatMode("chat");
+    renderDeepThinkButton();
     bindEvents();
     renderHistorySidebar();
     renderChatView();

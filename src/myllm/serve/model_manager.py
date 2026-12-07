@@ -20,6 +20,29 @@ from ..data.tokenizer import BilingualTokenizer
 from ..model.architecture import MyLLMLoopMoE
 from ..train.lora_utils import ensure_fp32_moe_biases, unwrap_model
 
+REASONING_EFFORT_THRESHOLDS: Dict[str, float] = {
+    "low": 0.55,
+    "medium": 0.78,
+    "high": 0.92,
+}
+
+
+def resolve_early_exit_threshold(
+    reasoning_effort: Optional[str] = None,
+    early_exit_threshold: Optional[float] = None,
+) -> Tuple[Optional[float], Optional[str]]:
+    """
+    Resolve effective early-exit threshold and normalized effort label.
+    Explicit `early_exit_threshold` always takes precedence (custom mode);
+    otherwise map `low` / `medium` / `high` to LoopMind's loop-exit presets.
+    """
+    effort_norm = str(reasoning_effort).strip().lower() if reasoning_effort else None
+    if early_exit_threshold is not None:
+        return float(early_exit_threshold), (effort_norm or "custom")
+    if effort_norm in REASONING_EFFORT_THRESHOLDS:
+        return REASONING_EFFORT_THRESHOLDS[effort_norm], effort_norm
+    return None, effort_norm
+
 
 def _dir_size_mb(path: Path) -> float:
     total = 0
@@ -648,6 +671,7 @@ class ModelManager:
         self,
         messages: Sequence[Dict[str, str]],
         system_prompt: Optional[str] = None,
+        enable_thinking: Optional[bool] = None,
     ) -> str:
         with self._lock:
             if self.tokenizer is None:
@@ -664,9 +688,12 @@ class ModelManager:
                         "content": str(msg.get("content", "")),
                     }
                 )
-            return self.tokenizer.apply_chat_template(
+            prompt = self.tokenizer.apply_chat_template(
                 normalized, add_generation_prompt=True
             )
+            if enable_thinking is True:
+                prompt += "<think>\n"
+            return prompt
 
     @torch.inference_mode()
     def generate(
@@ -922,10 +949,15 @@ class ModelManager:
         repetition_penalty: Optional[float] = None,
         stop: Optional[Sequence[str]] = None,
         seed: Optional[int] = None,
+        enable_thinking: Optional[bool] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            prompt = self.build_chat_prompt(messages, system_prompt=system_prompt)
-            return self.generate(
+            prompt = self.build_chat_prompt(
+                messages,
+                system_prompt=system_prompt,
+                enable_thinking=enable_thinking,
+            )
+            res = self.generate(
                 prompt=prompt,
                 early_exit_threshold=early_exit_threshold,
                 max_new_tokens=max_new_tokens,
@@ -935,3 +967,8 @@ class ModelManager:
                 stop=stop,
                 seed=seed,
             )
+            if enable_thinking is True:
+                raw = res.get("raw_text", res.get("text", ""))
+                if not raw.lstrip().startswith("<think>"):
+                    res["raw_text"] = "<think>\n" + raw
+            return res

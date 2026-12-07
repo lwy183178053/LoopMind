@@ -533,4 +533,81 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         )
         assert r_after.status_code == 200
 
+        # 10. reasoning_effort (low/medium/high) + custom override + independent enable_thinking
+        from myllm.serve.openai_api import _StreamThinkSplitter
+
+        splitter = _StreamThinkSplitter(start_in_think=False)
+        routed = []
+        for ch in ["<th", "ink>步骤1", "\n步骤2</th", "ink>\n最终答案"]:
+            routed.extend(splitter.feed(ch))
+        routed.extend(splitter.flush())
+        assert "".join(v for k, v in routed if k == "reasoning_content") == "步骤1\n步骤2"
+        assert "".join(v for k, v in routed if k == "content") == "最终答案"
+
+        r_low = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "LoopMind-325M",
+                "messages": [{"role": "user", "content": "你好"}],
+                "reasoning_effort": "low",
+                "enable_thinking": True,
+                "max_tokens": 4,
+                "temperature": 0.0,
+            },
+        )
+        assert r_low.status_code == 200, r_low.text
+        low_body = r_low.json()
+        assert low_body["loopmind"]["early_exit_threshold"] == pytest.approx(0.55)
+        assert low_body["loopmind"]["reasoning_effort"] == "low"
+        assert low_body["loopmind"]["enable_thinking"] is True
+
+        # Responses API standard nested `reasoning: {"effort": "high"}` + explicit override test
+        r_high = client.post(
+            "/v1/responses",
+            json={
+                "model": "LoopMind-325M",
+                "input": "你好",
+                "reasoning": {"effort": "high"},
+                "enable_thinking": False,
+                "max_output_tokens": 4,
+                "temperature": 0.0,
+            },
+        )
+        assert r_high.status_code == 200, r_high.text
+        assert r_high.json()["loopmind"]["early_exit_threshold"] == pytest.approx(0.92)
+        assert r_high.json()["loopmind"]["reasoning_effort"] == "high"
+
+        r_custom = client.post(
+            "/v1/responses",
+            json={
+                "model": "LoopMind-325M",
+                "input": "你好",
+                "reasoning": {"effort": "low"},
+                "early_exit_threshold": 0.67,
+                "max_output_tokens": 4,
+                "temperature": 0.0,
+            },
+        )
+        assert r_custom.status_code == 200
+        assert r_custom.json()["loopmind"]["early_exit_threshold"] == pytest.approx(0.67)
+
+        # Web UI /api/infer/chat/stream with enable_thinking emits synthetic <think> opener first
+        with client.stream(
+            "POST",
+            "/api/infer/chat/stream",
+            json={
+                "messages": [{"role": "user", "content": "你好"}],
+                "reasoning_effort": "high",
+                "enable_thinking": True,
+                "max_new_tokens": 4,
+                "temperature": 0.0,
+            },
+        ) as think_stream:
+            assert think_stream.status_code == 200
+            t_lines = [ln for ln in think_stream.iter_lines() if ln.startswith("data: ")]
+            t_events = [json.loads(ln[6:]) for ln in t_lines[:-1]]
+            assert t_events[0]["type"] == "delta" and t_events[0]["delta"] == "<think>\n"
+            t_done = [ev for ev in t_events if ev.get("type") == "done"][-1]
+            assert t_done["early_exit_threshold"] == pytest.approx(0.92)
+
         assert client.post("/api/model/unload").status_code == 200

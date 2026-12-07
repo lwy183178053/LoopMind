@@ -12,7 +12,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..config import AppConfig, load_config
-from .model_manager import ModelManager
+from .model_manager import (
+    REASONING_EFFORT_THRESHOLDS,
+    ModelManager,
+    resolve_early_exit_threshold,
+)
 from .openai_api import _async_stream_from_sync, register_openai_routes
 
 
@@ -25,6 +29,7 @@ class LoadModelRequest(BaseModel):
 
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
+    reasoning_effort: Optional[str] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
     max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
@@ -40,6 +45,8 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(..., min_length=1)
     system_prompt: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    enable_thinking: Optional[bool] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
     max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
@@ -110,6 +117,7 @@ def create_app(
             "model_name": cfg.model.model_name,
             "cuda_available": model_status["vram"]["cuda_available"],
             "model_loaded": model_status["loaded"],
+            "reasoning_effort_presets": dict(REASONING_EFFORT_THRESHOLDS),
         }
 
     @app.get("/api/system/vram")
@@ -149,11 +157,12 @@ def create_app(
     async def infer_generate(req: GenerateRequest) -> Dict[str, Any]:
         if not mm.get_status().get("loaded"):
             raise HTTPException(status_code=400, detail="No model is currently loaded.")
+        thr, _ = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
         try:
             return await asyncio.to_thread(
                 mm.generate,
                 req.prompt,
-                req.early_exit_threshold,
+                thr,
                 req.max_new_tokens,
                 req.temperature,
                 req.top_p,
@@ -167,23 +176,39 @@ def create_app(
         if not mm.get_status().get("loaded"):
             raise HTTPException(status_code=400, detail="No model is currently loaded.")
         msgs = [{"role": m.role, "content": m.content} for m in req.messages]
+        thr, _ = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
         try:
             return await asyncio.to_thread(
                 mm.chat,
                 msgs,
                 req.system_prompt,
-                req.early_exit_threshold,
+                thr,
                 req.max_new_tokens,
                 req.temperature,
                 req.top_p,
                 req.repetition_penalty,
+                None,
+                None,
+                req.enable_thinking,
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    def _sse_stream_response(prompt: str, kwargs: Dict[str, Any]) -> StreamingResponse:
+    def _sse_stream_response(
+        prompt: str,
+        kwargs: Dict[str, Any],
+        prefill_think: bool = False,
+    ) -> StreamingResponse:
         async def _event_gen() -> AsyncIterator[str]:
+            if prefill_think:
+                opener = {"type": "delta", "delta": "<think>\n", "exit_step": 1, "synthetic": True}
+                yield f"data: {json.dumps(opener, ensure_ascii=False)}\n\n"
             async for ev in _async_stream_from_sync(mm, prompt, kwargs):
+                if prefill_think and ev.get("type") == "done":
+                    raw = ev.get("raw_text", ev.get("text", ""))
+                    if not raw.lstrip().startswith("<think>"):
+                        ev = dict(ev)
+                        ev["raw_text"] = "<think>\n" + raw
                 yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"
 
@@ -201,29 +226,39 @@ def create_app(
     async def infer_generate_stream(req: GenerateRequest) -> StreamingResponse:
         if not mm.get_status().get("loaded"):
             raise HTTPException(status_code=400, detail="No model is currently loaded.")
+        thr, _ = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
         kwargs = {
-            "early_exit_threshold": req.early_exit_threshold,
+            "early_exit_threshold": thr,
             "max_new_tokens": req.max_new_tokens,
             "temperature": req.temperature,
             "top_p": req.top_p,
             "repetition_penalty": req.repetition_penalty,
         }
-        return _sse_stream_response(req.prompt, kwargs)
+        return _sse_stream_response(req.prompt, kwargs, prefill_think=False)
 
     @app.post("/api/infer/chat/stream")
     async def infer_chat_stream(req: ChatRequest) -> StreamingResponse:
         if not mm.get_status().get("loaded"):
             raise HTTPException(status_code=400, detail="No model is currently loaded.")
         msgs = [{"role": m.role, "content": m.content} for m in req.messages]
-        prompt = mm.build_chat_prompt(msgs, system_prompt=req.system_prompt)
+        thr, _ = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
+        prompt = mm.build_chat_prompt(
+            msgs,
+            system_prompt=req.system_prompt,
+            enable_thinking=req.enable_thinking,
+        )
         kwargs = {
-            "early_exit_threshold": req.early_exit_threshold,
+            "early_exit_threshold": thr,
             "max_new_tokens": req.max_new_tokens,
             "temperature": req.temperature,
             "top_p": req.top_p,
             "repetition_penalty": req.repetition_penalty,
         }
-        return _sse_stream_response(prompt, kwargs)
+        return _sse_stream_response(
+            prompt,
+            kwargs,
+            prefill_think=(req.enable_thinking is True),
+        )
 
     register_openai_routes(app, mm, cfg)
 

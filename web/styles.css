@@ -572,6 +572,58 @@ select {
   margin-bottom: 0;
 }
 
+.think-card {
+  margin: 0 0 12px 0;
+  border: 1px solid var(--border-light);
+  border-left: 3px solid var(--accent-border);
+  border-radius: 10px;
+  background: #f8fafc;
+  overflow: hidden;
+}
+
+.think-card.is-streaming {
+  border-left-color: var(--accent);
+}
+
+.think-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.think-summary::-webkit-details-marker {
+  display: none;
+}
+
+.think-summary::before {
+  content: "▸";
+  font-size: 11px;
+  color: var(--text-faint);
+  transition: transform 0.14s ease;
+}
+
+.think-card[open] .think-summary::before {
+  transform: rotate(90deg);
+}
+
+.think-body {
+  padding: 0 12px 10px 12px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-top: 1px dashed var(--border-light);
+  padding-top: 8px;
+}
+
 .msg-content ul,
 .msg-content ol {
   margin: 6px 0 10px 0;
@@ -911,6 +963,44 @@ select {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent-text);
+}
+
+.toggle-pill.is-muted {
+  opacity: 0.5;
+}
+
+.effort-pill-group {
+  display: inline-flex;
+  align-items: center;
+  height: 31px;
+  padding: 2px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  gap: 2px;
+}
+
+.effort-btn {
+  height: 25px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.effort-btn:hover {
+  color: var(--text-primary);
+}
+
+.effort-btn.active {
+  background: #ffffff;
+  color: var(--accent-text);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .composer-right-actions {

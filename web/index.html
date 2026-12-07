@@ -141,13 +141,14 @@
 
             <div class="popover-field">
               <div class="popover-field-head">
-                <label for="param-threshold" class="popover-label">Early-Exit 早停阈值</label>
-                <span id="val-threshold" class="popover-val">0.80</span>
+                <label for="param-threshold" class="popover-label">循环早停阈值（Custom 调试）</label>
+                <span id="val-threshold" class="popover-val">0.78</span>
               </div>
-              <input id="param-threshold" class="range-input" type="range" min="0.30" max="0.99" step="0.01" value="0.80" />
+              <input id="param-threshold" class="range-input" type="range" min="0.30" max="0.99" step="0.01" value="0.78" />
               <div class="popover-scale">
-                <span>快速 0.30</span>
-                <span>深度 0.99</span>
+                <span>Low 0.55</span>
+                <span>Medium 0.78</span>
+                <span>High 0.92</span>
               </div>
             </div>
 
@@ -187,13 +188,19 @@
 
             <div class="composer-toolbar">
               <div class="composer-pills">
-                <button id="btn-deep-think" class="toggle-pill active" type="button" title="高早停阈值，触发更深循环思考">
+                <button id="btn-deep-think" class="toggle-pill" type="button" title="独立开关：控制是否输出显式思考过程（仅多轮对话生效）">
                   <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="9" cy="9" r="6.5" />
                     <path d="M9 5.5V9L11.5 10.5" />
                   </svg>
                   <span>深度思考</span>
                 </button>
+                <div id="effort-segmented" class="effort-pill-group" role="group" aria-label="循环思考强度档位">
+                  <button class="effort-btn" type="button" data-effort="low" title="低循环强度 · 早停阈值 0.55（更快）">Low</button>
+                  <button class="effort-btn active" type="button" data-effort="medium" title="标准循环强度 · 早停阈值 0.78（均衡）">Medium</button>
+                  <button class="effort-btn" type="button" data-effort="high" title="高循环强度 · 早停阈值 0.92（更深思考）">High</button>
+                  <button class="effort-btn" type="button" data-effort="custom" title="自定义循环阈值与采样参数（内部测试）">Custom</button>
+                </div>
                 <button id="btn-loop-badges" class="toggle-pill" type="button" title="按 Token 显示 1~4 轮循环早停深度">
                   <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M13.5 6.5A5 5 0 0 0 4.8 5.2" />
@@ -203,7 +210,7 @@
                   </svg>
                   <span>循环深度</span>
                 </button>
-                <button id="btn-params-popover" class="toggle-pill" type="button" title="展开推理参数与续写模式">
+                <button id="btn-params-popover" class="toggle-pill" type="button" title="展开内部测试参数与续写模式">
                   <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M3 5.5H15M3 12.5H15" />
                     <circle cx="6.5" cy="5.5" r="1.8" fill="currentColor" />

@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import AppConfig
-from .model_manager import ModelManager
+from .model_manager import ModelManager, resolve_early_exit_threshold
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
@@ -46,6 +46,8 @@ class ChatCompletionsRequest(BaseModel):
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    reasoning_effort: Optional[str] = None
+    enable_thinking: Optional[bool] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
 
 
@@ -61,6 +63,7 @@ class CompletionsRequest(BaseModel):
     stop: Optional[Union[str, List[str]]] = None
     seed: Optional[int] = None
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    reasoning_effort: Optional[str] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
 
 
@@ -79,6 +82,9 @@ class ResponsesRequest(BaseModel):
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    reasoning: Optional[Dict[str, Any]] = None
+    reasoning_effort: Optional[str] = None
+    enable_thinking: Optional[bool] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
 
 
@@ -300,6 +306,55 @@ def parse_structured_output(raw_text: str) -> Tuple[str, Optional[str], List[Dic
     return text, reasoning, tool_calls
 
 
+class _StreamThinkSplitter:
+    """Incrementally route streaming text deltas into `reasoning_content` vs `content` across `<think>...</think>`."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self, start_in_think: bool = False) -> None:
+        self.in_think = bool(start_in_think)
+        self._buf = ""
+
+    def _partial_tag_tail(self, s: str, tag: str) -> int:
+        max_k = min(len(s), len(tag) - 1)
+        for k in range(max_k, 0, -1):
+            if s.endswith(tag[:k]):
+                return k
+        return 0
+
+    def feed(self, chunk: str) -> List[Tuple[str, str]]:
+        self._buf += chunk
+        out: List[Tuple[str, str]] = []
+        while self._buf:
+            tag = self._CLOSE if self.in_think else self._OPEN
+            idx = self._buf.find(tag)
+            if idx != -1:
+                before = self._buf[:idx]
+                if before:
+                    out.append(("reasoning_content" if self.in_think else "content", before))
+                self._buf = self._buf[idx + len(tag) :]
+                self.in_think = not self.in_think
+                if not self.in_think and self._buf.startswith("\n"):
+                    self._buf = self._buf[1:]
+                continue
+            hold = self._partial_tag_tail(self._buf, tag)
+            emit_len = len(self._buf) - hold
+            if emit_len > 0:
+                piece = self._buf[:emit_len]
+                self._buf = self._buf[emit_len:]
+                out.append(("reasoning_content" if self.in_think else "content", piece))
+            break
+        return out
+
+    def flush(self) -> List[Tuple[str, str]]:
+        if not self._buf:
+            return []
+        rem = self._buf
+        self._buf = ""
+        return [("reasoning_content" if self.in_think else "content", rem)]
+
+
 async def _async_stream_from_sync(
     mm: ModelManager,
     prompt: str,
@@ -401,6 +456,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
         msgs = _inject_tools_into_messages(_convert_chat_messages(req.messages), req.tools)
         max_new = req.max_completion_tokens or req.max_tokens
         stop_seqs = _normalize_stop(req.stop)
+        thr, effort_label = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
         model_id = _active_model_id(req.model)
         created = int(time.time())
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -411,13 +467,14 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     mm.chat,
                     msgs,
                     None,
-                    req.early_exit_threshold,
+                    thr,
                     max_new,
                     req.temperature,
                     req.top_p,
                     req.repetition_penalty,
                     stop_seqs,
                     req.seed,
+                    req.enable_thinking,
                 )
             except (RuntimeError, ValueError) as exc:
                 return _openai_error(str(exc), status_code=400)
@@ -460,18 +517,25 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     "latency_ms": res["latency_ms"],
                     "tokens_per_sec": res["tokens_per_sec"],
                     "early_exit_threshold": res["early_exit_threshold"],
+                    "reasoning_effort": effort_label,
+                    "enable_thinking": bool(req.enable_thinking),
                 },
             }
 
         # Streaming SSE mode (`stream: true`)
         try:
-            prompt = await asyncio.to_thread(mm.build_chat_prompt, msgs, None)
+            prompt = await asyncio.to_thread(
+                mm.build_chat_prompt,
+                msgs,
+                None,
+                req.enable_thinking,
+            )
         except (RuntimeError, ValueError) as exc:
             return _openai_error(str(exc), status_code=400)
 
         include_usage = bool((req.stream_options or {}).get("include_usage", False))
         gen_kwargs = {
-            "early_exit_threshold": req.early_exit_threshold,
+            "early_exit_threshold": thr,
             "max_new_tokens": max_new,
             "temperature": req.temperature,
             "top_p": req.top_p,
@@ -491,17 +555,19 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             }
             yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n"
 
+            splitter = _StreamThinkSplitter(start_in_think=(req.enable_thinking is True))
             done_ev: Optional[Dict[str, Any]] = None
             async for ev in _async_stream_from_sync(mm, prompt, gen_kwargs):
                 if ev["type"] == "delta":
-                    chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{"index": 0, "delta": {"content": ev["delta"]}, "finish_reason": None}],
-                    }
-                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    for field_name, piece in splitter.feed(ev["delta"]):
+                        chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {field_name: piece}, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                 elif ev["type"] == "done":
                     done_ev = ev
                 elif ev["type"] == "error":
@@ -509,6 +575,16 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
+
+            for field_name, piece in splitter.flush():
+                chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {field_name: piece}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
             finish_reason = (done_ev or {}).get("finish_reason", "stop")
             final_chunk: Dict[str, Any] = {
@@ -532,6 +608,9 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     "exit_distribution": done_ev["exit_distribution"],
                     "latency_ms": done_ev["latency_ms"],
                     "tokens_per_sec": done_ev["tokens_per_sec"],
+                    "early_exit_threshold": done_ev["early_exit_threshold"],
+                    "reasoning_effort": effort_label,
+                    "enable_thinking": bool(req.enable_thinking),
                 }
             yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"
@@ -554,6 +633,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
 
         prompt_text = (req.prompt[0] if req.prompt else "") if isinstance(req.prompt, list) else req.prompt
         stop_seqs = _normalize_stop(req.stop)
+        thr, effort_label = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
         model_id = _active_model_id(req.model)
         created = int(time.time())
         cmpl_id = f"cmpl-{uuid.uuid4().hex[:24]}"
@@ -563,7 +643,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                 res = await asyncio.to_thread(
                     mm.generate,
                     prompt_text,
-                    req.early_exit_threshold,
+                    thr,
                     req.max_tokens,
                     req.temperature,
                     req.top_p,
@@ -600,11 +680,12 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     "latency_ms": res["latency_ms"],
                     "tokens_per_sec": res["tokens_per_sec"],
                     "early_exit_threshold": res["early_exit_threshold"],
+                    "reasoning_effort": effort_label,
                 },
             }
 
         gen_kwargs = {
-            "early_exit_threshold": req.early_exit_threshold,
+            "early_exit_threshold": thr,
             "max_new_tokens": req.max_tokens,
             "temperature": req.temperature,
             "top_p": req.top_p,
@@ -662,6 +743,10 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             req.tools,
         )
         stop_seqs = _normalize_stop(req.stop)
+        raw_effort = req.reasoning_effort or (
+            req.reasoning.get("effort") if isinstance(req.reasoning, dict) else None
+        )
+        thr, effort_label = resolve_early_exit_threshold(raw_effort, req.early_exit_threshold)
         model_id = _active_model_id(req.model)
         created_at = int(time.time())
         resp_id = f"resp_{uuid.uuid4().hex[:24]}"
@@ -673,13 +758,14 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     mm.chat,
                     msgs,
                     None,
-                    req.early_exit_threshold,
+                    thr,
                     req.max_output_tokens,
                     req.temperature,
                     req.top_p,
                     req.repetition_penalty,
                     stop_seqs,
                     req.seed,
+                    req.enable_thinking,
                 )
             except (RuntimeError, ValueError) as exc:
                 return _openai_error(str(exc), status_code=400)
@@ -742,17 +828,24 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     "latency_ms": res["latency_ms"],
                     "tokens_per_sec": res["tokens_per_sec"],
                     "early_exit_threshold": res["early_exit_threshold"],
+                    "reasoning_effort": effort_label,
+                    "enable_thinking": bool(req.enable_thinking),
                 },
             }
 
         # Streaming SSE mode (`stream: true`) following OpenAI Responses API events
         try:
-            prompt = await asyncio.to_thread(mm.build_chat_prompt, msgs, None)
+            prompt = await asyncio.to_thread(
+                mm.build_chat_prompt,
+                msgs,
+                None,
+                req.enable_thinking,
+            )
         except (RuntimeError, ValueError) as exc:
             return _openai_error(str(exc), status_code=400)
 
         gen_kwargs = {
-            "early_exit_threshold": req.early_exit_threshold,
+            "early_exit_threshold": thr,
             "max_new_tokens": req.max_output_tokens,
             "temperature": req.temperature,
             "top_p": req.top_p,
@@ -800,10 +893,47 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             )
 
             acc_parts: List[str] = []
+            acc_reasoning: List[str] = []
+            splitter = _StreamThinkSplitter(start_in_think=(req.enable_thinking is True))
             done_ev: Optional[Dict[str, Any]] = None
             async for ev in _async_stream_from_sync(mm, prompt, gen_kwargs):
                 if ev["type"] == "delta":
-                    acc_parts.append(ev["delta"])
+                    for field_name, piece in splitter.feed(ev["delta"]):
+                        if field_name == "reasoning_content":
+                            acc_reasoning.append(piece)
+                            yield _fmt(
+                                "response.reasoning_summary_text.delta",
+                                {
+                                    "type": "response.reasoning_summary_text.delta",
+                                    "item_id": msg_id,
+                                    "output_index": 0,
+                                    "summary_index": 0,
+                                    "delta": piece,
+                                },
+                            )
+                        else:
+                            acc_parts.append(piece)
+                            yield _fmt(
+                                "response.output_text.delta",
+                                {
+                                    "type": "response.output_text.delta",
+                                    "item_id": msg_id,
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "delta": piece,
+                                },
+                            )
+                elif ev["type"] == "done":
+                    done_ev = ev
+                elif ev["type"] == "error":
+                    yield _fmt("error", {"type": "error", "message": ev["error"]})
+                    return
+
+            for field_name, piece in splitter.flush():
+                if field_name == "reasoning_content":
+                    acc_reasoning.append(piece)
+                else:
+                    acc_parts.append(piece)
                     yield _fmt(
                         "response.output_text.delta",
                         {
@@ -811,16 +941,12 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                             "item_id": msg_id,
                             "output_index": 0,
                             "content_index": 0,
-                            "delta": ev["delta"],
+                            "delta": piece,
                         },
                     )
-                elif ev["type"] == "done":
-                    done_ev = ev
-                elif ev["type"] == "error":
-                    yield _fmt("error", {"type": "error", "message": ev["error"]})
-                    return
 
             full_text = "".join(acc_parts)
+            full_reasoning = "".join(acc_reasoning).strip()
             yield _fmt(
                 "response.output_text.done",
                 {
@@ -844,6 +970,17 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                 {"type": "response.output_item.done", "output_index": 0, "item": final_msg},
             )
 
+            out_items: List[Dict[str, Any]] = []
+            if full_reasoning:
+                out_items.append(
+                    {
+                        "id": f"rs_{uuid.uuid4().hex[:24]}",
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": full_reasoning}],
+                    }
+                )
+            out_items.append(final_msg)
+
             in_tok = int((done_ev or {}).get("prompt_tokens", 0))
             out_tok = int((done_ev or {}).get("completion_tokens", 0))
             completed_resp: Dict[str, Any] = {
@@ -852,7 +989,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                 "created_at": created_at,
                 "status": "completed",
                 "model": model_id,
-                "output": [final_msg],
+                "output": out_items,
                 "output_text": full_text,
                 "usage": {
                     "input_tokens": in_tok,
@@ -866,6 +1003,9 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     "exit_distribution": done_ev["exit_distribution"],
                     "latency_ms": done_ev["latency_ms"],
                     "tokens_per_sec": done_ev["tokens_per_sec"],
+                    "early_exit_threshold": done_ev["early_exit_threshold"],
+                    "reasoning_effort": effort_label,
+                    "enable_thinking": bool(req.enable_thinking),
                 }
             yield _fmt("response.completed", {"type": "response.completed", "response": completed_resp})
 
