@@ -38,6 +38,18 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Bind port (overrides serve.port in config)",
     )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Optional checkpoint dir to auto-load on startup (e.g. checkpoints/stage3/final)",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Optional target device override when --checkpoint is specified (cuda/cpu)",
+    )
     return parser.parse_args()
 
 
@@ -57,6 +69,16 @@ def main() -> None:
     host = args.host or cfg.serve.host
     port = args.port or cfg.serve.port
     app = create_app(config=cfg)
+    if args.checkpoint:
+        info = app.state.model_manager.load_model(
+            checkpoint_path=args.checkpoint,
+            device=args.device,
+        )
+        print(
+            f"[LoopMind Server] Auto-loaded {info['checkpoint_path']} "
+            f"on {info['device']} ({info['dtype']}) | OpenAI API ready at http://{host}:{port}/v1",
+            flush=True,
+        )
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 

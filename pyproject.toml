@@ -23,6 +23,11 @@ dependencies = [
     "pydantic>=2.0.0",
 ]
 
+[project.optional-dependencies]
+eval = [
+    "evalscope>=1.15.0",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["myllm*"]

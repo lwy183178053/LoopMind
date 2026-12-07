@@ -12,9 +12,8 @@ from urllib.parse import urlparse
 import httpx
 import pytest
 import torch
-from safetensors.torch import load_model as st_load_model
 
-from myllm.config import AppConfig, ModelConfig, load_config
+from myllm.config import ModelConfig, load_config
 from myllm.data.dpo_dataset import DPODataset
 from myllm.data.pretrain_pack import PretrainDataset
 from myllm.data.sft_dataset import SFTDataset

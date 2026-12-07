@@ -678,10 +678,16 @@ class ModelManager:
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         stop: Optional[Sequence[str]] = None,
+        seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             if self.model is None or self.tokenizer is None or self.device is None:
                 raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
+
+            if seed is not None:
+                torch.manual_seed(int(seed))
+                if self.device.type == "cuda":
+                    torch.cuda.manual_seed_all(int(seed))
 
             ids, thr, max_new, temp, tp, rep = self._prepare_prompt_and_params(
                 prompt,
@@ -777,11 +783,18 @@ class ModelManager:
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         stop: Optional[Sequence[str]] = None,
+        seed: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Yield incremental delta events `{"type": "delta", "delta": ..., "exit_step": ...}` and a final `done` event."""
         with self._lock:
             if self.model is None or self.tokenizer is None or self.device is None:
                 raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
+
+            if seed is not None:
+                torch.manual_seed(int(seed))
+                if self.device.type == "cuda":
+                    torch.cuda.manual_seed_all(int(seed))
 
             ids, thr, max_new, temp, tp, rep = self._prepare_prompt_and_params(
                 prompt,
@@ -821,6 +834,8 @@ class ModelManager:
                     self.tokenizer.im_end_token_id,
                 ),
             ):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 token_ids.append(int(tid))
                 exit_steps.append(int(estep))
                 full_vis = self._decode_visible(token_ids)
@@ -896,6 +911,7 @@ class ModelManager:
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         stop: Optional[Sequence[str]] = None,
+        seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             prompt = self.build_chat_prompt(messages, system_prompt=system_prompt)
@@ -907,4 +923,5 @@ class ModelManager:
                 top_p=top_p,
                 repetition_penalty=repetition_penalty,
                 stop=stop,
+                seed=seed,
             )

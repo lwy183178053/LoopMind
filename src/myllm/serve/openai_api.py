@@ -36,14 +36,30 @@ class ChatCompletionsRequest(BaseModel):
     model: Optional[str] = None
     messages: List[OpenAIMessage] = Field(..., min_length=1)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
-    max_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
-    max_completion_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
+    top_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    max_tokens: Optional[int] = Field(default=None, ge=1)
+    max_completion_tokens: Optional[int] = Field(default=None, ge=1)
     stream: bool = False
     stream_options: Optional[Dict[str, Any]] = None
     stop: Optional[Union[str, List[str]]] = None
+    seed: Optional[int] = None
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
+    repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
+
+
+class CompletionsRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: Optional[str] = None
+    prompt: Union[str, List[str]]
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    top_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    max_tokens: Optional[int] = Field(default=None, ge=1)
+    stream: bool = False
+    stop: Optional[Union[str, List[str]]] = None
+    seed: Optional[int] = None
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
 
@@ -55,10 +71,11 @@ class ResponsesRequest(BaseModel):
     input: Union[str, List[Any]]
     instructions: Optional[str] = None
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
-    max_output_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
+    top_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    max_output_tokens: Optional[int] = Field(default=None, ge=1)
     stream: bool = False
     stop: Optional[Union[str, List[str]]] = None
+    seed: Optional[int] = None
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
@@ -288,39 +305,60 @@ async def _async_stream_from_sync(
     prompt: str,
     kwargs: Dict[str, Any],
 ) -> AsyncIterator[Dict[str, Any]]:
-    """Bridge synchronous GPU token generator onto asyncio event loop without blocking FastAPI."""
+    """
+    Bridge synchronous GPU token generator onto asyncio event loop without blocking FastAPI.
+    Uses a cancellation event and bounded timeout puts so client disconnects never deadlock `mm._lock`.
+    """
     q: queue.Queue[Any] = queue.Queue(maxsize=64)
+    stop_event = threading.Event()
     sentinel = object()
+
+    def _safe_put(item: Any) -> bool:
+        while not stop_event.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _worker() -> None:
         try:
-            for ev in mm.stream_generate(prompt=prompt, **kwargs):
-                q.put(ev)
+            for ev in mm.stream_generate(prompt=prompt, cancel_event=stop_event, **kwargs):
+                if not _safe_put(ev):
+                    break
         except BaseException as exc:
-            q.put({"type": "error", "error": str(exc)})
+            _safe_put({"type": "error", "error": str(exc)})
         finally:
-            q.put(sentinel)
+            try:
+                q.put_nowait(sentinel)
+            except queue.Full:
+                pass
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
 
-    while True:
-        item = await asyncio.to_thread(q.get)
-        if item is sentinel:
-            break
-        yield item
+    try:
+        while True:
+            item = await asyncio.to_thread(q.get)
+            if item is sentinel:
+                break
+            yield item
+    finally:
+        stop_event.set()
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        await asyncio.to_thread(t.join, 2.0)
 
 
 def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> None:
     """Register OpenAI-compatible `/v1/models`, `/v1/chat/completions`, and `/v1/responses` routes."""
 
     def _active_model_id(requested: Optional[str] = None) -> str:
-        if requested:
-            return requested
-        status = mm.get_status()
-        if status.get("loaded") and status.get("stage"):
-            return f"{cfg.model.model_name}"
-        return cfg.model.model_name
+        return requested or cfg.model.model_name
 
     @app.get("/v1/models")
     async def openai_list_models() -> Dict[str, Any]:
@@ -379,6 +417,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     req.top_p,
                     req.repetition_penalty,
                     stop_seqs,
+                    req.seed,
                 )
             except (RuntimeError, ValueError) as exc:
                 return _openai_error(str(exc), status_code=400)
@@ -438,6 +477,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             "top_p": req.top_p,
             "repetition_penalty": req.repetition_penalty,
             "stop": stop_seqs,
+            "seed": req.seed,
         }
 
         async def _sse_chat() -> AsyncIterator[str]:
@@ -502,6 +542,111 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    @app.post("/v1/completions", response_model=None)
+    async def openai_completions(req: CompletionsRequest) -> Any:
+        if not mm.get_status().get("loaded"):
+            return _openai_error(
+                "No model is currently loaded. Load a checkpoint in the Web UI or POST /api/model/load first.",
+                status_code=400,
+                err_type="invalid_request_error",
+                code="model_not_loaded",
+            )
+
+        prompt_text = (req.prompt[0] if req.prompt else "") if isinstance(req.prompt, list) else req.prompt
+        stop_seqs = _normalize_stop(req.stop)
+        model_id = _active_model_id(req.model)
+        created = int(time.time())
+        cmpl_id = f"cmpl-{uuid.uuid4().hex[:24]}"
+
+        if not req.stream:
+            try:
+                res = await asyncio.to_thread(
+                    mm.generate,
+                    prompt_text,
+                    req.early_exit_threshold,
+                    req.max_tokens,
+                    req.temperature,
+                    req.top_p,
+                    req.repetition_penalty,
+                    stop_seqs,
+                    req.seed,
+                )
+            except (RuntimeError, ValueError) as exc:
+                return _openai_error(str(exc), status_code=400)
+
+            p_tok = int(res["prompt_tokens"])
+            c_tok = int(res["completion_tokens"])
+            return {
+                "id": cmpl_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_id,
+                "choices": [
+                    {
+                        "text": res["text"],
+                        "index": 0,
+                        "logprobs": None,
+                        "finish_reason": res.get("finish_reason", "stop"),
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": p_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": p_tok + c_tok,
+                },
+                "loopmind": {
+                    "avg_exit_steps": res["avg_exit_steps"],
+                    "exit_distribution": res["exit_distribution"],
+                    "latency_ms": res["latency_ms"],
+                    "tokens_per_sec": res["tokens_per_sec"],
+                    "early_exit_threshold": res["early_exit_threshold"],
+                },
+            }
+
+        gen_kwargs = {
+            "early_exit_threshold": req.early_exit_threshold,
+            "max_new_tokens": req.max_tokens,
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "repetition_penalty": req.repetition_penalty,
+            "stop": stop_seqs,
+            "seed": req.seed,
+        }
+
+        async def _sse_cmpl() -> AsyncIterator[str]:
+            done_ev: Optional[Dict[str, Any]] = None
+            async for ev in _async_stream_from_sync(mm, prompt_text, gen_kwargs):
+                if ev["type"] == "delta":
+                    chunk = {
+                        "id": cmpl_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"text": ev["delta"], "index": 0, "logprobs": None, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                elif ev["type"] == "done":
+                    done_ev = ev
+                elif ev["type"] == "error":
+                    yield f"data: {json.dumps({'error': {'message': ev['error'], 'type': 'server_error'}}, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+            end_chunk = {
+                "id": cmpl_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_id,
+                "choices": [{"text": "", "index": 0, "logprobs": None, "finish_reason": (done_ev or {}).get("finish_reason", "stop")}],
+            }
+            yield f"data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _sse_cmpl(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.post("/v1/responses", response_model=None)
     async def openai_responses(req: ResponsesRequest) -> Any:
         if not mm.get_status().get("loaded"):
@@ -534,6 +679,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     req.top_p,
                     req.repetition_penalty,
                     stop_seqs,
+                    req.seed,
                 )
             except (RuntimeError, ValueError) as exc:
                 return _openai_error(str(exc), status_code=400)
@@ -612,6 +758,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             "top_p": req.top_p,
             "repetition_penalty": req.repetition_penalty,
             "stop": stop_seqs,
+            "seed": req.seed,
         }
 
         async def _sse_responses() -> AsyncIterator[str]:

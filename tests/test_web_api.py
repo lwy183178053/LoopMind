@@ -452,4 +452,58 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
             assert "response.output_text.done" in events
             assert events[-1] == "response.completed"
 
+        # 8. /v1/completions (EvalScope-style large max_tokens + top_p=0.0 + seed reproducibility)
+        r_cmpl1 = client.post(
+            "/v1/completions",
+            json={
+                "model": "LoopMind-325M",
+                "prompt": "Hello world",
+                "max_tokens": 8192,
+                "temperature": 0.0,
+                "top_p": 0.0,
+                "seed": 42,
+            },
+        )
+        assert r_cmpl1.status_code == 200, r_cmpl1.text
+        c1 = r_cmpl1.json()
+        assert c1["object"] == "text_completion"
+        assert c1["usage"]["completion_tokens"] > 0
+
+        r_cmpl2 = client.post(
+            "/v1/completions",
+            json={
+                "model": "LoopMind-325M",
+                "prompt": "Hello world",
+                "max_tokens": 8192,
+                "temperature": 0.0,
+                "top_p": 0.0,
+                "seed": 42,
+            },
+        )
+        assert r_cmpl2.status_code == 200
+        assert r_cmpl2.json()["choices"][0]["text"] == c1["choices"][0]["text"]
+
+        # 9. Early client disconnect during SSE must not deadlock ModelManager lock
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "LoopMind-325M",
+                "messages": [{"role": "user", "content": "Hello world"}],
+                "max_tokens": 20,
+                "temperature": 0.0,
+                "stream": True,
+            },
+        ) as abort_stream:
+            assert abort_stream.status_code == 200
+            for _ in abort_stream.iter_lines():
+                break  # Abort immediately after first line
+
+        # Subsequent request must succeed immediately without hanging
+        r_after = client.post(
+            "/v1/completions",
+            json={"model": "LoopMind-325M", "prompt": "Hi", "max_tokens": 3, "temperature": 0.0},
+        )
+        assert r_after.status_code == 200
+
         assert client.post("/api/model/unload").status_code == 200

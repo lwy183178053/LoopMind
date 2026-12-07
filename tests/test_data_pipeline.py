@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import socketserver
 import threading
-from typing import List
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -15,7 +14,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from myllm.config import DataConfig, ModelConfig, load_config, save_config
+from myllm.config import DataConfig, load_config, save_config
 from myllm.data.cleaners import (
     Deduplicator,
     FilterStats,
@@ -99,11 +98,13 @@ def test_config_and_peft_compat(tmp_path: Path) -> None:
 
     cloud_cfg = load_config("configs/loopmind_325m_cloud.yaml")
     assert cloud_cfg.model.grad_checkpoint is False
-    assert cloud_cfg.model.coda_grad_checkpoint is True
+    assert cloud_cfg.model.coda_grad_checkpoint is False
     assert cloud_cfg.train.use_compile is True
     assert cloud_cfg.train.use_bf16_weights is True
-    assert cloud_cfg.train.pretrain_micro_batch_size == 6
-    assert cloud_cfg.train.pretrain_total_steps == 24000
+    assert cloud_cfg.train.pretrain_micro_batch_size == 8
+    assert cloud_cfg.train.pretrain_grad_accum_steps == 8
+    assert cloud_cfg.train.pretrain_total_steps == 22500
+    assert cloud_cfg.train.pretrain_engram_lr_mult == pytest.approx(4.0)
 
 
 def test_cleaners_dedup_lang_and_split() -> None:
