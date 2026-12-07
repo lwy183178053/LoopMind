@@ -932,11 +932,15 @@ def prepare_extra_pretrain(
                         for val in tbl["text"].to_pylist():
                             if isinstance(val, str):
                                 _emit_doc(val, ft, fv)
+                    del pf
                 except Exception as exc:
                     print(f"[Pretrain][WARN] Bad parquet {p.name}: {exc}", flush=True)
                 if not keep_raw:
-                    p.unlink(missing_ok=True)
-                    p.with_name(p.name + ".done").unlink(missing_ok=True)
+                    try:
+                        p.unlink(missing_ok=True)
+                        p.with_name(p.name + ".done").unlink(missing_ok=True)
+                    except OSError:
+                        pass
             print(f"[Pretrain] Progress after Cosmopedia-v2 #{i}: {counts}", flush=True)
 
     def _iter_jsonl_texts(path: Path) -> Iterable[str]:
