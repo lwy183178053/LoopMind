@@ -600,3 +600,107 @@ def test_stage3_non_destructive_merge_dpo_and_simpo(tmp_path: Path):
     simpo_res = simpo_trainer.train()
     assert simpo_res["global_step"] == 2
     assert simpo_trainer.metrics_history[-1]["phase"] == "SimPO"
+
+
+def test_stage1_reset_cursor_wsd_extension_and_4k_rope_resume(tmp_path: Path):
+    """Verify Stage 1A -> Stage 1B (--reset-cursor, WSD extension) -> Stage 1C (4K seq + 4x RoPE theta)."""
+    from myllm.config import load_config
+
+    # 1) Cloud 3B & 4K YAML presets must parse cleanly with expected hyperparameters
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg_3b = load_config(repo_root / "configs/loopmind_325m_cloud_3b.yaml")
+    cfg_4k = load_config(repo_root / "configs/loopmind_325m_cloud_4k.yaml")
+    assert cfg_3b.model.max_seq_len == 1024 and cfg_3b.model.rope_theta == 50000.0
+    assert cfg_3b.train.pretrain_total_steps == 48000
+    assert int(round(cfg_3b.train.pretrain_total_steps * cfg_3b.train.pretrain_decay_start_ratio)) == 42000
+    assert cfg_3b.train.pretrain_save_stable_snapshot is False
+    assert cfg_4k.model.max_seq_len == 4096 and cfg_4k.model.rope_theta == 200000.0
+    assert cfg_4k.model.grad_checkpoint is True and cfg_4k.model.coda_grad_checkpoint is True
+    assert cfg_4k.train.pretrain_micro_batch_size == 2 and cfg_4k.train.pretrain_grad_accum_steps == 8
+
+    # 2) Stage 1A: run to step 3 (stable_end snapshot at decay_start_steps=3 of total_steps=4)
+    ds_1a = _SyntheticPretrainDataset(n_samples=24, seq_len=16, seed=51)
+    cfg_1a = _small_app_config(
+        tmp_path / "run_1a",
+        pretrain_total_steps=4,
+        pretrain_warmup_steps=1,
+        pretrain_phase_a_ratio=0.5,
+        pretrain_decay_start_ratio=0.75,  # decay_start = 3 -> saves stable_end with full optimizer
+        pretrain_save_stable_snapshot=True,
+        pretrain_save_interval=2,
+        pretrain_eval_interval=2,
+    )
+    t_1a = PretrainTrainer(cfg_1a, train_dataset=ds_1a)
+    t_1a.train()
+    stable_end_dir = tmp_path / "run_1a/checkpoints/stage1/stable_end"
+    assert (stable_end_dir / "model.safetensors").exists()
+    assert (stable_end_dir / "optimizer.pt").exists()
+
+    # 3) Stage 1B: resume from stable_end with reset_cursor=True & extended WSD total_steps=8, stop at max_steps=6
+    ds_1b = _SyntheticPretrainDataset(n_samples=24, seq_len=16, seed=52)
+    cfg_1b = _small_app_config(
+        tmp_path / "run_1b",
+        pretrain_total_steps=8,
+        pretrain_warmup_steps=1,
+        pretrain_phase_a_ratio=0.25,
+        pretrain_decay_start_ratio=0.75,  # decay_start = 6
+        pretrain_save_stable_snapshot=False,
+        pretrain_save_interval=3,
+        pretrain_eval_interval=3,
+    )
+    t_1b = PretrainTrainer(
+        cfg_1b,
+        resume=str(stable_end_dir),
+        max_steps=6,
+        reset_cursor=True,
+        train_dataset=ds_1b,
+    )
+    assert t_1b.global_step == 3
+    assert t_1b.epoch == 0
+    assert t_1b.dataset_cursor == 0
+    assert t_1b.scheduler.total_steps == 8
+    assert t_1b.scheduler.decay_start_step == 6
+    # Plateau LR must be 1.0x at step 3 (not decayed!)
+    muon_lr_1b, _ = t_1b._current_lrs()
+    assert muon_lr_1b == pytest.approx(cfg_1b.train.pretrain_muon_lr, rel=1e-5)
+    res_1b = t_1b.train()
+    assert res_1b["global_step"] == 6
+    step6_dir = tmp_path / "run_1b/checkpoints/stage1/step_000006"
+    assert (step6_dir / "model.safetensors").exists()
+    assert (step6_dir / "optimizer.pt").exists()
+
+    # 4) Stage 1C: resume from step_000006 into 2x seq_len + 4x rope_theta + grad_checkpoint=True + coda_grad_checkpoint=True
+    ds_1c = _SyntheticPretrainDataset(n_samples=24, seq_len=32, seed=53)
+    cfg_1c = _small_app_config(
+        tmp_path / "run_1c",
+        pretrain_total_steps=8,
+        pretrain_warmup_steps=1,
+        pretrain_phase_a_ratio=0.25,
+        pretrain_decay_start_ratio=0.75,  # decay_start = 6 -> cosine decays steps 6 -> 8
+        pretrain_save_stable_snapshot=False,
+        pretrain_save_interval=2,
+        pretrain_eval_interval=2,
+    )
+    cfg_1c.model.max_seq_len = 64
+    cfg_1c.model.rope_theta = 200000.0
+    cfg_1c.model.grad_checkpoint = True
+    cfg_1c.model.coda_grad_checkpoint = True
+
+    t_1c = PretrainTrainer(
+        cfg_1c,
+        resume=str(step6_dir),
+        reset_cursor=True,
+        train_dataset=ds_1c,
+    )
+    assert t_1c.global_step == 6
+    assert t_1c.dataset_cursor == 0
+    assert t_1c._raw_model.rotary_emb.base == 200000.0
+    assert t_1c._raw_model.rotary_emb.max_position_embeddings == 64
+    res_1c = t_1c.train()
+    assert res_1c["global_step"] == 8
+    assert (tmp_path / "run_1c/checkpoints/stage1/final/model.safetensors").exists()
+    # Final LR must have cosine-decayed down to min_lr_ratio
+    muon_lr_end, _ = t_1c._current_lrs()
+    assert muon_lr_end == pytest.approx(
+        cfg_1c.train.pretrain_muon_lr * cfg_1c.train.pretrain_min_lr_ratio, rel=1e-4
+    )

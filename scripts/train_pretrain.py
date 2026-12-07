@@ -17,6 +17,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 1: Pretrain LoopMind (灵环)")
     parser.add_argument("--config", type=str, default="configs/default.yaml")
     parser.add_argument("--resume", type=str, default=None, help="'auto' or checkpoint path")
+    parser.add_argument(
+        "--reset-cursor",
+        action="store_true",
+        help="When resuming onto a new expansion corpus/seq_len, keep weights/optimizer/step but start dataset at block 0",
+    )
     parser.add_argument("--max-steps", type=int, default=None, help="Optional step cap")
     args = parser.parse_args()
 
@@ -38,6 +43,7 @@ def main() -> None:
         config=cfg,
         controller=controller,
         resume=args.resume,
+        reset_cursor=bool(args.reset_cursor),
         max_steps=args.max_steps,
     )
     summary = trainer.train()

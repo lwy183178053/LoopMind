@@ -38,6 +38,7 @@ class PretrainTrainer:
         config: AppConfig,
         controller: Optional[TrainingController] = None,
         resume: Optional[str] = None,
+        reset_cursor: bool = False,
         max_steps: Optional[int] = None,
         train_dataset: Optional[Dataset] = None,
         val_dataset: Optional[Dataset] = None,
@@ -121,13 +122,24 @@ class PretrainTrainer:
             )
             ts = loaded["trainer_state"]
             self.global_step = int(ts.get("global_step", 0))
-            self.epoch = int(ts.get("epoch", 0))
-            self.dataset_cursor = int(ts.get("dataset_cursor", 0))
-            self.best_val_loss = ts.get("best_val_loss")
-            self.metrics_history = list(loaded.get("metrics_history", []))
+            if reset_cursor:
+                # Continuing onto a fresh expansion corpus or new sequence length: keep weights,
+                # optimizer moments, and global_step, but start reading the new dataset from block 0.
+                self.epoch = 0
+                self.dataset_cursor = 0
+                self.best_val_loss = None
+                self.metrics_history = []
+            else:
+                self.epoch = int(ts.get("epoch", 0))
+                self.dataset_cursor = int(ts.get("dataset_cursor", 0))
+                self.best_val_loss = ts.get("best_val_loss")
+                self.metrics_history = list(loaded.get("metrics_history", []))
             self._last_saved_step = self.global_step
-            # Support seamless WSD schedule extension when resuming with a larger `pretrain_total_steps`
-            if self.scheduler.total_steps != self.schedule_total_steps:
+            # Support seamless WSD schedule extension / decay-point adjustment on resume
+            if (
+                self.scheduler.total_steps != self.schedule_total_steps
+                or self.scheduler.decay_start_step != self.decay_start_steps
+            ):
                 self.scheduler.total_steps = self.schedule_total_steps
                 self.scheduler.decay_start_step = max(
                     self.scheduler.warmup_steps,
