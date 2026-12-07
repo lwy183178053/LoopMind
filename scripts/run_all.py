@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
-import signal
 import sys
 from pathlib import Path
+import torch
 
 # Ensure scripts/ and src/ are importable when executed directly
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -31,7 +32,15 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    resume_arg = None if args.resume.lower() == "none" else args.resume
+    raw_resume = (args.resume or "").strip().lower()
+    if raw_resume not in ("auto", "none", ""):
+        raise ValueError("run_all.py only accepts --resume auto or --resume none across multi-stage runs.")
+    resume_arg = "auto" if raw_resume == "auto" else None
+
+    def _release_stage_memory() -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     controller = TrainingController(
         on_metrics=lambda m: (
@@ -54,12 +63,15 @@ def main() -> None:
         )
 
     print("=== Stage 1: Pretrain ===")
-    s1 = PretrainTrainer(
+    t1 = PretrainTrainer(
         config=cfg,
         controller=controller,
         resume=resume_arg,
         max_steps=args.max_steps,
-    ).train()
+    )
+    s1 = t1.train()
+    del t1
+    _release_stage_memory()
     results["stage1"] = s1
     if s1.get("stopped"):
         print("[Pipeline] Stopped during Stage 1.")
@@ -67,12 +79,15 @@ def main() -> None:
         return
 
     print("=== Stage 2: LoRA + SFT ===")
-    s2 = SFTTrainer(
+    t2 = SFTTrainer(
         config=cfg,
         controller=controller,
         resume=resume_arg,
         max_steps=args.max_steps,
-    ).train()
+    )
+    s2 = t2.train()
+    del t2
+    _release_stage_memory()
     results["stage2"] = s2
     if s2.get("stopped"):
         print("[Pipeline] Stopped during Stage 2.")
@@ -80,12 +95,15 @@ def main() -> None:
         return
 
     print("=== Stage 3: LoRA + DPO ===")
-    s3 = DPOTrainer(
+    t3 = DPOTrainer(
         config=cfg,
         controller=controller,
         resume=resume_arg,
         max_steps=args.max_steps,
-    ).train()
+    )
+    s3 = t3.train()
+    del t3
+    _release_stage_memory()
     results["stage3"] = s3
 
     print("=== Pipeline Complete ===")

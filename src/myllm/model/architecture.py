@@ -410,7 +410,11 @@ class MyLLMLoopMoE(nn.Module):
         valid_f = valid_mask.float()
         valid_count = valid_f.sum().clamp_min(1.0)
 
-        use_mgah = bool(getattr(self.config, "use_memory_guided_halting", True) and self.engram is not None)
+        use_mgah = bool(
+            self.config.use_early_exit
+            and getattr(self.config, "use_memory_guided_halting", True)
+            and self.engram is not None
+        )
         if use_mgah:
             h, engram_signals = self._encode_prelude(
                 input_ids, cos, sin, attn_mask, doc_ids, return_signals=True
@@ -458,7 +462,12 @@ class MyLLMLoopMoE(nn.Module):
                     return checkpoint(_tail, *tail_args, use_reentrant=False)
                 return self._coda_ce_tail(h_r, labels, cos, sin, attn_mask)
 
-            if phase.upper() == "A" and self.training:
+            if not self.config.use_early_exit:
+                # Fixed K_max ablation (e.g. A4): supervise final loop only, no shallow exit or ponder weighting
+                ce_last_tok = _run_coda_ce_ckpt(exit_states[-1])
+                ce_loss = (ce_last_tok * valid_f).sum() / valid_count
+                per_loop_ce = ce_loss.detach().expand(self.config.n_loops).clone()
+            elif phase.upper() == "A" and self.training:
                 # Phase A: primarily supervise final K_max state (1 - w_aux) while stochastically
                 # warming up 1 intermediate exit (w_aux) so shallow exits stay aligned with Coda
                 # before Phase B starts (uses torch RNG for bit-exact checkpoint resume).
@@ -505,30 +514,36 @@ class MyLLMLoopMoE(nn.Module):
                 logits = logits_acc
 
         p_tok = exit_probs_tok.permute(1, 2, 0)
-        exit_probs_mean = ((p_tok * valid_f.unsqueeze(-1)).sum(dim=(0, 1)) / valid_count).detach()
         loop_indices = torch.arange(
             1, self.config.n_loops + 1, device=device, dtype=torch.float32
         )
-        expected_loops = (exit_probs_mean * loop_indices).sum().detach()
-
-        if phase.upper() == "B" and dynamic_prior is not None:
-            prior_t = dynamic_prior
+        if not self.config.use_early_exit:
+            exit_probs_mean = torch.zeros(self.config.n_loops, device=device, dtype=torch.float32)
+            exit_probs_mean[-1] = 1.0
+            expected_loops = torch.tensor(float(self.config.n_loops), device=device, dtype=torch.float32)
+            kl_loss = torch.zeros((), device=device, dtype=torch.float32)
         else:
-            if p_prior is None:
-                if phase.upper() == "A" or self.config.n_loops != 4:
-                    prior_seq = [1.0 / float(self.config.n_loops)] * self.config.n_loops
-                else:
-                    prior_seq = [0.45, 0.27, 0.16, 0.12]
-            else:
-                prior_seq = list(p_prior)
-            prior_t = torch.tensor(prior_seq, device=device, dtype=torch.float32)
-            prior_t = (prior_t / prior_t.sum().clamp_min(1e-8)).view(1, 1, -1)
+            exit_probs_mean = ((p_tok * valid_f.unsqueeze(-1)).sum(dim=(0, 1)) / valid_count).detach()
+            expected_loops = (exit_probs_mean * loop_indices).sum().detach()
 
-        kl_tok = (
-            p_tok
-            * (torch.log(p_tok.clamp_min(1e-8)) - torch.log(prior_t.clamp_min(1e-8)))
-        ).sum(dim=-1)
-        kl_loss = (kl_tok * valid_f).sum() / valid_count
+            if phase.upper() == "B" and dynamic_prior is not None:
+                prior_t = dynamic_prior
+            else:
+                if p_prior is None:
+                    if phase.upper() == "A" or self.config.n_loops != 4:
+                        prior_seq = [1.0 / float(self.config.n_loops)] * self.config.n_loops
+                    else:
+                        prior_seq = [0.45, 0.27, 0.16, 0.12]
+                else:
+                    prior_seq = list(p_prior)
+                prior_t = torch.tensor(prior_seq, device=device, dtype=torch.float32)
+                prior_t = (prior_t / prior_t.sum().clamp_min(1e-8)).view(1, 1, -1)
+
+            kl_tok = (
+                p_tok
+                * (torch.log(p_tok.clamp_min(1e-8)) - torch.log(prior_t.clamp_min(1e-8)))
+            ).sum(dim=-1)
+            kl_loss = (kl_tok * valid_f).sum() / valid_count
 
         mgah_mem_conf: Optional[torch.Tensor] = None
         mgah_exit_corr: Optional[torch.Tensor] = None
@@ -584,7 +599,7 @@ class MyLLMLoopMoE(nn.Module):
         doc_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
         """Loop-by-loop VRAM-safe differentiable sequence log-probs for DPO/SimPO."""
-        bsz, seq_len = input_ids.shape
+        _, seq_len = input_ids.shape
         device = input_ids.device
 
         cos, sin = self.rotary_emb(self.tok_embeddings.weight, seq_len=seq_len)
@@ -598,7 +613,11 @@ class MyLLMLoopMoE(nn.Module):
         )
         token_mask = attention_mask.bool() if attention_mask is not None else (labels != -100)
 
-        use_mgah = bool(getattr(self.config, "use_memory_guided_halting", True) and self.engram is not None)
+        use_mgah = bool(
+            self.config.use_early_exit
+            and getattr(self.config, "use_memory_guided_halting", True)
+            and self.engram is not None
+        )
         if use_mgah:
             h, engram_signals = self._encode_prelude(
                 input_ids, cos, sin, attn_mask, doc_ids, return_signals=True
@@ -625,42 +644,45 @@ class MyLLMLoopMoE(nn.Module):
             and torch.is_grad_enabled()
             and (self.config.grad_checkpoint or bool(getattr(self.config, "coda_grad_checkpoint", False)))
         )
-        tok_lp_list: List[torch.Tensor] = []
-        for r in range(self.config.n_loops):
+
+        def _eval_lp_loop(h_r: torch.Tensor) -> torch.Tensor:
             if use_coda_ckpt:
                 def _lp_tail(
-                    h_r: torch.Tensor,
+                    h_in: torch.Tensor,
                     lbl: torch.Tensor,
                     c_t: torch.Tensor,
                     s_t: torch.Tensor,
                     *opt_mask: torch.Tensor,
                 ) -> torch.Tensor:
                     am = opt_mask[0] if len(opt_mask) > 0 else None
-                    return self._coda_logprob_tail(h_r, lbl, c_t, s_t, am)
+                    return self._coda_logprob_tail(h_in, lbl, c_t, s_t, am)
 
-                tail_args: List[torch.Tensor] = [exit_states[r], labels, cos, sin]
+                tail_args: List[torch.Tensor] = [h_r, labels, cos, sin]
                 if attn_mask is not None:
                     tail_args.append(attn_mask)
-                lp_r = checkpoint(_lp_tail, *tail_args, use_reentrant=False)
-            else:
-                lp_r = self._coda_logprob_tail(exit_states[r], labels, cos, sin, attn_mask)
-            tok_lp_list.append(lp_r)
-
-        tok_lp_stack = torch.stack(tok_lp_list, dim=0)
-        weighted_tok_lp = (exit_probs_tok * tok_lp_stack).sum(dim=0)
+                return checkpoint(_lp_tail, *tail_args, use_reentrant=False)
+            return self._coda_logprob_tail(h_r, labels, cos, sin, attn_mask)
 
         valid_mask = labels != -100
         valid_f = valid_mask.float()
+        if not self.config.use_early_exit:
+            weighted_tok_lp = _eval_lp_loop(exit_states[-1])
+            exit_probs_mean = torch.zeros(self.config.n_loops, device=device, dtype=torch.float32)
+            exit_probs_mean[-1] = 1.0
+            expected_loops = torch.tensor(float(self.config.n_loops), device=device, dtype=torch.float32)
+        else:
+            tok_lp_stack = torch.stack([_eval_lp_loop(exit_states[r]) for r in range(self.config.n_loops)], dim=0)
+            weighted_tok_lp = (exit_probs_tok * tok_lp_stack).sum(dim=0)
+            valid_total = valid_f.sum().clamp_min(1.0)
+            p_tok = exit_probs_tok.permute(1, 2, 0)
+            exit_probs_mean = ((p_tok * valid_f.unsqueeze(-1)).sum(dim=(0, 1)) / valid_total).detach()
+            loop_indices = torch.arange(
+                1, self.config.n_loops + 1, device=device, dtype=torch.float32
+            )
+            expected_loops = (exit_probs_mean * loop_indices).sum().detach()
+
         seq_logprobs = (weighted_tok_lp * valid_f).sum(dim=-1)
         valid_token_counts = valid_mask.sum(dim=-1)
-
-        valid_total = valid_f.sum().clamp_min(1.0)
-        p_tok = exit_probs_tok.permute(1, 2, 0)
-        exit_probs_mean = ((p_tok * valid_f.unsqueeze(-1)).sum(dim=(0, 1)) / valid_total).detach()
-        loop_indices = torch.arange(
-            1, self.config.n_loops + 1, device=device, dtype=torch.float32
-        )
-        expected_loops = (exit_probs_mean * loop_indices).sum().detach()
 
         aux_stats = {
             "exit_probs": exit_probs_mean,
@@ -680,7 +702,7 @@ class MyLLMLoopMoE(nn.Module):
         doc_ids: Optional[torch.Tensor] = None,
         use_cache: bool = True,
     ) -> Dict[str, Any]:
-        bsz, seq_len = input_ids.shape
+        _, seq_len = input_ids.shape
         device = input_ids.device
 
         past_len = int(kv_cache["past_len"]) if kv_cache is not None else 0
@@ -714,7 +736,11 @@ class MyLLMLoopMoE(nn.Module):
         new_prelude_kv: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
         new_engram_state = None
         engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        use_mgah = bool(getattr(self.config, "use_memory_guided_halting", True) and self.engram is not None)
+        use_mgah = bool(
+            self.config.use_early_exit
+            and getattr(self.config, "use_memory_guided_halting", True)
+            and self.engram is not None
+        )
         for idx, block in enumerate(self.prelude):
             h, p_kv = block(
                 h,
@@ -827,7 +853,7 @@ class MyLLMLoopMoE(nn.Module):
         if temperature <= 0.0:
             return int(torch.argmax(next_logits, dim=-1).item())
 
-        next_logits = next_logits / float(temperature)
+        next_logits = (next_logits - next_logits.max()) / float(temperature)
         if 0.0 < top_p < 1.0:
             sorted_logits, sorted_indices = torch.sort(next_logits, descending=True)
             sorted_probs = F.softmax(sorted_logits, dim=-1)
@@ -877,12 +903,13 @@ class MyLLMLoopMoE(nn.Module):
         kv_cache = out["kv_cache"]
         prefill_exit_steps = out["exit_steps"]
         last_logits = out["logits"][:, -1, :]
+        last_exit_step = int(prefill_exit_steps[0, -1].item())
 
         history_ids = input_ids[0].tolist()
         generated_tokens: List[int] = []
         token_exit_steps: List[int] = []
 
-        for _ in range(max_new_tokens):
+        for step_idx in range(max_new_tokens):
             next_id = self._sample_next_token(
                 last_logits,
                 generated_history=history_ids,
@@ -895,6 +922,10 @@ class MyLLMLoopMoE(nn.Module):
 
             generated_tokens.append(next_id)
             history_ids.append(next_id)
+            token_exit_steps.append(last_exit_step)
+
+            if step_idx + 1 >= max_new_tokens:
+                break
 
             step_input = torch.tensor([[next_id]], device=input_ids.device, dtype=torch.long)
             step_out = self.forward_inference(
@@ -905,7 +936,7 @@ class MyLLMLoopMoE(nn.Module):
             )
             kv_cache = step_out["kv_cache"]
             last_logits = step_out["logits"][:, -1, :]
-            token_exit_steps.append(int(step_out["exit_steps"][0, 0].item()))
+            last_exit_step = int(step_out["exit_steps"][0, 0].item())
 
         if was_training:
             self.train()

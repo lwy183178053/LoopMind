@@ -220,10 +220,22 @@ class CheckpointManager:
         if is_peft:
             model.save_pretrained(str(tmp_dir / "adapter"))
             save_loop_controls(model, tmp_dir / "loop_controls.safetensors")
+            rel_base = ""
+            if base_checkpoint:
+                try:
+                    rel_base = Path(base_checkpoint).resolve().relative_to(
+                        self.checkpoints_root.resolve()
+                    ).as_posix()
+                except ValueError:
+                    parts = [p for p in Path(base_checkpoint).parts[-2:] if p]
+                    rel_base = "/".join(parts)
             _atomic_write_text(
                 tmp_dir / "base_ref.json",
                 json.dumps(
-                    {"base_checkpoint": str(base_checkpoint) if base_checkpoint else ""},
+                    {
+                        "base_checkpoint": str(base_checkpoint) if base_checkpoint else "",
+                        "rel_base_checkpoint": rel_base,
+                    },
                     indent=2,
                     ensure_ascii=False,
                 ),

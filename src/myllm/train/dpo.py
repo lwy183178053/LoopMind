@@ -27,6 +27,7 @@ from .lora_utils import (
 from .common import (
     append_jsonl as _append_jsonl,
     configure_cuda_backend,
+    get_vram_gb,
     resolve_device_and_dtype as _resolve_device_and_dtype,
     seed_everything as _seed_everything,
 )
@@ -84,9 +85,17 @@ class DPOTrainer:
         base_ckpt_str: Optional[str] = None
         if resume_dir is not None and (resume_dir / "base_ref.json").exists():
             ref_data = json.loads((resume_dir / "base_ref.json").read_text(encoding="utf-8"))
-            cand = ref_data.get("base_checkpoint")
-            if cand and (Path(cand) / "model.safetensors").exists():
-                base_ckpt_str = cand
+            for cand in (
+                ref_data.get("base_checkpoint"),
+                (
+                    str(Path(self.tcfg.checkpoints_dir) / ref_data["rel_base_checkpoint"])
+                    if ref_data.get("rel_base_checkpoint")
+                    else None
+                ),
+            ):
+                if cand and (Path(cand) / "model.safetensors").exists():
+                    base_ckpt_str = cand
+                    break
 
         if base_ckpt_str is None:
             if resume_dir is not None and (merged_base_dir / "model.safetensors").exists():
@@ -188,6 +197,13 @@ class DPOTrainer:
             self.best_val_loss = ts.get("best_val_loss")
             self.metrics_history = list(loaded.get("metrics_history", []))
             self._last_saved_step = self.global_step
+            if self.scheduler.total_steps != self.schedule_total_steps:
+                self.scheduler.total_steps = self.schedule_total_steps
+                self.scheduler.decay_start_step = max(
+                    self.scheduler.warmup_steps,
+                    min(self.schedule_total_steps, int(self.tcfg.dpo_warmup_steps)),
+                )
+                self.scheduler._apply_lr(self.global_step)
 
         if train_dataset is None:
             train_dataset = DPODataset(
@@ -228,7 +244,7 @@ class DPOTrainer:
         r_mask = batch["rejected_attention_mask"].to(self.device, non_blocking=True)
 
         with torch.amp.autocast(
-            device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+            device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
         ):
             pol_c_lp, c_len, c_stats = self.model.compute_sequence_logprobs(
                 c_ids, c_lbl, attention_mask=c_mask
@@ -249,7 +265,7 @@ class DPOTrainer:
             with self.model.disable_adapter():
                 with torch.no_grad():
                     with torch.amp.autocast(
-                        device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+                        device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
                     ):
                         ref_c_lp, _, _ = self.model.compute_sequence_logprobs(
                             c_ids, c_lbl, attention_mask=c_mask
@@ -407,12 +423,7 @@ class DPOTrainer:
 
                 elapsed = max(1e-6, time.perf_counter() - step_t0)
                 lr_val = float(self.optimizer.param_groups[0]["lr"])
-                if self.device.type == "cuda":
-                    vram_alloc = float(torch.cuda.memory_allocated(self.device)) / (1024.0 ** 3)
-                    vram_peak = float(torch.cuda.max_memory_allocated(self.device)) / (1024.0 ** 3)
-                else:
-                    vram_alloc = 0.0
-                    vram_peak = 0.0
+                vram_alloc, vram_peak = get_vram_gb(self.device)
 
                 inv_acc = 1.0 / float(accum_steps)
                 metrics: Dict[str, Any] = {
@@ -468,8 +479,10 @@ class DPOTrainer:
                 reached_end = self.global_step >= self.schedule_total_steps
                 if self._last_saved_step != self.global_step:
                     self._save_checkpoint(is_final=reached_end)
-                elif reached_end:
-                    self.ckpt_mgr.mark_final(self.ckpt_mgr.step_dir(self.global_step))
+                elif reached_end and not self.ckpt_mgr.final_dir.is_dir():
+                    step_d = self.ckpt_mgr.step_dir(self.global_step)
+                    if step_d.is_dir():
+                        self.ckpt_mgr.mark_final(step_d)
                 self.controller.set_state(
                     "completed",
                     stage=3,

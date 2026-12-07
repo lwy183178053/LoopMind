@@ -428,6 +428,7 @@ def test_dpo_dataset_formatting_and_collate(tmp_path: Path) -> None:
         processed_dir=str(proc_dir),
         dpo_max_seq_len=256,
         val_ratio=0.0,
+        include_hh_rlhf_cn=True,
         include_loopmind_identity=False,
     )
     stats = prepare_dpo_corpus(dcfg, tokenizer=tok)

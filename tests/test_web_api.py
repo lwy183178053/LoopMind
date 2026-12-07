@@ -289,3 +289,22 @@ def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
         )
         assert r_chat2.status_code == 200
         assert client.post("/api/model/unload").status_code == 200
+
+
+def test_cross_platform_linux_base_ref_resolution(tmp_path: Path) -> None:
+    """Verify Linux AutoDL paths in base_ref.json resolve cleanly on Windows/other hosts."""
+    from myllm.serve.model_manager import _resolve_existing_path
+
+    ckpts = tmp_path / "checkpoints"
+    s1_final = ckpts / "stage1" / "final"
+    s2_final = ckpts / "stage2" / "final"
+    s3_merged = ckpts / "stage3" / "merged_sft_base"
+    s3_final = ckpts / "stage3" / "final"
+    for d in (s1_final, s2_final, s3_merged, s3_final):
+        d.mkdir(parents=True)
+
+    resolved_s1 = _resolve_existing_path("/root/autodl-tmp/MyLLM/checkpoints/stage1/final", s2_final)
+    assert resolved_s1 == s1_final.resolve()
+
+    resolved_s3 = _resolve_existing_path("/root/autodl-tmp/MyLLM/checkpoints/stage3/merged_sft_base", s3_final)
+    assert resolved_s3 == s3_merged.resolve()

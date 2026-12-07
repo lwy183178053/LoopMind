@@ -21,11 +21,13 @@ from .lora_utils import (
     ensure_fp32_moe_biases,
     load_base_safetensors,
     load_moe_bias_state_dict,
+    unfreeze_special_token_embeddings,
     unwrap_model,
 )
 from .common import (
     append_jsonl as _append_jsonl,
     configure_cuda_backend,
+    get_vram_gb,
     resolve_device_and_dtype as _resolve_device_and_dtype,
     seed_everything as _seed_everything,
 )
@@ -78,8 +80,17 @@ class SFTTrainer:
             ref_path = resume_dir / "base_ref.json"
             if ref_path.exists():
                 ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
-                if ref_data.get("base_checkpoint"):
-                    base_checkpoint = ref_data["base_checkpoint"]
+                for cand_raw in (
+                    ref_data.get("base_checkpoint"),
+                    (
+                        str(Path(self.tcfg.checkpoints_dir) / ref_data["rel_base_checkpoint"])
+                        if ref_data.get("rel_base_checkpoint")
+                        else None
+                    ),
+                ):
+                    if cand_raw and (Path(cand_raw) / "model.safetensors").exists():
+                        base_checkpoint = cand_raw
+                        break
 
         if base_checkpoint is None:
             s1_mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=1)
@@ -120,12 +131,22 @@ class SFTTrainer:
         self.model.to(device=self.device, dtype=master_dtype)
         ensure_fp32_moe_biases(self.model)
 
-        self._trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        # Unfreeze special token rows 0..7 (<|im_start|>, <|im_end|>, <think>, </think>) with gradient masking
+        # and place tok_embeddings.weight in a weight_decay=0.0 group so rows 8..V-1 remain bit-for-bit untouched.
+        self._special_emb_param, self._special_emb_hook = unfreeze_special_token_embeddings(self.model)
+        regular_params = [
+            p
+            for p in self.model.parameters()
+            if p.requires_grad and id(p) != id(self._special_emb_param)
+        ]
+        self._trainable_params = regular_params + [self._special_emb_param]
         self.optimizer = torch.optim.AdamW(
-            self._trainable_params,
+            [
+                {"params": regular_params, "weight_decay": float(self.tcfg.sft_weight_decay)},
+                {"params": [self._special_emb_param], "weight_decay": 0.0},
+            ],
             lr=float(self.tcfg.sft_lr),
             betas=(0.9, 0.95),
-            weight_decay=float(self.tcfg.sft_weight_decay),
         )
         self.scheduler = WSDScheduler(
             self.optimizer,
@@ -162,6 +183,13 @@ class SFTTrainer:
             self.best_val_loss = ts.get("best_val_loss")
             self.metrics_history = list(loaded.get("metrics_history", []))
             self._last_saved_step = self.global_step
+            if self.scheduler.total_steps != self.schedule_total_steps:
+                self.scheduler.total_steps = self.schedule_total_steps
+                self.scheduler.decay_start_step = max(
+                    self.scheduler.warmup_steps,
+                    min(self.schedule_total_steps, int(self.tcfg.sft_warmup_steps)),
+                )
+                self.scheduler._apply_lr(self.global_step)
 
         if train_dataset is None:
             sft_train_path = Path(self.dcfg.processed_dir) / "sft_train.jsonl"
@@ -246,7 +274,7 @@ class SFTTrainer:
             if idx >= max_batches:
                 break
             with torch.amp.autocast(
-                device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+                device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
             ):
                 out = self.model(
                     input_ids=batch["input_ids"].to(self.device, non_blocking=True),
@@ -328,7 +356,7 @@ class SFTTrainer:
                     step_tokens += int(attention_mask.sum().item())
 
                     with torch.amp.autocast(
-                        device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+                        device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
                     ):
                         out = self.model(
                             input_ids=input_ids,
@@ -378,12 +406,7 @@ class SFTTrainer:
 
                 elapsed = max(1e-6, time.perf_counter() - step_t0)
                 lr_val = float(self.optimizer.param_groups[0]["lr"])
-                if self.device.type == "cuda":
-                    vram_alloc = float(torch.cuda.memory_allocated(self.device)) / (1024.0 ** 3)
-                    vram_peak = float(torch.cuda.max_memory_allocated(self.device)) / (1024.0 ** 3)
-                else:
-                    vram_alloc = 0.0
-                    vram_peak = 0.0
+                vram_alloc, vram_peak = get_vram_gb(self.device)
 
                 inv_acc = 1.0 / float(accum_steps)
                 metrics: Dict[str, Any] = {
@@ -444,8 +467,10 @@ class SFTTrainer:
                 reached_end = self.global_step >= self.schedule_total_steps
                 if self._last_saved_step != self.global_step:
                     self._save_checkpoint(is_final=reached_end)
-                elif reached_end:
-                    self.ckpt_mgr.mark_final(self.ckpt_mgr.step_dir(self.global_step))
+                elif reached_end and not self.ckpt_mgr.final_dir.is_dir():
+                    step_d = self.ckpt_mgr.step_dir(self.global_step)
+                    if step_d.is_dir():
+                        self.ckpt_mgr.mark_final(step_d)
                 self.controller.set_state(
                     "completed",
                     stage=2,

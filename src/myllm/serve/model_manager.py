@@ -18,7 +18,7 @@ from safetensors.torch import load_model as safetensors_load_model
 from ..config import AppConfig, ModelConfig, _filter_kwargs
 from ..data.tokenizer import BilingualTokenizer
 from ..model.architecture import MyLLMLoopMoE
-from ..train.lora_utils import ensure_fp32_moe_biases
+from ..train.lora_utils import ensure_fp32_moe_biases, unwrap_model
 
 
 def _dir_size_mb(path: Path) -> float:
@@ -48,15 +48,34 @@ def _parse_step_from_name(name: str) -> Optional[int]:
     return None
 
 
-def _resolve_existing_path(raw_path: str | Path, anchor_dir: Path) -> Path:
+def _resolve_existing_path(
+    raw_path: str | Path,
+    anchor_dir: Path,
+    rel_path: Optional[str] = None,
+) -> Path:
     p = Path(raw_path)
     if p.exists():
         return p
-    # Try relative to anchor_dir or checkpoints root
-    for base in (anchor_dir, anchor_dir.parent, anchor_dir.parent.parent, Path.cwd()):
-        cand = (base / p).resolve()
-        if cand.exists():
-            return cand
+
+    bases = (anchor_dir, anchor_dir.parent, anchor_dir.parent.parent, Path.cwd())
+    if rel_path:
+        rel_parts = [seg for seg in re.split(r"[\\/]+", str(rel_path)) if seg and seg != "."]
+        if rel_parts:
+            for base in bases:
+                cand = base.joinpath(*rel_parts).resolve()
+                if cand.exists():
+                    return cand
+
+    # Cross-platform fallback (e.g., Linux '/root/.../checkpoints/stage1/final' loaded on Windows)
+    raw_no_drive = re.sub(r"^[A-Za-z]:", "", str(raw_path))
+    parts = [seg for seg in re.split(r"[\\/]+", raw_no_drive) if seg and seg != "."]
+    for k in (3, 2, 1):
+        if len(parts) >= k:
+            tail = parts[-k:]
+            for base in bases:
+                cand = base.joinpath(*tail).resolve()
+                if cand.exists():
+                    return cand
     return p
 
 
@@ -132,7 +151,13 @@ class ModelManager:
                 continue
 
             latest_meta = _read_json(stage_dir / "latest.json") or {}
+            latest_rel = str(latest_meta.get("rel_path", "") or "")
             latest_path_str = str(latest_meta.get("path", "") or latest_meta.get("checkpoint", ""))
+            latest_tail = (
+                [s for s in re.split(r"[\\/]+", latest_rel or latest_path_str) if s][-1]
+                if (latest_rel or latest_path_str)
+                else ""
+            )
             latest_step = latest_meta.get("step") or latest_meta.get("global_step")
 
             for entry in sorted(stage_dir.iterdir()):
@@ -189,7 +214,7 @@ class ModelManager:
 
                 is_final = ename == "final"
                 is_latest = bool(
-                    (latest_path_str and Path(latest_path_str).name == ename)
+                    (latest_tail and latest_tail == ename)
                     or (latest_step is not None and step == latest_step and not is_final)
                 )
 
@@ -273,7 +298,16 @@ class ModelManager:
         state = safetensors_load_file(str(controls_path), device="cpu")
         params = dict(model.named_parameters())
         buffers = dict(model.named_buffers())
+        base = unwrap_model(model)
         for k, v in state.items():
+            if k == "special_tok_embeddings":
+                if hasattr(base, "tok_embeddings"):
+                    emb_w = base.tok_embeddings.weight
+                    n_rows = min(int(v.shape[0]), int(emb_w.shape[0]))
+                    emb_w.data[:n_rows].copy_(v[:n_rows].to(dtype=emb_w.dtype, device=emb_w.device))
+                    if getattr(base.config, "tie_word_embeddings", False) and hasattr(base, "tie_weights"):
+                        base.tie_weights()
+                continue
             candidates = (k, f"base_model.model.{k}", k.removeprefix("base_model.model."))
             applied = False
             for cand in candidates:
@@ -327,16 +361,22 @@ class ModelManager:
                         break
                 if not raw_ref:
                     raise ValueError(f"base_ref.json in {ckpt} has no base checkpoint path.")
-                base_dir = _resolve_existing_path(raw_ref, ckpt)
+                base_dir = _resolve_existing_path(
+                    raw_ref,
+                    ckpt,
+                    rel_path=base_ref_data.get("rel_base_checkpoint"),
+                )
                 if not base_dir.exists():
                     raise FileNotFoundError(f"Referenced base checkpoint not found: {base_dir}")
             else:
                 base_dir = ckpt
 
+            lora_root: Path = ckpt
             if lora_path is not None:
                 lp = Path(lora_path)
                 if not lp.exists():
                     raise FileNotFoundError(f"LoRA path not found: {lp}")
+                lora_root = lp
                 adapter_dir = (lp / "adapter") if (lp / "adapter").is_dir() else lp
                 lc = lp / "loop_controls.safetensors"
                 if lc.is_file():
@@ -403,9 +443,9 @@ class ModelManager:
                 model = PeftModel.from_pretrained(model, str(adapter_dir))
                 if loop_controls_path is not None:
                     self._apply_loop_controls(model, loop_controls_path)
-                biases_in_ckpt = ckpt / "moe_biases.pt"
-                if biases_in_ckpt.is_file():
-                    self._apply_moe_biases(model, biases_in_ckpt)
+                biases_in_lora = lora_root / "moe_biases.pt"
+                if biases_in_lora.is_file():
+                    self._apply_moe_biases(model, biases_in_lora)
 
             model = model.to(device=target_device, dtype=target_dtype)
             ensure_fp32_moe_biases(model)
@@ -528,16 +568,6 @@ class ModelManager:
                 **self._loaded_info,
                 "vram": self.get_vram_stats(),
             }
-
-    def _get_underlying_model(self) -> MyLLMLoopMoE:
-        if self.model is None:
-            raise RuntimeError("No model is currently loaded.")
-        if hasattr(self.model, "get_base_model"):
-            # PeftModel delegates attributes, or we can call self.model.generate directly
-            # if PeftModel wraps MyLLMLoopMoE cleanly. Calling base forward_inference via
-            # PeftModel's __getattr__ ensures LoRA layers stay active!
-            return self.model  # type: ignore[return-value]
-        return self.model  # type: ignore[return-value]
 
     def _decode_token_items(
         self, token_ids: Sequence[int], exit_steps: Sequence[int]

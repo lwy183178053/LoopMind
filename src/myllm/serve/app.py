@@ -157,7 +157,7 @@ def create_app(
                 req.top_p,
                 req.repetition_penalty,
             )
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/infer/chat")
@@ -176,7 +176,7 @@ def create_app(
                 req.top_p,
                 req.repetition_penalty,
             )
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app

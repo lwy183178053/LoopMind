@@ -182,12 +182,19 @@
 
   function formatInlineMarkdown(raw) {
     let s = escapeHtml(raw);
-    // Inline code
-    s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    // Protect inline code spans from bold/italic regexes (e.g. `a * b * c`)
+    const codeSpans = [];
+    s = s.replace(/`([^`\n]+)`/g, (_, inner) => {
+      const idx = codeSpans.length;
+      codeSpans.push("<code>" + inner + "</code>");
+      return "\x00CODE" + idx + "\x00";
+    });
     // Bold
     s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     // Italic
     s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    // Restore inline code spans
+    s = s.replace(/\x00CODE(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)] || "");
     return s;
   }
 
@@ -322,7 +329,9 @@
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          state.sessions = parsed.filter((s) => s && typeof s.id === "string" && Array.isArray(s.messages));
+          state.sessions = parsed
+            .filter((s) => s && typeof s.id === "string" && Array.isArray(s.messages))
+            .map((s) => ({ ...s, messages: s.messages.filter((m) => m && !m.pending) }));
         }
       }
     } catch (_) {
@@ -385,6 +394,7 @@
   }
 
   function deleteSession(sessionId) {
+    if (state.isGenerating) return;
     state.sessions = state.sessions.filter((s) => s.id !== sessionId);
     if (state.activeSessionId === sessionId) {
       state.activeSessionId = null;

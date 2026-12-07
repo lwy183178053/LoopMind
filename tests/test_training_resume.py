@@ -136,8 +136,11 @@ class _SyntheticPretrainDataset(Dataset):
 def _make_synthetic_sft_records(n: int = 30, seq_len: int = 16, vocab_size: int = 256) -> List[Dict]:
     g = torch.Generator().manual_seed(99)
     recs = []
-    for _ in range(n):
+    for i in range(n):
         inp = torch.randint(8, vocab_size, (seq_len,), generator=g).tolist()
+        # Include chat special tokens (<|im_start|>=3, <|im_end|>=4) to test special-token unfreezing
+        inp[0] = 3
+        inp[-1] = 4
         lbl = list(inp)
         for j in range(seq_len // 2):
             lbl[j] = -100
@@ -454,28 +457,41 @@ def test_stage2_sft_replay_masking_and_loop_controls_persistence(tmp_path: Path)
     assert any("routers" in n for n in trainable_names)
     assert not any("routed_experts" in n for n in trainable_names)
 
-    # MGAH EMA stats calibrated in Stage 1 must stay frozen during Stage 2 SFT
+    # MGAH EMA stats calibrated in Stage 1 must stay frozen during Stage 2 SFT;
+    # special-token rows 0..7 must update while vocab rows 8..V-1 stay bit-for-bit identical!
     sft_base = unwrap_model(trainer.model)
     ema_mean_before_sft = sft_base.mgah_score_mean.detach().clone()
     ema_var_before_sft = sft_base.mgah_score_var.detach().clone()
+    emb_special_before = sft_base.tok_embeddings.weight[:8].detach().clone()
+    emb_normal_before = sft_base.tok_embeddings.weight[8:].detach().clone()
 
     res1 = trainer.train()
     assert res1["global_step"] == 2
     assert torch.equal(sft_base.mgah_score_mean, ema_mean_before_sft)
     assert torch.equal(sft_base.mgah_score_var, ema_var_before_sft)
+    assert not torch.equal(sft_base.tok_embeddings.weight[:8], emb_special_before), (
+        "Special token rows 0..7 (<|im_start|>, <|im_end|>) must update during Stage 2 SFT"
+    )
+    assert torch.equal(sft_base.tok_embeddings.weight[8:], emb_normal_before), (
+        "Normal vocab rows 8..V-1 must stay bit-for-bit frozen (no AdamW weight_decay drift)"
+    )
     step2_dir = tmp_path / "checkpoints/stage2/step_000002"
     assert (step2_dir / "adapter/adapter_model.safetensors").exists()
     assert (step2_dir / "loop_controls.safetensors").exists()
     assert (step2_dir / "base_ref.json").exists()
 
-    # Perturb loop controls in a fresh model and verify load_loop_controls restores exact tensors
+    # Perturb loop controls & special token embeddings and verify resume restores exact tensors
     saved_dq = unwrap_model(trainer.model).core.depth_queries.detach().clone()
     saved_bias = unwrap_model(trainer.model).core.layers[0].moe.load_bias.detach().clone()
+    saved_special_emb = unwrap_model(trainer.model).tok_embeddings.weight[:8].detach().clone()
 
     trainer_resumed = SFTTrainer(cfg, resume="auto", train_dataset=replay_ds)
     assert trainer_resumed.global_step == 2
     torch.testing.assert_close(unwrap_model(trainer_resumed.model).core.depth_queries, saved_dq)
     torch.testing.assert_close(unwrap_model(trainer_resumed.model).core.layers[0].moe.load_bias, saved_bias)
+    torch.testing.assert_close(
+        unwrap_model(trainer_resumed.model).tok_embeddings.weight[:8], saved_special_emb
+    )
 
     res2 = trainer_resumed.train()
     assert res2["global_step"] == 4

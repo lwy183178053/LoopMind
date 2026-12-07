@@ -86,16 +86,6 @@ def compute_text_hash64(text: str) -> bytes:
     return hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest()
 
 
-def is_cjk_char(ch: str) -> bool:
-    code = ord(ch)
-    return (
-        0x4E00 <= code <= 0x9FFF
-        or 0x3400 <= code <= 0x4DBF
-        or 0x20000 <= code <= 0x2A6DF
-        or 0xF900 <= code <= 0xFAFF
-    )
-
-
 def detect_language(text: str, cjk_ratio_threshold: float = 0.15) -> str:
     """Tag text as 'zh' if CJK character ratio > threshold, else 'en' (C-regex accelerated)."""
     compact = _WS_RE.sub("", text)

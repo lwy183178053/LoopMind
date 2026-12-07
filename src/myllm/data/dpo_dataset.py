@@ -188,12 +188,6 @@ def _encode_final_assistant_only(
     Encode `context_msgs` (all masked to -100) + final `assistant` response (unmasked),
     returning causal-shifted `(input_ids, labels)`.
     """
-    masked_ctx = [
-        {"role": "user" if m["role"] == "assistant" else m["role"], "content": m["content"]}
-        if m["role"] == "assistant"
-        else m
-        for m in context_msgs
-    ]
     # Preserve exact role header in context by tokenizing context headers cleanly
     all_ids: List[int] = []
     all_labels: List[int] = []
@@ -283,13 +277,14 @@ def prepare_dpo_corpus(
         )
     if cfg.include_zhihu_rlhf:
         all_pairs.extend(_load_zhihu_rlhf_file(raw_root / "dpo/zhihu_rlhf_3k/zhihu_3k_rlfh.tsv"))
-    for fname in (
-        "helpful_base_cn_train.jsonl",
-        "helpful_base_en_train.jsonl",
-        "harmless_base_cn_train.jsonl",
-        "harmless_base_en_train.jsonl",
-    ):
-        all_pairs.extend(_load_hh_rlhf_cn_file(raw_root / "dpo/hh_rlhf_cn" / fname))
+    if cfg.include_hh_rlhf_cn:
+        for fname in (
+            "helpful_base_cn_train.jsonl",
+            "helpful_base_en_train.jsonl",
+            "harmless_base_cn_train.jsonl",
+            "harmless_base_en_train.jsonl",
+        ):
+            all_pairs.extend(_load_hh_rlhf_cn_file(raw_root / "dpo/hh_rlhf_cn" / fname))
 
     all_pairs.extend(_load_orca_dpo_file(raw_root / "dpo/orca_dpo_pairs/orca_rlhf.jsonl"))
     if extra_pairs is not None:
@@ -325,12 +320,15 @@ def prepare_dpo_corpus(
             en_pairs.append((ctx, chosen, rejected))
 
     balanced = balance_bilingual_lists(zh_pairs, en_pairs, zh_ratio=cfg.zh_en_balance_ratio)
-    if cfg.include_loopmind_identity:
-        balanced = list(balanced) + build_loopmind_identity_dpo_pairs(
+    identity_pairs = (
+        build_loopmind_identity_dpo_pairs(
             brand_en=cfg.model_brand_name,
             brand_zh=cfg.model_brand_zh,
             repeat=max(1, cfg.identity_repeat_count),
         )
+        if cfg.include_loopmind_identity
+        else []
+    )
 
     train_path = out_dir / "dpo_train.jsonl"
     val_path = out_dir / "dpo_val.jsonl"
@@ -358,6 +356,18 @@ def prepare_dpo_corpus(
                 n_val += 1
             else:
                 f_tr.write(line)
+                n_train += 1
+        # Keep LoopMind identity preference anchors strictly in train split (mirrors SFT)
+        for ctx, chosen, rejected in identity_pairs:
+            sample = tokenize_dpo_pair(
+                ctx,
+                chosen=chosen,
+                rejected=rejected,
+                tokenizer=tokenizer,
+                max_seq_len=cfg.dpo_max_seq_len,
+            )
+            if sample is not None:
+                f_tr.write(json.dumps(sample, separators=(",", ":")) + "\n")
                 n_train += 1
 
     return {

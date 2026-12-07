@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -228,7 +227,7 @@ class PretrainTrainer:
             if idx >= max_batches:
                 break
             with torch.amp.autocast(
-                device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+                device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
             ):
                 out = self.model(
                     input_ids=batch["input_ids"].to(self.device, non_blocking=True),
@@ -259,10 +258,10 @@ class PretrainTrainer:
         self._raw_model.eval()
         results: List[Dict[str, Any]] = []
         for prompt in self.tcfg.probe_prompts:
-            ids = self.tokenizer.encode(prompt, add_bos=True)
+            ids = self.tokenizer.encode(prompt, add_bos=False)
             inp = torch.tensor([ids], dtype=torch.long, device=self.device)
             with torch.amp.autocast(
-                device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+                device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
             ):
                 gen = self._raw_model.generate(
                     inp,
@@ -348,7 +347,7 @@ class PretrainTrainer:
                     step_tokens += int(attention_mask.sum().item())
 
                     with torch.amp.autocast(
-                        device_type="cuda", dtype=self.dtype, enabled=self.use_amp
+                        device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
                     ):
                         aux_idx = (
                             (self.global_step * accum_steps + micro_i) % max(1, self.mcfg.n_loops - 1)
@@ -481,8 +480,10 @@ class PretrainTrainer:
                 reached_end = self.global_step >= self.schedule_total_steps
                 if self._last_saved_step != self.global_step:
                     self._save_checkpoint(is_final=reached_end)
-                elif reached_end:
-                    self.ckpt_mgr.mark_final(self.ckpt_mgr.step_dir(self.global_step))
+                elif reached_end and not self.ckpt_mgr.final_dir.is_dir():
+                    step_d = self.ckpt_mgr.step_dir(self.global_step)
+                    if step_d.is_dir():
+                        self.ckpt_mgr.mark_final(step_d)
                 self.controller.set_state(
                     "completed",
                     stage=1,

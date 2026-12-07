@@ -45,9 +45,14 @@ def main() -> None:
     args = _parse_args()
     cfg_path: Optional[Path] = Path(args.config) if args.config else None
     if cfg_path is not None and not cfg_path.exists():
-        cfg = AppConfig()
-    else:
-        cfg = load_config(cfg_path)
+        repo_cand = _REPO_ROOT / args.config
+        if repo_cand.exists():
+            cfg_path = repo_cand
+        elif args.config == "configs/default.yaml":
+            cfg_path = None
+        else:
+            raise FileNotFoundError(f"Config file not found: {args.config}")
+    cfg = load_config(cfg_path) if cfg_path is not None else AppConfig()
 
     host = args.host or cfg.serve.host
     port = args.port or cfg.serve.port

@@ -126,7 +126,7 @@ def build_causal_doc_mask(
     Construct 4D boolean causal + cross-document attention mask `(B, 1, T, T)`:
     `mask[b, 0, i, j] = (j <= i) & (doc_ids[b, i] == doc_ids[b, j]) & attention_mask[b, j]`.
     """
-    bsz, seq_len = doc_ids.shape
+    _, seq_len = doc_ids.shape
     causal = torch.tril(
         torch.ones((seq_len, seq_len), dtype=torch.bool, device=doc_ids.device)
     ).unsqueeze(0)  # (1, T, T)

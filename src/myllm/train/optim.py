@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -174,9 +174,17 @@ class MuonAdamW(Optimizer):
             p = id_map.get(sp_id)
             if p is None or p not in self.state:
                 continue
+            needs_master = p.dtype in (torch.bfloat16, torch.float16)
             for k in ("momentum_buffer", "exp_avg", "exp_avg_sq", "master_param"):
                 if k in s_vals and isinstance(s_vals[k], torch.Tensor):
-                    self.state[p][k] = s_vals[k].to(device=p.device, dtype=torch.float32)
+                    if k == "master_param" and not needs_master:
+                        # Restoring a BF16-master checkpoint into FP32 weights: copy exact FP32
+                        # values into `p` and drop the dead `master_param` copy to save VRAM.
+                        with torch.no_grad():
+                            p.copy_(s_vals[k].to(device=p.device, dtype=p.dtype))
+                        self.state[p].pop("master_param", None)
+                    else:
+                        self.state[p][k] = s_vals[k].to(device=p.device, dtype=torch.float32)
 
     @torch.no_grad()
     def step(self, closure: Optional[Any] = None) -> Optional[torch.Tensor]:

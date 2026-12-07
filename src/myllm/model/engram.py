@@ -52,7 +52,6 @@ class MiniEngram(nn.Module):
         doc_ids: Optional[torch.Tensor] = None,
         prev_tokens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        bsz, seq_len = input_ids.shape
         device = input_ids.device
         t_0 = input_ids.to(torch.int64)
 

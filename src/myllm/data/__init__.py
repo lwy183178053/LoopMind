@@ -28,7 +28,10 @@ from myllm.data.dpo_dataset import (
     dpo_collate_fn,
     prepare_dpo_corpus,
 )
-from myllm.data.identity import build_loopmind_identity_conversations
+from myllm.data.identity import (
+    build_loopmind_identity_conversations,
+    build_loopmind_identity_dpo_pairs,
+)
 from myllm.data.pretrain_pack import (
     PretrainDataset,
     build_causal_doc_mask,
@@ -50,6 +53,7 @@ from myllm.data.tokenizer import (
 )
 
 __all__ = [
+    "RESERVED_SPECIAL_TOKENS",
     "SPECIAL_TOKENS",
     "BilingualTokenizer",
     "DPODataset",
@@ -64,6 +68,7 @@ __all__ = [
     "build_causal_doc_mask",
     "build_dataset_specs",
     "build_loopmind_identity_conversations",
+    "build_loopmind_identity_dpo_pairs",
     "clean_text",
     "compute_repetition_ratio",
     "compute_simhash64",
@@ -74,6 +79,7 @@ __all__ = [
     "download_all_datasets",
     "download_file",
     "dpo_collate_fn",
+    "extend_tokenizer_with_reserved_tokens",
     "is_clean_conversation",
     "is_val_split",
     "normalize_and_filter_pretrain_doc",

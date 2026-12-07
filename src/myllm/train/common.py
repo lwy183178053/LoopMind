@@ -29,6 +29,8 @@ def resolve_device_and_dtype(device_str: str, dtype_str: str) -> Tuple[torch.dev
     dtype = getattr(torch, dtype_str, torch.bfloat16)
     if not isinstance(dtype, torch.dtype):
         dtype = torch.bfloat16
+    if device.type == "cpu" and dtype in (torch.bfloat16, torch.float16):
+        dtype = torch.float32
     return device, dtype
 
 

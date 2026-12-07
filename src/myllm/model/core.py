@@ -456,7 +456,7 @@ class RecurrentCore(nn.Module):
                     past_len=past_len,
                     use_cache=use_cache,
                 )
-                if r == self.n_loops - 1:
+                if use_cache:
                     new_core_kv[l_idx] = kv_out
 
             u_post = self.post_attn_norms[ctrl_r][l_idx](u)

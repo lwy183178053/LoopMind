@@ -314,13 +314,13 @@ def clean_pretrain_parquets(
             train_path=train_path,
             val_path=val_path,
         )
+        if cfg.cleanup_intermediate_data:
+            _safe_rmtree(raw_pretrain)
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
         _safe_unlink_file(zh_tmp)
         _safe_unlink_file(en_tmp)
-        if cfg.cleanup_intermediate_data:
-            _safe_rmtree(raw_pretrain)
 
     return {
         "zh_kept": n_zh,

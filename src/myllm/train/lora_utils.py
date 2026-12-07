@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors import safe_open
@@ -18,6 +18,8 @@ import torch.nn as nn
 
 from ..config import AppConfig, ModelConfig, TrainConfig
 from ..model import MyLLMLoopMoE
+
+SPECIAL_TOKEN_EMBED_ROWS = 8
 
 LOOP_CONTROL_SUBSTRINGS = (
     "pre_attn_norm",
@@ -71,6 +73,34 @@ def unfreeze_loop_controls(model: nn.Module) -> List[str]:
     return unfrozen
 
 
+def unfreeze_special_token_embeddings(
+    model: nn.Module,
+    n_rows: int = SPECIAL_TOKEN_EMBED_ROWS,
+) -> Tuple[nn.Parameter, Any]:
+    """
+    Unfreeze `tok_embeddings.weight` (shared with tied `lm_head.weight`) while masking out
+    all gradients for rows `>= n_rows` so only special tokens `0..n_rows-1`
+    (`<pad>`, `<bos>`, `<eos>`, `<|im_start|>`, `<|im_end|>`, `<unk>`, `<think>`, `</think>`)
+    update during Stage 2 SFT. Caller MUST place this parameter in a `weight_decay=0.0`
+    optimizer group so frozen rows `n_rows..V-1` remain bit-for-bit untouched.
+    """
+    base = unwrap_model(model)
+    emb_weight = base.tok_embeddings.weight
+    emb_weight.requires_grad_(True)
+    n_keep = min(max(0, int(n_rows)), int(emb_weight.shape[0]))
+
+    def _mask_non_special_grad(grad: torch.Tensor) -> torch.Tensor:
+        if n_keep >= grad.shape[0]:
+            return grad
+        masked = torch.zeros_like(grad)
+        if n_keep > 0:
+            masked[:n_keep] = grad[:n_keep]
+        return masked
+
+    handle = emb_weight.register_hook(_mask_non_special_grad)
+    return emb_weight, handle
+
+
 def apply_lora_to_model(
     model: MyLLMLoopMoE,
     train_cfg: TrainConfig,
@@ -105,12 +135,13 @@ def apply_lora_to_model(
 
 
 def ensure_fp32_moe_biases(model: nn.Module) -> None:
-    """Keep MoE dynamic `load_bias` and MGAH EMA buffers in float32 even under bfloat16 training."""
+    """Keep MoE dynamic `load_bias`, accumulators, and MGAH EMA buffers in float32 under bfloat16."""
     base = unwrap_model(model)
     for mod in base.modules():
-        if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
-            if mod.load_bias.dtype != torch.float32:
-                mod.load_bias = mod.load_bias.float()
+        for attr in ("load_bias", "_accum_counts", "_accum_tokens"):
+            val = getattr(mod, attr, None)
+            if isinstance(val, torch.Tensor) and val.dtype != torch.float32:
+                setattr(mod, attr, val.float())
     for buf_name in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
         buf = getattr(base, buf_name, None)
         if isinstance(buf, torch.Tensor) and buf.dtype != torch.float32:
@@ -200,13 +231,19 @@ def load_moe_bias_state_dict(model: nn.Module, biases: Dict[str, torch.Tensor]) 
 
 def get_loop_control_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
     """
-    Collect all loop-control parameters plus MoE `load_bias` buffers under canonical keys.
+    Collect all loop-control parameters, special-token embedding rows `0..7`,
+    plus MoE `load_bias` and MGAH EMA buffers under canonical keys.
     """
     base = unwrap_model(model)
     state: Dict[str, torch.Tensor] = {}
     for name, param in base.named_parameters():
         if is_loop_control_name(name):
             state[name] = param.detach().cpu().clone().contiguous()
+    if hasattr(base, "tok_embeddings") and isinstance(base.tok_embeddings.weight, torch.Tensor):
+        n_rows = min(SPECIAL_TOKEN_EMBED_ROWS, int(base.tok_embeddings.weight.shape[0]))
+        state["special_tok_embeddings"] = (
+            base.tok_embeddings.weight[:n_rows].detach().cpu().clone().contiguous()
+        )
     for name, buf in base.named_buffers():
         if "load_bias" in name or name.startswith("mgah_"):
             state[name] = buf.detach().cpu().clone().contiguous()
@@ -234,7 +271,15 @@ def load_loop_controls(model: nn.Module, path: str | Path) -> List[str]:
     with torch.no_grad():
         for name, tensor in state.items():
             cname = _canonical_name(name)
-            if cname in param_map:
+            if cname == "special_tok_embeddings":
+                if hasattr(base, "tok_embeddings"):
+                    emb_w = base.tok_embeddings.weight
+                    n_rows = min(int(tensor.shape[0]), int(emb_w.shape[0]))
+                    emb_w[:n_rows].copy_(tensor[:n_rows].to(device=emb_w.device, dtype=emb_w.dtype))
+                    if getattr(base.config, "tie_word_embeddings", False) and hasattr(base, "tie_weights"):
+                        base.tie_weights()
+                    loaded.append("special_tok_embeddings")
+            elif cname in param_map:
                 tgt = param_map[cname]
                 tgt.copy_(tensor.to(device=tgt.device, dtype=tgt.dtype))
                 loaded.append(cname)

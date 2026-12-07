@@ -663,3 +663,51 @@ def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
         ce_full = model._coda_ce_tail(h_c, lbl, cos_c, sin_c, None, chunk_tokens=1024)
         ce_chunked = model._coda_ce_tail(h_c, lbl, cos_c, sin_c, None, chunk_tokens=7)
         torch.testing.assert_close(ce_full, ce_chunked, atol=1e-5, rtol=1e-5)
+
+
+def test_use_early_exit_false_ablation_bypasses_ponder_and_kl():
+    """Verify A4 ablation (`use_early_exit=False`): final loop only, zero KL, zero exit_gate grad."""
+    torch.manual_seed(606)
+    cfg = _small_config(
+        n_core_layers=4,
+        n_loops=4,
+        use_early_exit=False,
+        use_memory_guided_halting=False,
+    )
+    model = MyLLMLoopMoE(cfg).train()
+    inp = torch.randint(10, cfg.vocab_size, (2, 12))
+    lbl = torch.randint(10, cfg.vocab_size, (2, 12))
+
+    out = model(inp, labels=lbl, phase="B", early_exit_beta=0.5)
+    assert out.loss is not None and torch.isfinite(out.loss)
+    assert float(out.kl_loss.item()) == 0.0
+    assert float(out.expected_loops.item()) == float(cfg.n_loops)
+    assert float(out.exit_probs[-1].item()) == 1.0
+
+    # Verify ce_loss matches final loop only (not ponder weighted) and exit_gate gets zero gradient
+    model.zero_grad(set_to_none=True)
+    out.loss.backward()
+    assert model.core.exit_gate.exit_proj.weight.grad is None
+
+    # Verify DPO compute_sequence_logprobs also uses final loop only without touching exit_gate
+    model.zero_grad(set_to_none=True)
+    seq_lp, counts, stats = model.compute_sequence_logprobs(inp, lbl)
+    assert float(stats["expected_loops"].item()) == float(cfg.n_loops)
+    (-seq_lp.mean()).backward()
+    assert model.core.exit_gate.exit_proj.weight.grad is None
+
+
+def test_rotary_embedding_preserves_fp32_after_bf16_cast():
+    """Verify `.to(dtype=bfloat16)` never quantizes RoPE `inv_freq` or `cos_cached`/`sin_cached`."""
+    rope_ref = RotaryEmbedding(dim=64, max_position_embeddings=1024, base=50000.0)
+    rope_bf = RotaryEmbedding(dim=64, max_position_embeddings=1024, base=50000.0).to(dtype=torch.bfloat16)
+
+    assert rope_bf.inv_freq.dtype == torch.float32
+    assert rope_bf.cos_cached.dtype == torch.float32
+    assert rope_bf.sin_cached.dtype == torch.float32
+
+    x = torch.randn(1, 2048, 64, dtype=torch.bfloat16)
+    cos_ref, sin_ref = rope_ref(x.float(), seq_len=2048)
+    cos_bf, sin_bf = rope_bf(x, seq_len=2048)
+    torch.testing.assert_close(cos_bf, cos_ref, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(sin_bf, sin_ref, atol=1e-6, rtol=1e-6)

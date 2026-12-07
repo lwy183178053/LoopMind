@@ -61,6 +61,23 @@ class RotaryEmbedding(nn.Module):
         )
         self._build_cache(max_position_embeddings, device=inv_freq.device)
 
+    def _apply(self, fn, recurse: bool = True):
+        """Preserve exact FP32 RoPE frequencies & sin/cos cache even when `.to(dtype=bf16/fp16)` is called."""
+        cached_len = max(self.max_position_embeddings, int(self.max_seq_len_cached))
+        ret = super()._apply(fn, recurse=recurse)
+        dev = self.inv_freq.device
+        if (
+            self.inv_freq.dtype != torch.float32
+            or self.cos_cached.dtype != torch.float32
+            or self.sin_cached.dtype != torch.float32
+        ):
+            self.inv_freq = 1.0 / (
+                self.base ** (torch.arange(0, self.dim, 2, device=dev, dtype=torch.float32) / self.dim)
+            )
+            self.max_seq_len_cached = 0
+            self._build_cache(cached_len, device=dev)
+        return ret
+
     def _build_cache(self, seq_len: int, device: torch.device) -> None:
         if seq_len <= self.max_seq_len_cached and self.cos_cached.device == device:
             return
