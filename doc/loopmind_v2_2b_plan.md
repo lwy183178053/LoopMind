@@ -2,7 +2,7 @@
 
 > **定位**：基于 LoopMind-325M 全流程验证经验与最新 Loop Transformer（如 GLM-5.4、Ouro）工程教训升级的下一代主力端侧/本地大模型。  
 > **目标硬件**：单张免费 NVIDIA A100（80GB 优先；兼容 40GB）完成预训练与长上下文退火 + 本地 RTX 5070（12 GB）全速推理与 LoRA 后训练。  
-> **选定方案**：方案 A — **`d_model = 2048`，`4 : 10 : 4 × 3 轮`，细粒度 MoE `1 共享 + 24 路由 (Top-4)`**（总参 **`2.21B`** / 单字唯一激活 **`0.88B`**）。
+> **选定方案**：方案 A — **`d_model = 2048`，`4 : 10 : 4 × 3 轮`，细粒度 MoE `1 共享 + 24 路由 (Top-4)` + DeepSeek 21% 配比 Engram (`524K × 384`)**（总参 **`2.55B`** / 单字唯一激活 **`0.88B`**）。
 
 ---
 
@@ -17,7 +17,7 @@
 | **循环深度** | `n_loops` | **`3` 轮** | 有效深度：**第 1 轮 `18` 层 / 第 2 轮 `28` 层 / 第 3 轮 `38` 层**，天然对应 `Low / Medium / High` 三档 |
 | **前置/后置 Dense FFN** | `d_ff_dense` | **`5632`**（SwiGLU） | 约 `2.75 × d_model`，保证通用文笔、指令遵循不偏科 |
 | **Core 细粒度 MoE** | `n_shared / n_routed / top_k` | **`1 共享 + 24 路由 (Top-4)`** | `d_ff_shared = 1024`，`d_ff_expert = 1024`，细粒度专家专精分工强于粗粒度 Top-2 |
-| **Mini-Engram 记忆** | `engram_buckets / engram_dim` | **`131,072 × 256`**（2g + 3g） | ~67M 几乎零计算开销的静态知识外挂；独立优化器组 `4× AdamW LR, WD=0.0`；`conv.weight` 零初始化 |
+| **Mini-Engram 记忆** | `engram_buckets / engram_dim` | **`524,288 × 384`**（2g + 3g） | **`403M`** 参数，精准命中 DeepSeek Engram 论文 **`20% ~ 25%`** 稀疏配比谷底（占 `1.51B + 0.40B` 稀疏预算的 **`21.1%`**）；20B 语料每桶平均命中 ~3.8 万次；独立优化器组 `4× AdamW LR, WD=0.0`；`conv.weight` 零初始化；未来支持 CPU 内存异步预取进一步扩容 |
 | **词表** | `vocab_size` | **`49,152`**（64 的倍数） | 落在 `uint16`（0..65535）省存储，中文压缩率较 32K 提升约 15% |
 | **特殊 Token 预留** | 控制 / 思考 / 工具 / 多模态 | 完整预留（见下节） | 预留 `<think>`、`<tool_call>` 及 4 个 `<\|image_*\|>` 槽位，未来零痛外挂 SigLIP |
 | **循环增强机制** | 门控 / 残差 / 早停 / KV | **GLM 逐 Token 门控 + Kimi AttnRes + MGAH 记忆引导早停 + `reuse_loop0` 完整历史 KV（+256 滑窗增量 KV）** | 保持 100% 全注意力 FlashAttention-2（不做 SWA 滑窗、不做稀疏索引复用，保证超长文多跳检索与工具定义不丢失） |
@@ -33,13 +33,13 @@
 
 | 指标 | 数值 | 备注 |
 |---|---|---|
-| **总参数量** | **`2.21B`** | Embedding `100.7M` + Engram `67.1M` + Dense 8 层 `361M` + Core MoE 10 层 `1.68B` |
-| **单字唯一激活参数** | **`0.88B`** | 仅激活 4/24 路由专家 + 1 共享专家 |
+| **总参数量** | **`2.55B`** | Embedding `100.7M` + Engram **`404M`** + Dense 8 层 `361M` + Core MoE 10 层 `1.68B` |
+| **单字唯一激活参数** | **`0.88B`** | 仅激活 4/24 路由专家 + 1 共享专家（Engram 查表几乎 0 FLOPs） |
 | **3 轮满算等效计算量** | **`1.72B`** | 日常 MGAH 平均早停在 `~2.0` 轮时，实际等效仅 **`~1.30B`** |
-| **推理显存（BF16 权重）** | **`4.42 GB`** | 本地 RTX 5070（12 GB）轻松常驻 |
+| **推理显存（BF16 权重）** | **`5.09 GB`** | 本地 RTX 5070（12 GB）轻松常驻（若未来再扩 Engram 可卸载至主机内存 0 显存） |
 | **32K / 64K / 128K KV-Cache** | **`1.12 / 2.25 / 4.50 GB`** | 18 物理层 × `reuse_loop0` 共享，较标准 38 层模型省 **2.1×** 显存 |
-| **本地 5070 满载 128K 推理** | **`~8.9 GB`（32K 仅 `5.6 GB`）** | 12 GB 显卡连满血 128K 全注意力 BF16 推理都装得下！ |
-| **训练静态显存（BF16+FP32 优化器）** | **`27.2 GB`** | A100 80GB 宽裕运行；64K 原生退火需启用分块 Cross-Entropy Loss（Chunked CE）避免 logits OOM |
+| **本地 5070 满载 128K 推理** | **`~9.6 GB`（32K 仅 `6.2 GB`）** | 12 GB 显卡连满血 128K 全注意力 BF16 推理都装得下！ |
+| **训练静态显存（BF16+FP32 优化器）** | **`32.6 GB`** | A100 80GB 宽裕运行；64K 原生退火需启用分块 Cross-Entropy Loss（Chunked CE）避免 logits OOM |
 
 ---
 
@@ -167,8 +167,8 @@ model:
   n_routed_experts: 24
   top_k: 4
   d_ff_expert: 1024
-  engram_buckets: 131072
-  engram_dim: 256
+  engram_buckets: 524288
+  engram_dim: 384
   engram_conv_kernel: 4
   tie_word_embeddings: true
   use_engram: true
