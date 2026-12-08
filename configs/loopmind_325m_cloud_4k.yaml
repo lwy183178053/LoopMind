@@ -13,6 +13,8 @@ model:
   n_kv_heads: 4
   head_dim: 64
   rope_theta: 200000.0
+  yarn_factor: 1.0
+  yarn_original_max_position_embeddings: 4096
   n_prelude: 2
   n_coda: 2
   n_core_layers: 6

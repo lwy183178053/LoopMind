@@ -63,7 +63,7 @@ class SourceSpec:
     data_files: Optional[str] = None
 
 
-# Live-verified 100% ungated streaming sources aligned with doc/loopmind_v2_2b_plan.md
+# Live-verified 100% ungated streaming sources aligned with doc/V2_LOCAL_PREP_WORKFLOW.md
 # (~52% ZH / 26% EN / 12% Code / 10% Math; tested directly on headless Colab VM)
 DEFAULT_SOURCES: List[SourceSpec] = [
     SourceSpec(
@@ -762,9 +762,9 @@ def main() -> None:
     parser.add_argument("--bucket-idx", type=int, default=None, help="Single rolling bucket index (0, 1, 2, ...)")
     parser.add_argument("--buckets", type=str, default=None, help="Bucket list/range, e.g. '0' or '0-4' or '0,2,4'")
     parser.add_argument("--bucket-tokens", type=int, default=2_000_000_000, help="Target tokens per bucket")
-    parser.add_argument("--seq-len", type=int, default=4096, help="Packed sequence length (4096 or 32768)")
+    parser.add_argument("--seq-len", type=int, default=4096, help="Packed sequence length (4096 or 65536)")
     parser.add_argument("--val-ratio", type=float, default=0.005, help="Fraction of bucket reserved for val")
-    parser.add_argument("--min-doc-chars", type=int, default=120, help="Min chars per document (raise for 32K)")
+    parser.add_argument("--min-doc-chars", type=int, default=120, help="Min chars per document (raise for 64K)")
     parser.add_argument("--docs-per-billion-skip", type=int, default=1_100_000, help="Estimated docs per 1B tokens")
     parser.add_argument("--prefix", type=str, default="bucket", help="Bucket directory prefix")
     parser.add_argument(

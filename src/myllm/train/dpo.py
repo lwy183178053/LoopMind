@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from functools import partial
 import json
+import logging
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -32,6 +34,30 @@ from .common import (
     seed_everything as _seed_everything,
 )
 from .scheduler import WSDScheduler
+
+logger = logging.getLogger(__name__)
+
+
+def _guard_flash_causal_only(mcfg: Any, model: Optional[torch.nn.Module] = None) -> None:
+    """Ensure `use_flash_causal_only` is False during DPO/SimPO so padding/doc_ids masks are enforced."""
+    targets: List[Any] = []
+    seen_ids: set[int] = set()
+    for obj in (mcfg, unwrap_model(model) if model is not None else None, model):
+        if obj is None:
+            continue
+        cfg_obj = getattr(obj, "config", obj)
+        if cfg_obj is not None and hasattr(cfg_obj, "use_flash_causal_only") and id(cfg_obj) not in seen_ids:
+            seen_ids.add(id(cfg_obj))
+            targets.append(cfg_obj)
+    if any(bool(getattr(t, "use_flash_causal_only", False)) for t in targets):
+        msg = (
+            "[DPO] Disabling `use_flash_causal_only=True` inherited from Stage 1C pretrain "
+            "config/checkpoint so padding and `doc_ids` attention masks are never bypassed."
+        )
+        logger.warning(msg)
+        warnings.warn(msg, UserWarning, stacklevel=3)
+        for t in targets:
+            t.use_flash_causal_only = False
 
 
 class DPOTrainer:
@@ -61,6 +87,7 @@ class DPOTrainer:
         self.mcfg = config.model
         self.dcfg = config.data
         self.controller = controller or TrainingController()
+        _guard_flash_causal_only(self.mcfg)
 
         _seed_everything(self.tcfg.seed)
         self.device, self.dtype = _resolve_device_and_dtype(self.tcfg.device, self.tcfg.dtype)
@@ -152,6 +179,7 @@ class DPOTrainer:
             is_trainable=True,
             unfreeze_controls=False,
         )
+        _guard_flash_causal_only(self.mcfg, self.model)
         self.model.to(device=self.device, dtype=master_dtype)
         ensure_fp32_moe_biases(self.model)
 

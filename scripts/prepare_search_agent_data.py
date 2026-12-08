@@ -74,7 +74,7 @@ CURATED_SEARCH_SEEDS: List[Dict] = [
                 ),
             },
             {
-                "role": "tool",
+                "role": "user",
                 "content": (
                     "<tool_response>\n"
                     '{"results": [{"title": "中国天气网-北京天气", "snippet": "北京今日晴转多云，最高气温 8℃，最低气温 -2℃，北风 2 级，空气质量优。"}]}\n'
@@ -103,7 +103,7 @@ CURATED_SEARCH_SEEDS: List[Dict] = [
                 ),
             },
             {
-                "role": "tool",
+                "role": "user",
                 "content": (
                     "<tool_response>\n"
                     '{"results": [{"title": "PyTorch Get Started / Release Notes", "snippet": "PyTorch stable wheels support CUDA 12.6, 12.8 and CUDA 13.0 (cu130) on Linux x86_64 and Windows for Blackwell GPUs."}]}\n'
@@ -132,7 +132,7 @@ CURATED_SEARCH_SEEDS: List[Dict] = [
                 ),
             },
             {
-                "role": "tool",
+                "role": "user",
                 "content": (
                     "<tool_response>\n"
                     '{"results": [{"title": "Conditional Memory via Scalable Lookup (DeepSeek Engram)", "snippet": "Under a fixed sparse parameter budget, validation loss exhibits a clear U-shaped curve, reaching its optimum when 20% to 25% of sparse capacity is allocated to Engram lookup tables and 75% to 80% to MoE experts."}]}\n'
@@ -340,7 +340,7 @@ def _build_cmrc2018_samples(max_samples: int, seed: int) -> List[Dict]:
                             f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": query, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                         ),
                     },
-                    {"role": "tool", "content": f"<tool_response>\n{tool_resp}\n</tool_response>"},
+                    {"role": "user", "content": f"<tool_response>\n{tool_resp}\n</tool_response>"},
                     {
                         "role": "assistant",
                         "content": (
@@ -402,7 +402,7 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
                         f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": t1, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                     ),
                 },
-                {"role": "tool", "content": f"<tool_response>\n{r1}\n</tool_response>"},
+                {"role": "user", "content": f"<tool_response>\n{r1}\n</tool_response>"},
                 {
                     "role": "assistant",
                     "content": (
@@ -410,7 +410,7 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
                         f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": t2, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                     ),
                 },
-                {"role": "tool", "content": f"<tool_response>\n{r2}\n</tool_response>"},
+                {"role": "user", "content": f"<tool_response>\n{r2}\n</tool_response>"},
                 {
                     "role": "assistant",
                     "content": (
@@ -430,7 +430,7 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
                         f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": t1, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                     ),
                 },
-                {"role": "tool", "content": f"<tool_response>\n{r1}\n</tool_response>"},
+                {"role": "user", "content": f"<tool_response>\n{r1}\n</tool_response>"},
                 {
                     "role": "assistant",
                     "content": (
@@ -438,7 +438,7 @@ def _build_hotpotqa_multihop_samples(max_samples: int, seed: int) -> List[Dict]:
                         f'<tool_call>\n{json.dumps({"name": "web_search", "arguments": {"query": t2, "top_k": 3}}, ensure_ascii=False)}\n</tool_call>'
                     ),
                 },
-                {"role": "tool", "content": f"<tool_response>\n{r2}\n</tool_response>"},
+                {"role": "user", "content": f"<tool_response>\n{r2}\n</tool_response>"},
                 {
                     "role": "assistant",
                     "content": (

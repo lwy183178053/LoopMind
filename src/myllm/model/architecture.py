@@ -485,8 +485,14 @@ class MyLLMLoopMoE(nn.Module):
 
         cos, sin = self.rotary_emb(self.tok_embeddings.weight, seq_len=seq_len)
         if bool(getattr(self.config, "use_flash_causal_only", False)):
-            # Long-context (e.g. 64K) full-block training: skip O(T^2) 4D bool mask (4.3 GB at 64K)
-            # so SDPA dispatches native O(T) FlashAttention-2 (`is_causal=True`).
+            # Stage 1C full-block causal pretraining contract (zero CPU-GPU `.item()` sync):
+            # - Long-context (e.g. 64K) packed full-block pretraining skips the O(T^2) 4D bool
+            #   attention mask (~4.3 GB at 64K) so SDPA dispatches native O(T) FlashAttention-2
+            #   (`is_causal=True`).
+            # - `MiniEngram` still receives `doc_ids` in O(T) and `token_mask` still masks MoE/loss.
+            # - Must ONLY be enabled for full-block causal pretraining (e.g. Stage 1C 64K);
+            #   SFT/DPO trainers guard and force `use_flash_causal_only=False` so padding /
+            #   multi-doc masks are never bypassed.
             attn_mask = None
         else:
             attn_mask = self.build_attention_mask(
@@ -719,8 +725,10 @@ class MyLLMLoopMoE(nn.Module):
 
         cos, sin = self.rotary_emb(self.tok_embeddings.weight, seq_len=seq_len)
         if bool(getattr(self.config, "use_flash_causal_only", False)):
-            # Long-context (e.g. 64K) full-block training: skip O(T^2) 4D bool mask (4.3 GB at 64K)
-            # so SDPA dispatches native O(T) FlashAttention-2 (`is_causal=True`).
+            # Stage 1C full-block causal pretraining contract (zero CPU-GPU `.item()` sync):
+            # Skip O(T^2) 4D bool mask so SDPA dispatches native O(T) FlashAttention-2 (`is_causal=True`).
+            # SFT/DPO trainers guard and disable `use_flash_causal_only` so padded preference batches
+            # always apply explicit `attention_mask` / `doc_ids` masking.
             attn_mask = None
         else:
             attn_mask = self.build_attention_mask(
@@ -1142,82 +1150,82 @@ class MyLLMLoopMoE(nn.Module):
 
         was_training = self.training
         self.eval()
-
-        stop_ids = (
-            set(eos_token_ids)
-            if eos_token_ids is not None
-            else {self.config.eos_token_id, self.config.im_end_token_id}
-        )
-
-        out = self.forward_inference(
-            input_ids,
-            kv_cache=None,
-            early_exit_threshold=early_exit_threshold,
-            use_cache=True,
-        )
-        kv_cache = out["kv_cache"]
-        prefill_exit_steps = out["exit_steps"]
-        last_logits = out["logits"][:, -1, :]
-        last_exit_step = int(prefill_exit_steps[0, -1].item())
-
-        history_ids = input_ids[0].tolist()
-        generated_tokens: List[int] = []
-        token_exit_steps: List[int] = []
-
-        for step_idx in range(max_new_tokens):
-            next_id = self._sample_next_token(
-                last_logits,
-                generated_history=generated_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                repetition_penalty=repetition_penalty,
-                top_k=top_k,
-                no_repeat_ngram_size=no_repeat_ngram_size,
-                frequency_penalty=frequency_penalty,
-                repetition_window=repetition_window,
+        try:
+            stop_ids = (
+                set(eos_token_ids)
+                if eos_token_ids is not None
+                else {self.config.eos_token_id, self.config.im_end_token_id}
             )
-            if next_id in stop_ids:
-                break
 
-            generated_tokens.append(next_id)
-            history_ids.append(next_id)
-            token_exit_steps.append(last_exit_step)
-
-            if step_idx + 1 >= max_new_tokens:
-                break
-
-            step_input = torch.tensor([[next_id]], device=input_ids.device, dtype=torch.long)
-            step_out = self.forward_inference(
-                step_input,
-                kv_cache=kv_cache,
+            out = self.forward_inference(
+                input_ids,
+                kv_cache=None,
                 early_exit_threshold=early_exit_threshold,
                 use_cache=True,
             )
-            kv_cache = step_out["kv_cache"]
-            last_logits = step_out["logits"][:, -1, :]
-            last_exit_step = int(step_out["exit_steps"][0, 0].item())
+            kv_cache = out["kv_cache"]
+            prefill_exit_steps = out["exit_steps"]
+            last_logits = out["logits"][:, -1, :]
+            last_exit_step = int(prefill_exit_steps[0, -1].item())
 
-        if was_training:
-            self.train()
+            history_ids = input_ids[0].tolist()
+            generated_tokens: List[int] = []
+            token_exit_steps: List[int] = []
 
-        n_gen = len(token_exit_steps)
-        avg_exit = float(sum(token_exit_steps) / n_gen) if n_gen > 0 else 0.0
-        eff_loops = self.core.effective_n_loops
-        exit_dist = [
-            float(sum(1 for s in token_exit_steps if s == k) / n_gen) if n_gen > 0 else 0.0
-            for k in range(1, eff_loops + 1)
-        ]
-        text = ""
-        if tokenizer is not None:
-            text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
+            for step_idx in range(max_new_tokens):
+                next_id = self._sample_next_token(
+                    last_logits,
+                    generated_history=generated_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                    top_k=top_k,
+                    no_repeat_ngram_size=no_repeat_ngram_size,
+                    frequency_penalty=frequency_penalty,
+                    repetition_window=repetition_window,
+                )
+                if next_id in stop_ids:
+                    break
 
-        full_seq = torch.tensor([history_ids], device=input_ids.device, dtype=torch.long)
-        return {
-            "text": text,
-            "tokens": generated_tokens,
-            "sequences": full_seq,
-            "token_exit_steps": token_exit_steps,
-            "avg_exit_steps": avg_exit,
-            "exit_distribution": exit_dist,
-            "prefill_exit_steps": prefill_exit_steps,
-        }
+                generated_tokens.append(next_id)
+                history_ids.append(next_id)
+                token_exit_steps.append(last_exit_step)
+
+                if step_idx + 1 >= max_new_tokens:
+                    break
+
+                step_input = torch.tensor([[next_id]], device=input_ids.device, dtype=torch.long)
+                step_out = self.forward_inference(
+                    step_input,
+                    kv_cache=kv_cache,
+                    early_exit_threshold=early_exit_threshold,
+                    use_cache=True,
+                )
+                kv_cache = step_out["kv_cache"]
+                last_logits = step_out["logits"][:, -1, :]
+                last_exit_step = int(step_out["exit_steps"][0, 0].item())
+
+            n_gen = len(token_exit_steps)
+            avg_exit = float(sum(token_exit_steps) / n_gen) if n_gen > 0 else 0.0
+            eff_loops = self.core.effective_n_loops
+            exit_dist = [
+                float(sum(1 for s in token_exit_steps if s == k) / n_gen) if n_gen > 0 else 0.0
+                for k in range(1, eff_loops + 1)
+            ]
+            text = ""
+            if tokenizer is not None:
+                text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
+
+            full_seq = torch.tensor([history_ids], device=input_ids.device, dtype=torch.long)
+            return {
+                "text": text,
+                "tokens": generated_tokens,
+                "sequences": full_seq,
+                "token_exit_steps": token_exit_steps,
+                "avg_exit_steps": avg_exit,
+                "exit_distribution": exit_dist,
+                "prefill_exit_steps": prefill_exit_steps,
+            }
+        finally:
+            if was_training:
+                self.train()

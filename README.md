@@ -1,119 +1,111 @@
 # LoopMind（灵环）— 自研循环递归 MoE 大语言模型
 
-> **项目全景总览（v1 325M & v2 2.62B 代码、配置与数据集地图）**：请看 [**doc/PROJECT_MAP.md**](doc/PROJECT_MAP.md)  
-> **v2 (2.62B) 本机预处理 → HF Xet → Colab 训练手册**：[**doc/V2_LOCAL_PREP_WORKFLOW.md**](doc/V2_LOCAL_PREP_WORKFLOW.md)  
-> **v2 (2.62B) 架构规格书**：[**doc/loopmind_v2_2b_plan.md**](doc/loopmind_v2_2b_plan.md)  
-> **执行脚本分类索引**：[**scripts/README.md**](scripts/README.md)  
-> **v1 `stage1/final` 底座续写乱码/幻觉/复读根因分析**：[**doc/ROOT_CAUSE_STAGE1_CONTINUATION.md**](doc/ROOT_CAUSE_STAGE1_CONTINUATION.md)
+> **脚本与 CLI 索引**：[**scripts/README.md**](scripts/README.md)  
+> **V2（`LoopMind-2.6B`）数据打包与 Colab 训练手册**：[**doc/V2_LOCAL_PREP_WORKFLOW.md**](doc/V2_LOCAL_PREP_WORKFLOW.md)  
+> **研究总思路、消融矩阵与工程校准笔记**：[**doc/research_plan_and_ablations.md**](doc/research_plan_and_ablations.md)
 
-**LoopMind（灵环）** 采用原创 **Loop-Recurrent MoE** 架构（Prelude → Mini-Engram → 共享核心多轮循环 → Coda），共用一套 `src/myllm/` 代码底座并通过 `configs/*.yaml` 切换 **v1 (`325M`)** 与 **v2 (`2.62B`)**，融合 DeepSeek-V3 无辅助损失动态偏置细粒度 MoE、Kimi AttnRes 深度残差、**Memory-Guided Adaptive Halting (MGAH)** 记忆引导自适应早停、纯 Gated Attention 输出门控、YaRN 免训超长外推与全层 Loop-0 KV 复用。
-
-| 规格项 | **V1 (`LoopMind-325M`)** | **V2 (`LoopMind-2.6B`)** |
-| :--- | :--- | :--- |
-| 精确参数量 | 总参 `324.4M` / 激活 `182.8M` | 总参 **`2.62B`** / 单字唯一激活 **`0.95B`** |
-| 层数与循环 | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `4 : 10 : 4 × 3 轮`（18 物理 / 38 等效，Stage 1A `active_loops=1` → Stage 1B/1C `3 轮`） |
-| 宽度 / 注意力 | `d=1024`, 16Q/4KV (`hd=64`), QK-Norm | `d=2048`, 16Q/4KV (`hd=128`), QK-Norm + **Gated Attention** |
-| 专家与 Engram | 1 共享 + 8 路由 Top-2；Engram `65K×128` | 1 共享 + 24 路由 Top-4；Engram `524K×384` (`403M`, 21.1%) |
-| 词表与预训练量 | `32,832` BPE；固定 **`3.15B`** tokens | `49,152` BPE；固定 **`22B`** 全不重样 tokens |
-| 上下文（实训 → 外推） | 原生 **`4K`** → YaRN `2×` 外推 **`8K`** | 原生 **`64K`** → YaRN `2×` 外推 **`128K`** |
-| 后训练特色能力 | 通用 + CoT + Tools + 搜索反思 + 特色品味 | 通用 + CoT + Tools + **搜索反思（未知必搜不瞎编）** + 高审美 UI / 幽默构石 |
-| HF 私有仓库 | `applewen/loopmind-325M-v1-dataset` | `applewen/loopmind-2.6B-v2-dataset` / `applewen/loopmind-2b-v2-ckpts` |
-
-> **说明**：当前本地 1.5B 1K 实验版本标记为 **V0（临时验证版）**，待云端 5090 完成 V1（`3.15B + 4K`）后将彻底移除，仅保留正式 **V1** 与 **V2** 两条定稿线。
-| 主力训练工作流 | AutoDL 5090 预训练 + 本地 RTX 5070 后训练 | **本机 CPU 打包（`~4.08 GB`/桶）→ HF Xet 推送 → Colab G4/H100 直训** |
+**LoopMind（灵环）** 采用原创 **Loop-Recurrent MoE** 架构（`Prelude → Mini-Engram → 共享核心多轮循环 → Coda`），通过统一的 `src/myllm/` 代码库与 `configs/*.yaml` 切换 **V1（`325M`）** 与 **V2（`2.62B`）**，集成 DeepSeek-V3 无辅助损失细粒度 MoE、Kimi AttnRes 深度残差、**MGAH（Memory-Guided Adaptive Halting）** 记忆引导自适应早停、纯 **Gated Attention** 输出门控（`QK-Norm` + `sigmoid` 门控）、全层 Loop-0 KV 复用、**YaRN `2×`** 免训上下文外推，以及面向 `64K` 全块预训练的 `use_flash_causal_only`（$O(T)$ FlashAttention-2）与 `use_chunked_ce`。
 
 ---
 
-## 一、v1（`LoopMind-325M`）AutoDL 云端一键运行指南
+## 一、正式产品线定稿（零歧义）
 
-> 镜像推荐选择 **PyTorch 2.5 ~ 2.8 + CUDA 12.x + Python 3.10~3.12** 官方基础镜像。
+| 规格项 | **V0（临时验证线，待清除）** | **V1（`LoopMind-325M` 轻量正式版）** | **V2（`LoopMind-2.6B` 主力正式版）** |
+| :--- | :--- | :--- | :--- |
+| **状态** | 本地 RTX 5070 流程验证；**待 V1 完成后彻底移除** | AutoDL 5090 预训练收官中 | Colab G4/H100 24/7 接力主力线 |
+| **精确参数量** | `324,447,543`（激活 `182.8M`） | `324,447,543`（总参 `324.4M` / 激活 `182.8M`） | **`2,622,304,833`**（总参 **`2.62B`** / 单字唯一激活 **`0.95B`**） |
+| **结构与循环** | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `4 : 10 : 4 × 3 轮`（18 物理 / 18·28·38 等效；1A `active_loops=1` → 1B/1C `3 轮`） |
+| **宽度 / 注意力** | `d=1024`, 16Q/4KV (`hd=64`), QK-Norm | `d=1024`, 16Q/4KV (`hd=64`), QK-Norm | `d=2048`, 16Q/4KV (`hd=128`), QK-Norm + **Gated Attention** (`g_proj` `75.5M`) |
+| **MoE / Engram** | 1 共享 + 8 路由 Top-2；Engram `65K×128` | 1 共享 + 8 路由 Top-2 (`d_ff=1280`)；Engram `65,536×128` (`16.8M`) | 1 共享 (`1024`) + 24 路由 Top-4 (`1024`)；Engram `524,288×384` (**`403M`**, 占稀疏预算 **`21.1%`**) |
+| **词表与预留槽位** | `32,832`（`0..7` + `32768..32831`） | `32,832`（`0..7` 核心 + `32768..32831` 64 原子槽位） | **`49,152`**（`0..7` 核心 + `49088..49151` 64 原子槽位） |
+| **预训练预算与步数** | `~1.465B` 1K 底座 → 本地 Stage 2 (`3,500` 步) → Stage 3 (`600` 步) | 固定 **`3.15B`**（`48,000` 步）：1A `1K` (`22,500` 步, `~1.475B`, `stable_end@19,125`) → 1B `1K` (`19,125→42,000`, `~2.76B`) → 1C `4K` (`42,000→48,000`, `0.393B`) | 固定 **`22B`** 全不重样（`83,920` 步）：1A `0→10B` (`4K`, `active_loops=1`, `bucket_000..004`) → 1B `10→18B` (`4K`, `3-loop+MGAH`, `bucket_005..008`, `stable_end@68,670`) → 1C `18→22B` (`64K`, `bucket_64k_000..001`) |
+| **上下文（实训 → 外推）** | `1,024`（`rope_theta=50000.0`） | 原生 **`4,096 (4K)`** (`rope_theta=200000.0`, `yarn_original=4096`) → YaRN `2×` **`8,192 (8K)`** | 原生 **`65,536 (64K)`** (`rope_theta=2000000.0`, `yarn_original=65536`) → YaRN `2×` **`131,072 (128K)`** |
+| **关键开关约束** | `use_chunked_ce=false`, `use_flash_causal_only=false` | `use_chunked_ce=false`, `use_flash_causal_only=false` | `use_chunked_ce=true`（Stage 1 全程）；`use_flash_causal_only=true` **仅限 Stage 1C 64K**（SFT/DPO 强制 `false`） |
+| **后训练核心包** | 本地 Stage 2/3 验证 | 通用 + 6.7 万 CoT + 3.2 万 Tools + 搜索反思 + 特色品味 + DPO | 通用 + CoT + Tools + **搜索反思**（`web_search` `8,596` SFT + `20` DPO，`user` 角色 `<tool_response>`）+ 特色 UI (`2,535`) / 幽默 (`12,062`) + DPO |
+| **RTX 5070 12G 推理** | BF16 `~0.65 GB` | BF16 权重 `0.65 GB`，`8K` 总占 `~0.85 GB` | BF16 权重 **`5.24 GB`**，`64K` 总占 **`~7.5 GB`**，**`128K`** 总占 **`~9.7 GB`** |
+| **HF 私有仓库** | 本地 `checkpoints/` | `applewen/loopmind-325M-v1-dataset` | `applewen/loopmind-2.6B-v2-dataset` / `applewen/loopmind-2b-v2-ckpts` |
 
-### 1. 上传代码并把大目录挂载到数据盘（防止 30GB 系统盘爆满）
+> **V2 精确参数分布（`2,622,304,833`）**：Embedding `100.7M` + Mini-Engram `403M` (`21.1%` 稀疏预算) + 18 层 Gated Attention `g_proj` `75.5M` + Dense 前后 8 层 `361M` + Core MoE 10 层 `1.68B`。  
+> **特殊 Token 规划（`src/myllm/data/tokenizer.py`）**：`0..7` 固定为 `<|pad|>`, `<|bos|>`, `<|eos|>`, `<|im_start|>`, `<|im_end|>`, `<|unk|>`, `<think>`, `</think>`；末尾 64 个预留原子槽位（V1 `32768..32831` / V2 `49088..49151`）覆盖 `<tool_call>` / `<tool_response>`、多模态视觉音频、搜索/代码 FIM 与文档引用符。
 
-```bash
-# 将本项目上传/解压到 /root/autodl-tmp/MyLLM
-cd /root/autodl-tmp/MyLLM
+---
 
-# 安装依赖（使用 requirements-cloud.txt 避免覆盖镜像自带的 CUDA PyTorch）
-pip install -r requirements-cloud.txt
-pip install --no-deps -e .
-```
+## 二、代码目录结构
 
-### 2. Stage 0：从 ModelScope 免代理拉取语料、严格清洗并打包
-
-自动执行：第三方品牌/AI 免责黑名单过滤、无意义“抱歉/无法帮助”拒答剔除、复读检测、SimHash 近重复去重、32K 中文强化分词器训练以及 `LoopMind（灵环）` 自我认知数据注入。
-
-```bash
-# 仅准备底座预训练 + SFT 数据（推荐先专注强底座 + 干净 SFT）
-python scripts/prepare_data.py --config configs/loopmind_325m_cloud.yaml --stages pretrain sft
-```
-
-### 3. Stage 1：训练 LoopMind-325M 强底座（支持随时 Ctrl+C 无损断点续训）
-
-```bash
-# 推荐在 tmux 中运行，断开 SSH 也不中断
-tmux new -s loopmind
-
-python scripts/train_pretrain.py \
-  --config configs/loopmind_325m_cloud.yaml \
-  --resume auto
-```
-
-- **自动省盘设计（无需付费扩容，全程稳压在免费 50 GB 数据盘内）**：
-  - Stage 0 开启 `cleanup_intermediate_data: true`，预训练按每 **24 个分片**滚动下载→流式清洗→立刻删除原始分片，打包完成后自动清理临时清洗目录，最终 `data/` 仅留约 6~8 GB；
-  - 训练期开启 `keep_last_checkpoints: 2`，自动滚动清理旧 `step_*` 仅保留最新 2 个断点 + `stable_end` 快照 + 去优化器的精简 `final/`（约 1.3 GB）。
-- 如中途需停机或调整参数，直接按 `Ctrl+C`，程序会自动原子落盘后退出；下次用 `--resume auto` 接着跑。
-
-### 4. Stage 2：干净 SFT + LoopMind 身份微调（底座验收后再跑）
-
-```bash
-python scripts/train_sft.py \
-  --config configs/loopmind_325m_cloud.yaml \
-  --resume auto
+```text
+MyLLM/
+├── src/myllm/   # 模型、训练（Pretrain/SFT/DPO）、数据清洗打包、FastAPI/OpenAI 推理核心库
+├── configs/     # V1 与 V2 固定 YAML 配置文件（V0 default/cloud 待 V1 结束后清理）
+├── scripts/     # 数据、训练、推理、EvalScope 评测与 Colab 调度脚本（见 scripts/README.md）
+├── web/         # 零 CDN 本地 Web 对话页（独立思考开关、循环深度、raw/chat 防复读分离）
+├── tests/       # 离线 CPU 单元测试（运行务必设 CUDA_VISIBLE_DEVICES="-1"）
+├── doc/         # V2 作业手册与研究消融文档
+└── paper/       # 论文草稿、图表与参考文献
 ```
 
 ---
 
-## 二、v2（`LoopMind-2.6B`）本机预处理 → HF Xet → Colab 训练流程
+## 三、快速上手命令
 
-完整步骤与 PowerShell 5.1 命令见 [**doc/V2_LOCAL_PREP_WORKFLOW.md**](doc/V2_LOCAL_PREP_WORKFLOW.md)，速览如下：
-
-```powershell
-# 1. 本机安装 v2 扩展依赖
-pip install -e ".[v2]"
-
-# 2. 本机 CPU 训练 49,152 词表并打包紧凑 runs_u32 分桶（~4.08 GB/桶，已内置网页脏标签过滤）
-$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_v2_rolling_data.py --train-tokenizer --buckets 0-4 --out-root data_v2
-
-# 3. 通过 HF Xet 推送至 applewen/loopmind-2.6B-v2-dataset（~3.0 MB/s ≈ 22 分钟/桶）
-$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_v2_dataset_hf.py --data-root data_v2 --push-tokenizer --buckets 0-4 --verify-remote
-
-# 4. Colab 抢卡直训 + 自动增量同步 Checkpoint 至 applewen/loopmind-2b-v2-ckpts
-$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch --accel G4 --fallback H100 --config configs/loopmind_2b_v2_stage1a.yaml --buckets 0-4 --require-prepacked
-```
-
----
-
-## 三、本地体验（极简 Web 对话页 & CLI）
-
-将训练好的 `checkpoints/`（或 `checkpoints_v2_*/`）与分词器下载回本地项目目录，然后启动零 CDN Web 界面：
-
-```powershell
-python scripts/serve_web.py
-```
-
-浏览器打开 `http://127.0.0.1:8000`：
-- 点击右上角「选择模型权重」加载 `stage1/final`（自动切换「底座续写」模式并默认启用 `no_repeat_ngram_size=4` 与示例续写前缀）或 `stage2/final` / `stage3/final`（多轮对话）；
-- 支持一键切换「深度思考」（独立 `<think>` 开关）、「循环深度」（逐 Token 1~4 轮早停可视化）、`Top-K` / `No-Repeat N-Gram` 参数微调以及「卸载释放显存」。
-
-运行离线 CPU 全量单测（严格不占本地 RTX 5070 显存）：
+### 1. 离线 CPU 全量测试（严格不占本地 RTX 5070 显存）
 
 ```powershell
 $env:CUDA_VISIBLE_DEVICES="-1"; python -m pytest -q -ra
 ```
 
-## 四、配置文件说明
+### 2. V1（`LoopMind-325M`）AutoDL 云端训练（`4K` 收官 → `YaRN 2× 8K`）
 
-- [configs/default.yaml](configs/default.yaml)：v1 本地 12 GB 显存（RTX 5070）配置（`grad_checkpoint: true`, `B=4 × accum=16`）。
-- [configs/loopmind_325m_cloud.yaml](configs/loopmind_325m_cloud.yaml) / [3b](configs/loopmind_325m_cloud_3b.yaml) / [4k](configs/loopmind_325m_cloud_4k.yaml)：v1 云端 24 GB 显存（RTX 4090 / 4090D / 5090）Stage 1A / 1B / 1C 配置。
-- [configs/loopmind_2b_v2_stage1a.yaml](configs/loopmind_2b_v2_stage1a.yaml) / [1b](configs/loopmind_2b_v2_stage1b.yaml) / [1c_32k](configs/loopmind_2b_v2_stage1c_32k.yaml)：v2 2.62B 三阶段预训练与 32K 长上下文退火配置。
+```bash
+pip install -r requirements-cloud.txt
+pip install --no-deps -e .
+
+# Stage 0：拉取与清洗预训练/SFT 数据（32,832 词表）
+python scripts/prepare_data.py --config configs/loopmind_325m_cloud.yaml --stages pretrain sft
+
+# Stage 1A (1K) → 1B (3.0B 1K) → 1C (4K 扩窗退火，总计 3.15B)
+python scripts/train_pretrain.py --config configs/loopmind_325m_cloud.yaml --resume auto
+python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_3b.yaml --resume checkpoints/stage1/stable_end --reset-cursor --max-steps 42000
+python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_4k.yaml --resume checkpoints_3b/stage1/step_042000 --reset-cursor
+
+# Stage 2 SFT & Stage 3 DPO
+python scripts/train_sft.py --config configs/loopmind_325m_cloud_4k.yaml --resume auto
+python scripts/train_dpo.py --config configs/loopmind_325m_cloud_4k.yaml --resume auto
+```
+
+### 3. V2（`LoopMind-2.6B`）本机 CPU 打包 → HF Xet → Colab 训练
+
+完整参数、PowerShell 5.1 规范与 Stage 1A→1B→1C 接力命令见 [**doc/V2_LOCAL_PREP_WORKFLOW.md**](doc/V2_LOCAL_PREP_WORKFLOW.md)，速览：
+
+```powershell
+pip install -e ".[v2]"
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_v2_rolling_data.py --train-tokenizer --buckets 0-4 --seq-len 4096 --out-root data_v2
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_v2_dataset_hf.py --data-root data_v2 --push-tokenizer --buckets 0-4 --verify-remote
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch --accel G4 --fallback H100 --config configs/loopmind_2b_v2_stage1a.yaml --buckets 0-4 --seq-len 4096 --require-prepacked
+```
+
+### 4. 本地推理、WebUI（OpenAI 兼容 `/v1/*`）与 EvalScope 评测
+
+```powershell
+# CLI 推理（raw 底座自动启用 no_repeat_ngram_size=4；加 --chat 切对话模式并默认设为 0）
+python scripts/infer_cli.py --config configs/loopmind_2b_v2_stage1c_64k.yaml --checkpoint checkpoints_v2_64k/stage1/final --prompt "太阳系有八大行星，按照距离太阳由近及远分别是" --device cuda
+
+# 启动零 CDN Web 对话页与 OpenAI 兼容 API (http://127.0.0.1:8000)
+python scripts/serve_web.py --config configs/loopmind_2b_v2_stage1c_64k.yaml --checkpoint checkpoints_v2_64k/stage1/final
+
+# EvalScope 客观评测（1K 模型 --few-shot 0；4K/64K 模型可设为 3）
+python scripts/eval_evalscope.py --config configs/loopmind_2b_v2_stage1c_64k.yaml --checkpoint checkpoints_v2_64k/stage1/final --preset quick --few-shot 3
+```
+
+---
+
+## 四、配置文件清单
+
+| 配置文件 | 适用版本 | 职责 |
+|---|---|---|
+| [`configs/default.yaml`](configs/default.yaml) | V0 (临时) / V1 本地 | 本地 RTX 5070 (12 GB) 后训练与推理默认配置（`max_seq_len: 1024`, `grad_checkpoint: true`） |
+| [`configs/loopmind_325m_cloud.yaml`](configs/loopmind_325m_cloud.yaml) | V1 (Stage 1A) / V0 源 | 云端 Stage 1A（1K, `22,500` 步, `~1.475B`, 保存 `stable_end@19,125`） |
+| [`configs/loopmind_325m_cloud_3b.yaml`](configs/loopmind_325m_cloud_3b.yaml) | V1 (Stage 1B) | 云端 Stage 1B（1K, `19,125→42,000` 步, 累计 `~2.76B`） |
+| [`configs/loopmind_325m_cloud_4k.yaml`](configs/loopmind_325m_cloud_4k.yaml) | V1 (Stage 1C) | 云端 Stage 1C（原生 **4K** 扩窗与退火收官 `42,000→48,000` 步, 总计 `~3.15B`; `yarn_original=4096`） |
+| [`configs/loopmind_2b_v2_stage1a.yaml`](configs/loopmind_2b_v2_stage1a.yaml) | V2 (Stage 1A) | `0→10B` (`4K`, `active_loops: 1`, `bucket_000..004`, `use_chunked_ce: true`) |
+| [`configs/loopmind_2b_v2_stage1b.yaml`](configs/loopmind_2b_v2_stage1b.yaml) | V2 (Stage 1B) | `10B→18B` (`4K`, `3 轮 + MGAH`, `bucket_005..008`, `stable_end@68,670`) |
+| [`configs/loopmind_2b_v2_stage1c_64k.yaml`](configs/loopmind_2b_v2_stage1c_64k.yaml) | V2 (Stage 1C) | `18B→22B`（原生 **64K**, `bucket_64k_000..001`, `use_flash_causal_only: true`, `use_chunked_ce: true`, YaRN `2×→128K`） |

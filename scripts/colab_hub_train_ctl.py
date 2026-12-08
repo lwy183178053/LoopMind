@@ -132,6 +132,37 @@ def resolve_latest_ckpt_name(meta: Dict[str, Any]) -> str:
     return ""
 
 
+def read_snapshot_global_step(snap_dir: Path) -> Optional[int]:
+    """Read `global_step` from a snapshot's own `trainer_state.json`, returning None if unavailable."""
+    ts_path = Path(snap_dir) / "trainer_state.json"
+    if ts_path.is_file():
+        try:
+            ts = json.loads(ts_path.read_text(encoding="utf-8"))
+            step = ts.get("global_step")
+            if step is not None:
+                return int(step)
+        except Exception:
+            pass
+    return None
+
+
+def build_snapshot_sync_key(
+    ckpt_root_name: str,
+    snap_name: str,
+    snap_step: Optional[int] = None,
+) -> str:
+    """
+    Build a deterministic HF sync dedup key for a stage snapshot (`stable_end` / `final`).
+    Keys strictly on the snapshot's own `global_step` (fallback: `snap_name`), NEVER on
+    `latest_name`, so advancing training steps never trigger redundant multi-GB re-uploads.
+    """
+    root = normalize_ckpt_root_name(ckpt_root_name) if ckpt_root_name else ""
+    prefix = f"{root}/stage1/{snap_name}" if root else f"stage1/{snap_name}"
+    if snap_step is not None:
+        return f"{prefix}:step_{int(snap_step)}"
+    return prefix
+
+
 def build_runtime_config_data(
     base_config_path: Path,
     bucket_names: Sequence[str],
@@ -463,6 +494,25 @@ def resolve_latest_ckpt_name(meta):
                 return name
     return ""
 
+def read_snapshot_global_step(snap_dir: Path):
+    ts_path = snap_dir / "trainer_state.json"
+    if ts_path.is_file():
+        try:
+            ts = json.loads(ts_path.read_text(encoding="utf-8"))
+            step = ts.get("global_step")
+            if step is not None:
+                return int(step)
+        except Exception:
+            pass
+    return None
+
+def build_snapshot_sync_key(ckpt_root_name: str, snap_name: str, snap_step=None) -> str:
+    root = str(ckpt_root_name or "").strip().rstrip("/\\")
+    prefix = f"{root}/stage1/{snap_name}" if root else f"stage1/{snap_name}"
+    if snap_step is not None:
+        return f"{prefix}:step_{int(snap_step)}"
+    return prefix
+
 def decompress_zlib_dir(bucket_dir: Path):
     for zpath in sorted(bucket_dir.glob("*.zlib")):
         dst = zpath.with_name(zpath.name[:-5])
@@ -615,9 +665,12 @@ def push_latest_ckpt(ckpt_root_name: str, state: dict | None = None):
         pending_snaps = []
         for snap_name in ("stable_end", "final"):
             snap_dir = s1_dir / snap_name
-            snap_key = f"{ckpt_root_name}/stage1/{snap_name}:{latest_name}"
-            if snap_dir.is_dir() and snap_key not in pushed_snaps:
-                pending_snaps.append((snap_name, snap_dir, snap_key))
+            if not snap_dir.is_dir():
+                continue
+            snap_step = read_snapshot_global_step(snap_dir)
+            snap_key = build_snapshot_sync_key(ckpt_root_name, snap_name, snap_step=snap_step)
+            if snap_key not in pushed_snaps:
+                pending_snaps.append((snap_name, snap_dir, snap_key, snap_step))
 
         need_step_push = bool(latest_name and (s1_dir / latest_name).is_dir() and latest_name != last_step)
         if not need_step_push and not pending_snaps:
@@ -641,13 +694,14 @@ def push_latest_ckpt(ckpt_root_name: str, state: dict | None = None):
             )
             state["last_pushed_step"] = latest_name
 
-        for snap_name, snap_dir, snap_key in pending_snaps:
+        for snap_name, snap_dir, snap_key, snap_step in pending_snaps:
+            step_lbl = f"step_{snap_step}" if snap_step is not None else snap_name
             api().upload_folder(
                 repo_id=CKPT_REPO,
                 repo_type="model",
                 folder_path=str(snap_dir),
                 path_in_repo=f"{ckpt_root_name}/stage1/{snap_name}",
-                commit_message=f"sync {snap_name} snapshot ({latest_name})",
+                commit_message=f"sync {snap_name} snapshot ({step_lbl})",
             )
             pushed_snaps.add(snap_key)
         state["pushed_snapshots"] = sorted(pushed_snaps)
@@ -939,7 +993,7 @@ def main() -> None:
     p_launch.add_argument("--config", default="configs/loopmind_2b_v2_stage1a.yaml")
     p_launch.add_argument("--bucket-idx", type=int, default=0)
     p_launch.add_argument("--buckets", type=str, default=None, help="Bucket list/range e.g. '0' or '0-4'")
-    p_launch.add_argument("--prefix", type=str, default="bucket", help="Bucket directory prefix (e.g. 'bucket' or 'bucket_32k')")
+    p_launch.add_argument("--prefix", type=str, default="bucket", help="Bucket directory prefix (e.g. 'bucket' or 'bucket_64k')")
     p_launch.add_argument("--bucket-tokens", type=int, default=2_000_000_000)
     p_launch.add_argument("--seq-len", type=int, default=4096)
     p_launch.add_argument(

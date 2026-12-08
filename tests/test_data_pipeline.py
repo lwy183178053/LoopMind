@@ -895,3 +895,172 @@ def test_open_pretrain_dataset_single_multi_manifest_and_trainer(tmp_path: Path)
     summary = trainer.train()
     assert summary["global_step"] == 1
     assert trainer.metrics_history[-1]["val_loss"] >= 0.0
+
+
+def test_dpo_dataset_preserves_multiturn_prompt_list_and_normalizes_tool_roles(tmp_path: Path) -> None:
+    import sys
+
+    scripts_dir = str(Path("scripts").resolve())
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import prepare_search_agent_data as sa_prep
+
+    tok = _train_small_test_tokenizer()
+
+    dpo_file = tmp_path / "search_dpo.jsonl"
+    curated_sample = sa_prep.CURATED_DPO_PAIRS[0]
+    multiturn_tool_sample = {
+        "prompt": [
+            {"role": "system", "content": "You are LoopMind."},
+            {"role": "user", "content": "Check status alpha."},
+            {"role": "assistant", "content": '<tool_call>\n{"name": "web_search", "arguments": {"query": "alpha"}}\n</tool_call>'},
+            {"role": "tool", "content": '{"result": "raw tool json"}'},
+            {"role": "observation", "content": "<tool_response>\n{\"result\": \"already wrapped\"}\n</tool_response>"},
+        ],
+        "chosen": "Confirmed result: raw tool json and already wrapped.",
+        "rejected": "I do not know.",
+    }
+    with dpo_file.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(curated_sample, ensure_ascii=False) + "\n")
+        f.write(json.dumps(multiturn_tool_sample, ensure_ascii=False) + "\n")
+
+    ds = DPODataset(dpo_file, tokenizer=tok, max_seq_len=2048)
+    assert len(ds) == 2
+
+    # 1) Curated sample preserves system + user turns instead of stringifying the Python list
+    item0 = ds[0]
+    dec0 = tok.decode(item0["chosen_input_ids"].tolist(), skip_special_tokens=False)
+    assert "<|im_start|>system\n" in dec0
+    assert "<|im_start|>user\n" in dec0
+    assert "[{'role'" not in dec0 and '[{"role"' not in dec0
+    c0_unmasked = tok.decode(
+        item0["chosen_labels"][item0["chosen_labels"] != -100].tolist(),
+        skip_special_tokens=False,
+    )
+    assert "严谨、诚实" not in c0_unmasked
+    assert "的比分是多少" not in c0_unmasked
+    assert "<|im_end|>" in c0_unmasked
+
+    # 2) Multi-turn tool/observation turns normalize to role="user" with <tool_response>...</tool_response>
+    item1 = ds[1]
+    dec1 = tok.decode(item1["chosen_input_ids"].tolist(), skip_special_tokens=False)
+    assert "<|im_start|>tool\n" not in dec1
+    assert "<|im_start|>observation\n" not in dec1
+    assert dec1.count("<|im_start|>user\n<tool_response>") == 2
+    assert "<tool_response>\n<tool_response>" not in dec1
+    assert '{"result": "raw tool json"}\n</tool_response>' in dec1
+    assert '{"result": "already wrapped"}\n</tool_response>' in dec1
+    c1_unmasked = tok.decode(
+        item1["chosen_labels"][item1["chosen_labels"] != -100].tolist(),
+        skip_special_tokens=False,
+    )
+    assert "Confirmed result" in c1_unmasked
+    assert "Check status alpha" not in c1_unmasked
+    assert "<tool_response>" not in c1_unmasked
+
+    # 3) If on-disk Search-Agent raw DPO dataset exists, verify all 20 pairs load cleanly
+    repo_dpo = Path("data/search_agent/raw/search_agent_dpo.jsonl")
+    if repo_dpo.is_file():
+        raw_lines = [json.loads(ln) for ln in repo_dpo.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(raw_lines) == 20
+        assert all(isinstance(r.get("prompt"), list) for r in raw_lines)
+        ds_disk = DPODataset(repo_dpo, tokenizer=tok, max_seq_len=2048)
+        assert len(ds_disk) == 20
+        for idx in range(len(ds_disk)):
+            dec = tok.decode(ds_disk[idx]["chosen_input_ids"].tolist(), skip_special_tokens=False)
+            assert "<|im_start|>system\n" in dec
+            assert "<|im_start|>user\n" in dec
+            assert "[{'role'" not in dec and '[{"role"' not in dec
+            assert "<|im_start|>tool\n" not in dec
+
+
+def test_search_agent_sft_role_parity_and_dataset_integrity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    scripts_dir = str(Path("scripts").resolve())
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import prepare_search_agent_data as sa_prep
+
+    # 1) Verify CURATED_SEARCH_SEEDS emit role="user" for <tool_response> turns and zero role="tool"
+    curated_tool_resp_turns = 0
+    for rec in sa_prep.CURATED_SEARCH_SEEDS:
+        for msg in rec["messages"]:
+            assert msg["role"] in ("system", "user", "assistant"), f"Unexpected role {msg['role']!r}"
+            if "<tool_response>" in msg["content"]:
+                assert msg["role"] == "user"
+                curated_tool_resp_turns += 1
+    assert curated_tool_resp_turns > 0
+
+    # 2) Verify CMRC2018 & HotpotQA builder helpers emit role="user" for <tool_response> turns (offline mock)
+    def fake_load_dataset(name: str, *args, **kwargs):
+        if name == "hfl/cmrc2018":
+            return [
+                {
+                    "question": "地球绕太阳公转一周大约需要多少天？",
+                    "context": "地球围绕太阳公转的周期称为一个恒星年，大约为365.256天，是天文学中的基本周期。",
+                    "answers": {"text": ["365.256天"]},
+                    "title": "地球公转",
+                }
+            ]
+        if name == "hotpotqa/hotpot_qa":
+            return [
+                {
+                    "question": "Which city hosts the headquarters of the studio that animated Spirited Away?",
+                    "answer": "Koganei, Tokyo",
+                    "supporting_facts": {"title": ["Spirited Away", "Studio Ghibli"]},
+                    "context": {
+                        "title": ["Spirited Away", "Studio Ghibli"],
+                        "sentences": [
+                            ["Spirited Away is a 2001 Japanese animated film produced by Studio Ghibli."],
+                            ["Studio Ghibli is headquartered in Koganei, Tokyo, Japan."],
+                        ],
+                    },
+                }
+            ]
+        raise AssertionError(f"Unexpected dataset request: {name}")
+
+    import datasets
+
+    monkeypatch.setattr(datasets, "load_dataset", fake_load_dataset)
+    cmrc_samples = sa_prep._build_cmrc2018_samples(max_samples=1, seed=42)
+    hotpot_samples = sa_prep._build_hotpotqa_multihop_samples(max_samples=1, seed=42)
+    assert len(cmrc_samples) == 1
+    assert len(hotpot_samples) == 1
+    for rec in cmrc_samples + hotpot_samples:
+        tool_resp_count = 0
+        for msg in rec["messages"]:
+            assert msg["role"] != "tool"
+            if "<tool_response>" in msg["content"]:
+                assert msg["role"] == "user"
+                tool_resp_count += 1
+        assert tool_resp_count >= 1
+
+    # 3) If on-disk Search-Agent SFT dataset exists, verify 8,596 samples & 0 role="tool" turns
+    repo_sft = Path("data/search_agent/raw/search_agent_sft.jsonl")
+    if repo_sft.is_file():
+        lines = [ln for ln in repo_sft.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(lines) == 8596
+        tool_role_count = 0
+        tool_response_user_count = 0
+        regime_counts: dict[str, int] = {}
+        for ln in lines:
+            obj = json.loads(ln)
+            reg = obj.get("regime", "unknown")
+            regime_counts[reg] = regime_counts.get(reg, 0) + 1
+            for msg in obj.get("messages", []):
+                role = msg.get("role")
+                if role == "tool":
+                    tool_role_count += 1
+                if "<tool_response>" in str(msg.get("content", "")):
+                    assert role == "user"
+                    tool_response_user_count += 1
+        assert tool_role_count == 0
+        assert tool_response_user_count > 0
+
+        manifest_path = Path("data/search_agent/manifest.json")
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            assert manifest.get("total_sft_samples") == 8596
+            assert manifest.get("regime_counts") == regime_counts
+

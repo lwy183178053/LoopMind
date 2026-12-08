@@ -439,10 +439,38 @@ class DPODataset(Dataset):
         elif "context" in rec or "question" in rec or "prompt" in rec:
             if tokenizer is None:
                 raise ValueError("tokenizer is required when DPODataset receives raw text pairs")
-            if "context" in rec and isinstance(rec["context"], list):
-                ctx = rec["context"]
+            raw_msgs = (
+                rec["context"]
+                if isinstance(rec.get("context"), list)
+                else (rec["prompt"] if isinstance(rec.get("prompt"), list) else None)
+            )
+            ctx: List[Dict[str, str]] = []
+            if raw_msgs is not None:
+                for turn in raw_msgs:
+                    if not isinstance(turn, dict):
+                        continue
+                    raw_role = str(turn.get("role") or turn.get("from") or "user").strip().lower()
+                    content = str(
+                        turn.get("content")
+                        if turn.get("content") is not None
+                        else (turn.get("text") if turn.get("text") is not None else (turn.get("value") or ""))
+                    )
+                    if raw_role in ("tool", "observation"):
+                        role = "user"
+                        if "<tool_response>" not in content:
+                            content = f"<tool_response>\n{content}\n</tool_response>"
+                    elif raw_role in ("human", "prompter", "user"):
+                        role = "user"
+                    elif raw_role in ("gpt", "bot", "model", "assistant"):
+                        role = "assistant"
+                    elif raw_role in ("system", "developer"):
+                        role = "system"
+                    else:
+                        role = raw_role or "user"
+                    ctx.append({"role": role, "content": content})
+                if rec.get("system") and not any(m["role"] == "system" for m in ctx):
+                    ctx.insert(0, {"role": "system", "content": str(rec["system"])})
             else:
-                ctx = []
                 if rec.get("system"):
                     ctx.append({"role": "system", "content": str(rec["system"])})
                 prompt_text = str(rec.get("question") or rec.get("prompt") or "")

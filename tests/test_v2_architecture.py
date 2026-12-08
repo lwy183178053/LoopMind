@@ -343,3 +343,281 @@ def test_v2_64k_flash_causal_only_and_yarn_2x_128k() -> None:
     assert torch.isfinite(cos).all() and torch.isfinite(sin).all()
     expected_mscale = 0.1 * math.log(2.0) + 1.0
     assert (cos.pow(2) + sin.pow(2)).mean().item() == pytest.approx(expected_mscale ** 2, rel=1e-4)
+
+
+def test_colab_hub_train_ctl_stable_end_key_stability(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ast
+    import inspect
+    import sys
+    import types
+
+    scripts_dir = str(PROJECT_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import colab_hub_train_ctl as ctl
+
+    # 1) Direct unit check on module helpers
+    s1_dir = tmp_path / "checkpoints_v2_stage1b" / "stage1"
+    stable_dir = s1_dir / "stable_end"
+    final_dir = s1_dir / "final"
+    nostep_dir = s1_dir / "stable_end_nostep"
+    stable_dir.mkdir(parents=True)
+    final_dir.mkdir(parents=True)
+    nostep_dir.mkdir(parents=True)
+    (stable_dir / "trainer_state.json").write_text('{"global_step": 68670}', encoding="utf-8")
+    (final_dir / "trainer_state.json").write_text('{"global_step": 83920}', encoding="utf-8")
+
+    assert ctl.read_snapshot_global_step(stable_dir) == 68670
+    assert ctl.read_snapshot_global_step(final_dir) == 83920
+    assert ctl.read_snapshot_global_step(nostep_dir) is None
+
+    k_stable_a = ctl.build_snapshot_sync_key("checkpoints_v2_stage1b", "stable_end", snap_step=68670)
+    k_stable_b = ctl.build_snapshot_sync_key("checkpoints_v2_stage1b", "stable_end", snap_step=68670)
+    assert k_stable_a == "checkpoints_v2_stage1b/stage1/stable_end:step_68670"
+    assert k_stable_a == k_stable_b
+    assert ctl.build_snapshot_sync_key("checkpoints_v2_stage1b", "stable_end", snap_step=None) == "checkpoints_v2_stage1b/stage1/stable_end"
+
+    # 2) Extract embedded `hf_sync_helper` from `cmd_launch` and verify `latest_name` advancing
+    #    never mutates `stable_end`'s sync key or triggers redundant uploads.
+    tree = ast.parse(inspect.getsource(ctl.cmd_launch))
+    helper_src = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "hf_sync_helper":
+                    helper_src = ast.literal_eval(node.value)
+                    break
+        if helper_src is not None:
+            break
+    assert isinstance(helper_src, str) and "def push_latest_ckpt" in helper_src
+
+    uploaded_folders: list[tuple[str, str]] = []
+
+    class _FakeHfApi:
+        def __init__(self, token=None):
+            self.token = token
+
+        def upload_file(self, **kwargs):
+            return None
+
+        def upload_folder(self, **kwargs):
+            uploaded_folders.append((kwargs["path_in_repo"], kwargs["commit_message"]))
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.HfApi = _FakeHfApi
+    fake_hub.snapshot_download = lambda **kwargs: None
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setenv("HF_TOKEN", "hf_test_dummy")
+    monkeypatch.setenv("HF_CKPT_REPO", "dummy/repo")
+
+    ns: dict = {}
+    exec(compile(helper_src, "<hf_sync_helper>", "exec"), ns)
+    work_dir = tmp_path / "colab_work"
+    ns["WORK"] = work_dir
+    ns["STATE_PATH"] = work_dir / "logs_v2" / "hf_sync_state.json"
+
+    s1_work = work_dir / "checkpoints_v2_stage1b" / "stage1"
+    (s1_work / "stable_end").mkdir(parents=True)
+    (s1_work / "stable_end" / "trainer_state.json").write_text('{"global_step": 68670}', encoding="utf-8")
+
+    state = None
+    for step_name in ("step_070000", "step_072000", "step_074000"):
+        (s1_work / step_name).mkdir(parents=True, exist_ok=True)
+        (s1_work / "latest.json").write_text(f'{{"rel_path": "{step_name}"}}', encoding="utf-8")
+        state = ns["push_latest_ckpt"]("checkpoints_v2_stage1b", state=state)
+
+    assert state is not None
+    assert state["pushed_snapshots"] == ["checkpoints_v2_stage1b/stage1/stable_end:step_68670"]
+    stable_uploads = [p for p, _ in uploaded_folders if p.endswith("/stable_end")]
+    assert len(stable_uploads) == 1
+    assert len([p for p, _ in uploaded_folders if "step_07" in p]) == 3
+
+
+def test_generate_restores_training_mode_on_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _tiny_v2_config()
+    model = MyLLMLoopMoE(cfg)
+    prompt = torch.randint(8, cfg.vocab_size, (1, 4))
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("injected generation error")
+
+    monkeypatch.setattr(model, "forward_inference", _boom)
+
+    model.train()
+    assert model.training is True
+    with pytest.raises(RuntimeError, match="injected generation error"):
+        model.generate(prompt, max_new_tokens=3)
+    assert model.training is True
+
+    model.eval()
+    assert model.training is False
+    with pytest.raises(RuntimeError, match="injected generation error"):
+        model.generate(prompt, max_new_tokens=3)
+    assert model.training is False
+
+
+def test_sft_dpo_flash_causal_only_guard_and_v1_4k_yarn_config(tmp_path: Path) -> None:
+    from safetensors.torch import save_model
+    from torch.utils.data import Dataset
+
+    from myllm.config import AppConfig, DataConfig, ServeConfig, TrainConfig
+    from myllm.train import DPOTrainer, SFTTrainer, unwrap_model
+    from myllm.train.dpo import _guard_flash_causal_only as dpo_guard
+    from myllm.train.sft import _guard_flash_causal_only as sft_guard
+
+    # 1) Verify V1 4K YaRN config & V2 Stage 1C 64K flag
+    cfg_4k = load_config(PROJECT_ROOT / "configs" / "loopmind_325m_cloud_4k.yaml")
+    assert cfg_4k.model.max_seq_len == 4096
+    assert cfg_4k.model.rope_theta == pytest.approx(200000.0)
+    assert cfg_4k.model.yarn_original_max_position_embeddings == 4096
+    assert cfg_4k.model.yarn_factor == pytest.approx(1.0)
+    assert cfg_4k.model.use_flash_causal_only is False
+
+    cfg_1c = load_config(PROJECT_ROOT / "configs" / "loopmind_2b_v2_stage1c_64k.yaml")
+    assert cfg_1c.model.use_flash_causal_only is True
+
+    # 2) Direct guard helper checks
+    for guard_fn in (sft_guard, dpo_guard):
+        mcfg = _tiny_v2_config(use_flash_causal_only=True)
+        m = MyLLMLoopMoE(copy.deepcopy(mcfg))
+        with pytest.warns(UserWarning, match="use_flash_causal_only"):
+            guard_fn(mcfg, m)
+        assert mcfg.use_flash_causal_only is False
+        assert m.config.use_flash_causal_only is False
+
+    # 3) Full SFTTrainer & DPOTrainer init on CPU with use_flash_causal_only=True inherited
+    tiny_mcfg = _tiny_v2_config(use_flash_causal_only=True)
+    base_dir = tmp_path / "stage1_base"
+    base_dir.mkdir(parents=True)
+    base_model = MyLLMLoopMoE(tiny_mcfg)
+    save_model(base_model, str(base_dir / "model.safetensors"))
+
+    class _DummySFT(Dataset):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int):
+            x = torch.randint(8, tiny_mcfg.vocab_size, (8,))
+            return {"input_ids": x, "labels": x.clone(), "doc_ids": torch.zeros_like(x), "attention_mask": torch.ones_like(x)}
+
+    class _DummyDPO(Dataset):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int):
+            x = torch.randint(8, tiny_mcfg.vocab_size, (8,))
+            return {
+                "chosen_input_ids": x,
+                "chosen_labels": x.clone(),
+                "chosen_attention_mask": torch.ones_like(x),
+                "rejected_input_ids": x,
+                "rejected_labels": x.clone(),
+                "rejected_attention_mask": torch.ones_like(x),
+            }
+
+    app_cfg = AppConfig(
+        model=tiny_mcfg,
+        data=DataConfig(processed_dir=str(tmp_path / "proc"), sft_max_seq_len=16, dpo_max_seq_len=16),
+        train=TrainConfig(
+            device="cpu",
+            dtype="float32",
+            checkpoints_dir=str(tmp_path / "ckpts"),
+            logs_dir=str(tmp_path / "logs"),
+            lora_r=4,
+            lora_alpha=8,
+            lora_dropout=0.0,
+        ),
+        serve=ServeConfig(),
+    )
+
+    with pytest.warns(UserWarning, match="use_flash_causal_only"):
+        sft_trainer = SFTTrainer(
+            copy.deepcopy(app_cfg),
+            base_checkpoint=str(base_dir),
+            train_dataset=_DummySFT(),
+            val_dataset=_DummySFT(),
+        )
+    assert sft_trainer.mcfg.use_flash_causal_only is False
+    assert unwrap_model(sft_trainer.model).config.use_flash_causal_only is False
+
+    # Save a Stage 2 checkpoint and verify DPOTrainer also disables inherited use_flash_causal_only=True
+    s2_dir = sft_trainer.ckpt_mgr.save_checkpoint(
+        model=sft_trainer.model,
+        optimizer=sft_trainer.optimizer,
+        scheduler=sft_trainer.scheduler,
+        global_step=1,
+        epoch=0,
+        dataset_cursor=0,
+        config=sft_trainer.config,
+        is_final=True,
+    )
+    with pytest.warns(UserWarning, match="use_flash_causal_only"):
+        dpo_trainer = DPOTrainer(
+            copy.deepcopy(app_cfg),
+            stage1_checkpoint=str(base_dir),
+            stage2_checkpoint=str(s2_dir),
+            train_dataset=_DummyDPO(),
+            val_dataset=_DummyDPO(),
+        )
+    assert dpo_trainer.mcfg.use_flash_causal_only is False
+    assert unwrap_model(dpo_trainer.model).config.use_flash_causal_only is False
+
+
+def test_doc_links_removed_stale_docs_and_meta_param_counts() -> None:
+    import re
+
+    # 1) Removed stale docs must not exist
+    for stale_rel in (
+        "doc/PROJECT_MAP.md",
+        "doc/loopmind_v2_2b_plan.md",
+        "doc/ROOT_CAUSE_STAGE1_CONTINUATION.md",
+    ):
+        assert not (PROJECT_ROOT / stale_rel).exists(), f"Stale doc should remain deleted: {stale_rel}"
+
+    # 2) All local markdown links in the 4 consolidated docs must resolve to existing files
+    active_docs = (
+        PROJECT_ROOT / "README.md",
+        PROJECT_ROOT / "scripts" / "README.md",
+        PROJECT_ROOT / "doc" / "V2_LOCAL_PREP_WORKFLOW.md",
+        PROJECT_ROOT / "doc" / "research_plan_and_ablations.md",
+    )
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    for doc_path in active_docs:
+        assert doc_path.is_file(), f"Missing doc: {doc_path}"
+        in_fence = False
+        for line in doc_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for match in link_re.finditer(line):
+                target = match.group(1).strip().split()[0]
+                if target.startswith(("http://", "https://", "mailto:", "#")):
+                    continue
+                target_path_str = target.split("#", 1)[0]
+                if not target_path_str:
+                    continue
+                resolved = (doc_path.parent / target_path_str).resolve()
+                assert resolved.exists(), f"Broken link {target!r} in {doc_path}"
+
+    # 3) Exact meta-device deduplicated param counts for V0/V1 (324,447,543) and V2 (2,622,304,833)
+    expected_counts = {
+        "configs/default.yaml": 324_447_543,
+        "configs/loopmind_325m_cloud_4k.yaml": 324_447_543,
+        "configs/loopmind_2b_v2_stage1a.yaml": 2_622_304_833,
+        "configs/loopmind_2b_v2_stage1b.yaml": 2_622_304_833,
+        "configs/loopmind_2b_v2_stage1c_64k.yaml": 2_622_304_833,
+    }
+    for rel_cfg, expected_params in expected_counts.items():
+        cfg = load_config(PROJECT_ROOT / rel_cfg)
+        with torch.device("meta"):
+            model = MyLLMLoopMoE(cfg.model)
+        seen: set[int] = set()
+        total = 0
+        for _, p in model.named_parameters():
+            if id(p) not in seen:
+                seen.add(id(p))
+                total += p.numel()
+        assert total == expected_params, f"{rel_cfg}: expected {expected_params:,}, got {total:,}"

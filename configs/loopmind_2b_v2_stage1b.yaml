@@ -2,7 +2,7 @@
 # Resumes directly from Stage 1A checkpoint (`--resume checkpoints_v2_stage1a/stage1/step_... --reset-cursor`)
 # with `active_loops: null` (unlocks all 3 loops: 18 / 28 / 38 effective layers, zero-step smooth gate opening).
 # Steps 38,150 -> 49,600: Phase A-Loop (uniform anchor + aux exit); Steps 49,600 -> 68,670: Phase B-MGAH!
-# Saves `stable_end` snapshot at step 68,670 (~18.0B tokens) ready for Stage 1C 32K/64K decay.
+# Saves `stable_end` snapshot at step 68,670 (~18.0B tokens) ready for Stage 1C 64K decay.
 
 model:
   model_name: LoopMind-2.6B-v2
