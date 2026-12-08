@@ -1,7 +1,7 @@
 # LoopMind v2（灵环 2B）架构规格与单卡 A100 训练规划
 
 > **定位**：基于 LoopMind-325M 全流程验证经验与最新 Loop Transformer（如 GLM-5.4、Ouro）工程教训升级的下一代主力端侧/本地大模型。  
-> **目标硬件**：单张免费 NVIDIA A100（80GB 优先；兼容 40GB）完成预训练与长上下文退火 + 本地 RTX 5070（12 GB）全速推理与 LoRA 后训练。  
+> **目标硬件**：单张免费 NVIDIA A100（80GB 优先；兼容 40GB）或 **G4 Blackwell（96 GB，约 9~11 天吃满 20B）** 完成预训练与长上下文退火 + 本地 RTX 5070（12 GB）全速推理与 LoRA 后训练。  
 > **选定方案**：方案 A — **`d_model = 2048`，`4 : 10 : 4 × 3 轮`，细粒度 MoE `1 共享 + 24 路由 (Top-4)` + DeepSeek 21% 配比 Engram (`524K × 384`)**（总参 **`2.55B`** / 单字唯一激活 **`0.88B`**）。
 
 ---
@@ -111,6 +111,15 @@
 ### 4.2 滚动分桶喂料器（Rolling Shard Pipeline）
 - 按 `2B tokens / 桶` 切片（每桶 `tokens.bin` 仅 `4 GB`，优化边界索引后总计 `~4.2 GB/桶`）。
 - 若 A100 磁盘 `< 150 GB`：后台 CPU 边下载清洗下一桶 → GPU 吃完当前桶立刻自动清理旧桶 → `--reset-cursor` 无缝衔接下一桶；**50 GB 硬盘即可吃满 25B~50B tokens，GPU 零空等**。
+
+### 4.3 特色品味与人格数据包（`data/specialty/`，已在本机整理落盘，词表无关可直接复用）
+为避免模型陷入千篇一律的“AI 味前端模板”和“AI 客服官腔”，单独构建了词表无关的特色后训练库（脚本见 [prepare_specialty_data.py](file:///e:/AllProject/python项目/MyLLM/scripts/prepare_specialty_data.py)、种子库见 [specialty_seeds.py](file:///e:/AllProject/python项目/MyLLM/src/myllm/data/specialty_seeds.py)）：
+1. **高审美前端 UI 与设计思考包（Juice-1 反 AI Slop 思路，`data/specialty/raw/design_ui_sft.jsonl`）**：
+   - `2,535` 条精选生产级 Tailwind / HTML / CSS / React 与 `<think>` 设计思考链（源自 `UIGEN-T1.1-TAILWIND`、`html-css-js-cot`、`frontend-html-tailwind-js`、`CCORE-Web-Designs` + 自编中英文杂志感/瑞士平面风反 AI 味种子），配套正反审美 DPO 对比对。
+2. **幽默脑洞 / 《S.H.I.T.》构石风格 / 去官腔中文精华包（`data/specialty/raw/humor_quirky_sft.jsonl`）**：
+   - `12,062` 条干净高网感样本（源自哈工大 `ruozhiba_gpt4`、`COIG-CQIA` 知乎 9~10 分高赞/弱智吧/豆瓣影书评/去广告小红书/十万个为什么、`CFunSet` 幽默段子与笑点解析 + 自编《S.H.I.T.》严谨格式荒诞论文、搞笑诺贝尔真实科普、机智去官腔及严肃医疗事实防线种子），**严格情境触发、绝不污染预训练事实准确性**。
+3. **API 特色数据合成引擎（[synthesize_specialty_data.py](file:///e:/AllProject/python项目/MyLLM/scripts/synthesize_specialty_data.py)）**：
+   - 可直接对接任何 OpenAI 兼容接口（含朋友的免费 `Colab LLM Hub`），24/7 持续扩充中文 Juice 审美页、《S.H.I.T.》构石论文与去官腔幽默 DPO 偏好对。
 
 ---
 
