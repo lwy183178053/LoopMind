@@ -60,14 +60,18 @@ class MiniEngram(nn.Module):
         torch.Tensor,
     ]:
         device = input_ids.device
-        t_0 = input_ids.to(torch.int64)
+        t_0 = input_ids if input_ids.dtype == torch.int64 else input_ids.to(torch.int64)
 
         if prev_tokens is not None:
-            prev = prev_tokens.to(device=device, dtype=torch.int64)
+            prev = (
+                prev_tokens
+                if (prev_tokens.device == device and prev_tokens.dtype == torch.int64)
+                else prev_tokens.to(device=device, dtype=torch.int64)
+            )
             if prev.shape[1] < 2:
                 pad_cols = 2 - prev.shape[1]
                 prev = F.pad(prev, (pad_cols, 0), value=-1)
-            else:
+            elif prev.shape[1] > 2:
                 prev = prev[:, -2:]
             t_ext = torch.cat((prev, t_0), dim=1)
         else:
@@ -129,24 +133,35 @@ class MiniEngram(nn.Module):
         e_3g = 0.5 * (self.table_3g(idx_3a) + self.table_3g(idx_3b))
         e_2g = e_2g * valid_m1.unsqueeze(-1).to(e_2g.dtype)
         e_3g = e_3g * valid_m2.unsqueeze(-1).to(e_3g.dtype)
-        e = torch.cat((e_2g, e_3g), dim=-1).to(h.dtype)
+        e = torch.cat((e_2g, e_3g), dim=-1)
+        if e.dtype != h.dtype:
+            e = e.to(h.dtype)
 
         k_e = self.W_k(e)
         v_e = self.W_v(e)
 
-        h_norm = self.norm_h(h).float()
-        k_norm = self.norm_k(k_e).float()
+        h_norm = self.norm_h(h)
+        k_norm = self.norm_k(k_e)
+        if h_norm.dtype != torch.float32:
+            h_norm = h_norm.float()
+        if k_norm.dtype != torch.float32:
+            k_norm = k_norm.float()
         gate_logits = (h_norm * k_norm).sum(dim=-1, keepdim=True) / math.sqrt(self.d_model)
-        alpha = torch.sigmoid(gate_logits).to(h.dtype)
+        alpha = torch.sigmoid(gate_logits)
+        if alpha.dtype != h.dtype:
+            alpha = alpha.to(h.dtype)
 
         u_e = alpha * v_e
         u_norm = self.norm_u(u_e)
 
         pad_len = self.kernel_size - 1
         if conv_state is None:
-            u_cat = F.pad(u_norm, (0, 0, pad_len, 0))
+            u_cat = F.pad(u_norm, (0, 0, pad_len, 0)) if pad_len > 0 else u_norm
+        elif pad_len == 0:
+            u_cat = u_norm
         else:
-            u_cat = torch.cat((conv_state.to(u_norm.dtype), u_norm), dim=1)
+            cs = conv_state if conv_state.dtype == u_norm.dtype else conv_state.to(u_norm.dtype)
+            u_cat = torch.cat((cs, u_norm), dim=1)
 
         if doc_ids is None:
             conv_out = self.conv(u_cat.transpose(1, 2)).transpose(1, 2)
@@ -188,18 +203,30 @@ class MiniEngram(nn.Module):
             return out
 
         with torch.no_grad():
-            cur_toks = input_ids.to(torch.int64)
+            cur_toks = input_ids if input_ids.dtype == torch.int64 else input_ids.to(torch.int64)
             if prev_tokens is not None:
-                all_toks = torch.cat(
-                    (prev_tokens.to(device=input_ids.device, dtype=torch.int64), cur_toks), dim=1
+                prev_ok = (
+                    prev_tokens
+                    if (prev_tokens.device == input_ids.device and prev_tokens.dtype == torch.int64)
+                    else prev_tokens.to(device=input_ids.device, dtype=torch.int64)
                 )
+                if seq_len == 1 and prev_ok.shape[1] == 2:
+                    new_prev_tokens = torch.cat((prev_ok[:, 1:2], cur_toks), dim=1)
+                else:
+                    all_toks = torch.cat((prev_ok, cur_toks), dim=1)
+                    if all_toks.shape[1] < 2:
+                        new_prev_tokens = F.pad(all_toks, (2 - all_toks.shape[1], 0), value=-1)
+                    else:
+                        new_prev_tokens = all_toks[:, -2:]
             else:
-                all_toks = cur_toks
-            if all_toks.shape[1] < 2:
-                new_prev_tokens = F.pad(all_toks, (2 - all_toks.shape[1], 0), value=-1)
+                if cur_toks.shape[1] < 2:
+                    new_prev_tokens = F.pad(cur_toks, (2 - cur_toks.shape[1], 0), value=-1)
+                else:
+                    new_prev_tokens = cur_toks[:, -2:]
+            if pad_len > 0:
+                new_conv_state = u_cat[:, -pad_len:, :].detach()
             else:
-                new_prev_tokens = all_toks[:, -2:]
-            new_conv_state = u_cat[:, -pad_len:, :].detach()
+                new_conv_state = u_norm[:, :0, :].detach()
 
         if return_signals:
             assert signals is not None

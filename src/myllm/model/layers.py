@@ -103,6 +103,8 @@ class RotaryEmbedding(nn.Module):
         cached_len = max(self.max_position_embeddings, int(self.max_seq_len_cached))
         ret = super()._apply(fn, recurse=recurse)
         dev = self.inv_freq.device
+        if dev.type == "meta":
+            return ret
         if (
             self.inv_freq.dtype != torch.float32
             or self.cos_cached.dtype != torch.float32
@@ -112,6 +114,15 @@ class RotaryEmbedding(nn.Module):
             self.max_seq_len_cached = 0
             self._build_cache(cached_len, device=dev)
         return ret
+
+    def reset_cache(self, device: torch.device) -> None:
+        """Reset and materialize FP32 inv_freq and cos/sin caches on `device` (e.g., after `to_empty()`)."""
+        dev = torch.device(device)
+        self.max_seq_len_cached = 0
+        self.inv_freq = self._compute_inv_freq(device=dev)
+        self.cos_cached = torch.empty(0, self.dim, device=dev, dtype=torch.float32)
+        self.sin_cached = torch.empty(0, self.dim, device=dev, dtype=torch.float32)
+        self._build_cache(self.max_position_embeddings, device=dev)
 
     def _build_cache(self, seq_len: int, device: torch.device) -> None:
         if seq_len <= self.max_seq_len_cached and self.cos_cached.device == device:
@@ -169,13 +180,13 @@ def apply_rotary_pos_emb(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    cos_q = cos.to(q.dtype)
-    sin_q = sin.to(q.dtype)
+    cos_q = cos if cos.dtype == q.dtype else cos.to(q.dtype)
+    sin_q = sin if sin.dtype == q.dtype else sin.to(q.dtype)
     q_embed = (q * cos_q) + (rotate_half(q) * sin_q)
     if k is None:
         return q_embed, None
-    cos_k = cos.to(k.dtype)
-    sin_k = sin.to(k.dtype)
+    cos_k = cos if cos.dtype == k.dtype else cos.to(k.dtype)
+    sin_k = sin if sin.dtype == k.dtype else sin.to(k.dtype)
     k_embed = (k * cos_k) + (rotate_half(k) * sin_k)
     return q_embed, k_embed
 
@@ -214,6 +225,8 @@ class DenseBlock(nn.Module):
         kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         past_len: int = 0,
         use_cache: bool = False,
+        static_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        kv_write_pos: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         attn_out, new_kv = self.attn(
             self.attn_norm(x),
@@ -223,6 +236,8 @@ class DenseBlock(nn.Module):
             kv_cache=kv_cache,
             past_len=past_len,
             use_cache=use_cache,
+            static_kv=static_kv,
+            kv_write_pos=kv_write_pos,
         )
         x = x + attn_out
         x = x + self.ffn(self.ffn_norm(x))

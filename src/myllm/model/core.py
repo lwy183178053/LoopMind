@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import struct
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -53,10 +55,12 @@ class ExitGate(nn.Module):
         logits = self.exit_proj(self.exit_norm(x)).float()
         if mem_features is not None and 0 <= loop_idx < self.n_exit_decisions:
             w_r = self.exit_mem_proj.weight[loop_idx]
-            mem_bias = F.linear(
-                mem_features.to(device=x.device, dtype=w_r.dtype),
-                w_r.unsqueeze(0),
-            ).float()
+            mf = (
+                mem_features
+                if (mem_features.device == x.device and mem_features.dtype == w_r.dtype)
+                else mem_features.to(device=x.device, dtype=w_r.dtype)
+            )
+            mem_bias = F.linear(mf, w_r.unsqueeze(0)).float()
             logits = logits + mem_bias
         return torch.sigmoid(logits)
 
@@ -435,10 +439,13 @@ class RecurrentCore(nn.Module):
         use_cache: bool,
         use_reuse_mode: bool,
         active_batch_idx: Optional[torch.Tensor] = None,
+        static_core_kv: Optional[Sequence[Tuple[torch.Tensor, torch.Tensor]]] = None,
+        kv_write_pos: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         ctrl_r = r if self.config.loop_independent_norm else 0
         for l_idx, block in enumerate(self.layers):
             past_kv_l = kv_cache[l_idx] if kv_cache is not None else None
+            static_kv_l = static_core_kv[l_idx] if static_core_kv is not None else None
             if use_reuse_mode:
                 if r == 0:
                     u, kv_out = block.attn(
@@ -446,17 +453,23 @@ class RecurrentCore(nn.Module):
                         cos=cos,
                         sin=sin,
                         attn_mask=attn_mask,
-                        kv_cache=past_kv_l,
+                        kv_cache=None if static_kv_l is not None else past_kv_l,
                         past_len=past_len,
                         use_cache=True,
+                        static_kv=static_kv_l,
+                        kv_write_pos=kv_write_pos,
                     )
-                    new_core_kv[l_idx] = kv_out
+                    if kv_write_pos is None:
+                        new_core_kv[l_idx] = kv_out
                 else:
-                    rk_full, rv_full = new_core_kv[l_idx]
-                    if active_batch_idx is not None:
-                        reuse_kv = (rk_full[active_batch_idx], rv_full[active_batch_idx])
+                    if kv_write_pos is not None and static_kv_l is not None:
+                        reuse_kv = static_kv_l
                     else:
-                        reuse_kv = (rk_full, rv_full)
+                        rk_full, rv_full = new_core_kv[l_idx]
+                        if active_batch_idx is not None:
+                            reuse_kv = (rk_full[active_batch_idx], rv_full[active_batch_idx])
+                        else:
+                            reuse_kv = (rk_full, rv_full)
                     u, _ = block.attn(
                         self.pre_attn_norms[ctrl_r][l_idx](x),
                         cos=cos,
@@ -472,11 +485,13 @@ class RecurrentCore(nn.Module):
                     cos=cos,
                     sin=sin,
                     attn_mask=attn_mask,
-                    kv_cache=past_kv_l,
+                    kv_cache=None if static_kv_l is not None else past_kv_l,
                     past_len=past_len,
                     use_cache=use_cache,
+                    static_kv=static_kv_l,
+                    kv_write_pos=kv_write_pos,
                 )
-                if use_cache:
+                if use_cache and kv_write_pos is None:
                     new_core_kv[l_idx] = kv_out
 
             u_post = self.post_attn_norms[ctrl_r][l_idx](u)
@@ -488,7 +503,7 @@ class RecurrentCore(nn.Module):
 
             moe_in = self.pre_moe_norms[ctrl_r][l_idx](x)
             if block.use_moe:
-                m, _ = block.moe(moe_in, loop_idx=r)
+                m, _ = block.moe(moe_in, loop_idx=r, return_stats=False)
             else:
                 m = block.ffn(moe_in)
             m_post = self.post_moe_norms[ctrl_r][l_idx](m)
@@ -510,6 +525,7 @@ class RecurrentCore(nn.Module):
         early_exit_threshold: float = 0.8,
         use_cache: bool = True,
         mem_features: Optional[torch.Tensor] = None,
+        static_core_kv: Optional[Sequence[Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> Tuple[
         torch.Tensor,
         List[Optional[Tuple[torch.Tensor, torch.Tensor]]],
@@ -527,17 +543,81 @@ class RecurrentCore(nn.Module):
         history: List[torch.Tensor] = [h_prelude]
 
         eff_loops = self.effective_n_loops
+        new_core_kv: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = [
+            None for _ in range(self.n_core_layers)
+        ]
+        use_reuse_mode = self.config.loop_kv_mode == "reuse_loop0"
+
+        if bsz == 1 and seq_len == 1:
+            surv = torch.ones((1, 1, 1), dtype=torch.float32, device=device)
+            cum_p = torch.zeros((1, 1, 1), dtype=torch.float32, device=device)
+            exit_step_val = eff_loops
+            exit_state = h_prelude
+            thr_f32 = (
+                struct.unpack("f", struct.pack("f", float(early_exit_threshold)))[0]
+                if (math.isfinite(early_exit_threshold) and abs(early_exit_threshold) <= 3.4e38)
+                else float(early_exit_threshold)
+            )
+            for r in range(eff_loops):
+                if r >= 1:
+                    if self.config.residual_mode == "attnres":
+                        x = self.attnres_aggregate(history, self.depth_queries[r - 1])
+                    else:
+                        x = history[-1]
+                else:
+                    x = history[0]
+
+                x = self._run_inference_core_layers(
+                    x,
+                    r=r,
+                    cos=cos,
+                    sin=sin,
+                    attn_mask=attn_mask,
+                    kv_cache=kv_cache,
+                    new_core_kv=new_core_kv,
+                    past_len=past_len,
+                    use_cache=use_cache,
+                    use_reuse_mode=use_reuse_mode,
+                    static_core_kv=static_core_kv,
+                )
+                history.append(x)
+
+                if r == eff_loops - 1:
+                    exit_step_val = eff_loops
+                    if self.config.residual_mode == "attnres":
+                        exit_state = self.attnres_aggregate(
+                            history, self.depth_queries[self.n_loops - 1 + r]
+                        )
+                    else:
+                        exit_state = x
+                    break
+
+                if self.config.use_early_exit:
+                    lambda_r = self.exit_gate(x, mem_features=mem_features, loop_idx=r)
+                    p_r = surv * lambda_r
+                    surv = (surv - p_r).clamp_min(0.0)
+                    cum_p = cum_p + p_r
+                    if float(cum_p[0, 0, 0].item()) >= thr_f32:
+                        exit_step_val = r + 1
+                        if self.config.residual_mode == "attnres":
+                            exit_state = self.attnres_aggregate(
+                                history, self.depth_queries[self.n_loops - 1 + r]
+                            )
+                        else:
+                            exit_state = x
+                        break
+
+            exit_steps = torch.full((1, 1), exit_step_val, dtype=torch.long, device=device)
+            if not use_cache:
+                new_core_kv = [None for _ in range(self.n_core_layers)]
+            return exit_state, new_core_kv, exit_steps
+
         exited = torch.zeros((bsz, seq_len), dtype=torch.bool, device=device)
         exit_state = torch.zeros_like(h_prelude)
         exit_steps = torch.full((bsz, seq_len), eff_loops, dtype=torch.long, device=device)
 
         surv = torch.ones((bsz, seq_len, 1), dtype=torch.float32, device=device)
         cum_p = torch.zeros((bsz, seq_len, 1), dtype=torch.float32, device=device)
-
-        new_core_kv: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = [
-            None for _ in range(self.n_core_layers)
-        ]
-        use_reuse_mode = self.config.loop_kv_mode == "reuse_loop0"
 
         for r in range(eff_loops):
             # Only compact prefill with 4D masked SDPA once >= 25% of tokens have exited
@@ -701,6 +781,7 @@ class RecurrentCore(nn.Module):
                     past_len=past_len,
                     use_cache=use_cache,
                     use_reuse_mode=use_reuse_mode,
+                    static_core_kv=static_core_kv,
                 )
                 history.append(x)
 

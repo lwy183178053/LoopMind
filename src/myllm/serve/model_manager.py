@@ -37,12 +37,12 @@ def _ensure_fp32_moe_biases(model: Any) -> None:
 
     base = _unwrap_model(model)
     for mod in base.modules():
-        if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
-            if mod.load_bias.dtype != torch.float32:
-                mod.load_bias = mod.load_bias.float()
-    for buf_name in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
-        buf = getattr(base, buf_name, None)
-        if isinstance(buf, torch.Tensor) and buf.dtype != torch.float32:
+        for attr in ("load_bias", "_accum_counts", "_accum_tokens"):
+            val = getattr(mod, attr, None)
+            if isinstance(val, torch.Tensor) and val.dtype != torch.float32:
+                setattr(mod, attr, val.float())
+    for buf_name, buf in list(base.named_buffers(recurse=False)):
+        if buf_name.startswith(("mgah_", "_mgah_")) and buf.dtype != torch.float32:
             setattr(base, buf_name, buf.float())
 
 REASONING_EFFORT_THRESHOLDS: Dict[str, float] = {
@@ -270,6 +270,126 @@ def _resolve_existing_path(
                     if cand.exists():
                         return cand
     return p
+
+
+class _IncrementalVisibleDecoder:
+    """
+    O(1)-amortized incremental visible-text decoder for ByteLevel BPE tokenizers.
+
+    Maintains a bounded active token tail (`vis_ids[tail_tok_start:]`) so multi-byte UTF-8
+    characters split across tokens resolve cleanly without re-decoding the full prefix,
+    while holding back both trailing `\\ufffd` replacement characters and `max_stop_len - 1`
+    resolved characters for exact stop-sequence matching across token/UTF-8 boundaries.
+    """
+
+    def __init__(self, tokenizer: Any, stop_seqs: Sequence[str]) -> None:
+        self.tokenizer = tokenizer
+        self.strip_ids = {
+            tokenizer.pad_token_id,
+            tokenizer.bos_token_id,
+            tokenizer.eos_token_id,
+            tokenizer.im_start_token_id,
+            tokenizer.im_end_token_id,
+        }
+        self.stop_seqs = list(stop_seqs)
+        self.max_stop_len = max((len(s) for s in self.stop_seqs), default=0)
+        self.holdback_chars = max(0, self.max_stop_len - 1)
+
+        self.vis_ids: List[int] = []
+        self.emitted_chunks: List[str] = []
+        self.unemitted_committed: str = ""
+        self.tail_tok_start: int = 0
+        self.tail_text: str = ""
+        self.tail_char_offset: int = 0
+        self.hit_stop_str: bool = False
+
+    def _window_text(self) -> str:
+        return self.unemitted_committed + self.tail_text[self.tail_char_offset :]
+
+    def _advance_commit_window(self) -> None:
+        if len(self.vis_ids) - self.tail_tok_start < 8:
+            return
+        split = len(self.vis_ids) - 4
+        pref = self.tokenizer.decode(
+            self.vis_ids[self.tail_tok_start : split], skip_special_tokens=False
+        )
+        can_split = not pref.endswith("\ufffd")
+        new_tail: Optional[str] = None
+        if not can_split:
+            new_tail = self.tokenizer.decode(
+                self.vis_ids[split:], skip_special_tokens=False
+            )
+            can_split = (pref + new_tail) == self.tail_text
+        if not can_split:
+            return
+        if new_tail is None:
+            new_tail = self.tokenizer.decode(
+                self.vis_ids[split:], skip_special_tokens=False
+            )
+        if self.tail_char_offset <= len(pref):
+            self.unemitted_committed += pref[self.tail_char_offset :]
+            self.tail_char_offset = 0
+        else:
+            self.tail_char_offset -= len(pref)
+        self.tail_tok_start = split
+        self.tail_text = new_tail
+
+    def step(self, tid: int) -> Tuple[Optional[str], bool]:
+        """Feed one generated token ID; returns `(emitted_delta_or_none, hit_stop)`."""
+        if tid not in self.strip_ids:
+            self.vis_ids.append(tid)
+            self.tail_text = self.tokenizer.decode(
+                self.vis_ids[self.tail_tok_start :], skip_special_tokens=False
+            )
+            self._advance_commit_window()
+
+        window_text = self._window_text()
+        if self.stop_seqs and window_text:
+            stop_pos = -1
+            for s in self.stop_seqs:
+                pos = window_text.find(s)
+                if pos != -1 and (stop_pos == -1 or pos < stop_pos):
+                    stop_pos = pos
+            if stop_pos != -1:
+                self.hit_stop_str = True
+                chunk = window_text[:stop_pos]
+                if chunk:
+                    self.emitted_chunks.append(chunk)
+                self.unemitted_committed = ""
+                self.tail_tok_start = len(self.vis_ids)
+                self.tail_text = ""
+                self.tail_char_offset = 0
+                return (chunk if chunk else None), True
+
+        clean_end = len(window_text)
+        while clean_end > 0 and window_text[clean_end - 1] == "\ufffd":
+            clean_end -= 1
+        safe_count = max(0, clean_end - self.holdback_chars)
+        if safe_count <= 0:
+            return None, False
+
+        chunk = window_text[:safe_count]
+        self.emitted_chunks.append(chunk)
+        if safe_count <= len(self.unemitted_committed):
+            self.unemitted_committed = self.unemitted_committed[safe_count:]
+        else:
+            self.tail_char_offset += safe_count - len(self.unemitted_committed)
+            self.unemitted_committed = ""
+        return chunk, False
+
+    def flush(self) -> Optional[str]:
+        rem = self._window_text()
+        if not rem:
+            return None
+        self.emitted_chunks.append(rem)
+        self.unemitted_committed = ""
+        self.tail_tok_start = len(self.vis_ids)
+        self.tail_text = ""
+        self.tail_char_offset = 0
+        return rem
+
+    def full_text(self) -> str:
+        return "".join(self.emitted_chunks) + self._window_text()
 
 
 class ModelManager:
@@ -591,6 +711,111 @@ class ModelManager:
                         p_tensor.data.copy_(v.to(dtype=p_tensor.dtype, device=p_tensor.device))
                         break
 
+    @staticmethod
+    def _plan_fast_lora_merge(
+        model: torch.nn.Module,
+        model_cfg: ModelConfig,
+        adapter_dir: Path,
+    ) -> Optional[Tuple[Dict[str, Tuple[str, str]], float]]:
+        """
+        Validate strict guardrails for merging a standard LoRA adapter directly into base
+        weights per-tensor during streaming load (skipping `PeftModel` & `import peft`).
+        Returns `(weight_key -> (lora_A_key, lora_B_key), scale)` or `None` to fall back.
+        """
+        import torch
+        from safetensors import safe_open
+
+        cfg_path = adapter_dir / "adapter_config.json"
+        weights_path = adapter_dir / "adapter_model.safetensors"
+        if not cfg_path.is_file() or not weights_path.is_file():
+            return None
+
+        cfg = _read_json(cfg_path)
+        if not isinstance(cfg, dict):
+            return None
+        if cfg.get("peft_type") != "LORA":
+            return None
+        if (
+            bool(cfg.get("use_dora", False))
+            or bool(cfg.get("use_rslora", False))
+            or bool(cfg.get("fan_in_fan_out", False))
+            or bool(cfg.get("lora_bias", False))
+            or bool(cfg.get("use_qalora", False))
+        ):
+            return None
+        if cfg.get("bias", "none") != "none":
+            return None
+        if (
+            cfg.get("modules_to_save")
+            or cfg.get("rank_pattern")
+            or cfg.get("alpha_pattern")
+            or cfg.get("target_parameters")
+            or cfg.get("trainable_token_indices")
+        ):
+            return None
+
+        r = cfg.get("r")
+        alpha = cfg.get("lora_alpha")
+        if (
+            not isinstance(r, (int, float))
+            or isinstance(r, bool)
+            or r <= 0
+            or not isinstance(alpha, (int, float))
+            or isinstance(alpha, bool)
+        ):
+            return None
+        r_int = int(r)
+        if float(r) != float(r_int):
+            return None
+        scale = float(alpha) / float(r_int)
+
+        modules = dict(model.named_modules())
+        tok_emb_weight = getattr(getattr(model, "tok_embeddings", None), "weight", None)
+        tied = bool(getattr(model_cfg, "tie_word_embeddings", False))
+
+        by_module: Dict[str, Dict[str, str]] = {}
+        try:
+            with safe_open(str(weights_path), framework="pt", device="cpu") as f_adp:
+                for key in f_adp.keys():
+                    if key.endswith(".lora_A.weight"):
+                        kind = "A"
+                        raw_prefix = key[: -len(".lora_A.weight")]
+                    elif key.endswith(".lora_B.weight"):
+                        kind = "B"
+                        raw_prefix = key[: -len(".lora_B.weight")]
+                    else:
+                        return None
+
+                    mod_name = raw_prefix.removeprefix("base_model.model.")
+                    mod = modules.get(mod_name)
+                    if not isinstance(mod, torch.nn.Linear):
+                        return None
+                    if tok_emb_weight is not None and mod.weight is tok_emb_weight:
+                        return None
+                    if tied and mod_name == "lm_head":
+                        return None
+
+                    shape = tuple(f_adp.get_slice(key).get_shape())
+                    expected_shape = (
+                        (r_int, mod.in_features) if kind == "A" else (mod.out_features, r_int)
+                    )
+                    if shape != expected_shape:
+                        return None
+
+                    entry = by_module.setdefault(mod_name, {})
+                    if kind in entry:
+                        return None
+                    entry[kind] = key
+        except Exception:
+            return None
+
+        lora_pairs: Dict[str, Tuple[str, str]] = {}
+        for mod_name, pair in by_module.items():
+            if "A" not in pair or "B" not in pair:
+                return None
+            lora_pairs[f"{mod_name}.weight"] = (pair["A"], pair["B"])
+        return lora_pairs, scale
+
     def load_model(
         self,
         checkpoint_path: str | Path,
@@ -657,7 +882,6 @@ class ModelManager:
 
             import torch
             from safetensors import safe_open
-            from safetensors.torch import load_model as safetensors_load_model
             from ..data.tokenizer import BilingualTokenizer
             from ..model.architecture import MyLLMLoopMoE
 
@@ -693,51 +917,189 @@ class ModelManager:
                 if yarn_factor > 1.0:
                     model_cfg.yarn_factor = yarn_factor
                     model_cfg.yarn_original_max_position_embeddings = native_ctx
-            model: torch.nn.Module = MyLLMLoopMoE(model_cfg)
 
-            with safe_open(str(base_weights_file), framework="pt", device="cpu") as f:
-                keys = list(f.keys())
-                key_set = set(keys)
-                if keys:
-                    ref_key = "tok_embeddings.weight" if "tok_embeddings.weight" in key_set else keys[0]
-                    saved_dtype = f.get_tensor(ref_key).dtype
-                    if saved_dtype != next(model.parameters()).dtype:
-                        model.to(dtype=saved_dtype)
-                for bkey in keys:
-                    if bkey.endswith("load_bias"):
-                        bias_dtype = f.get_tensor(bkey).dtype
-                        for mod in model.modules():
-                            if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
-                                if mod.load_bias.dtype != bias_dtype:
-                                    mod.load_bias = mod.load_bias.to(dtype=bias_dtype)
-                        break
-                for buf_name in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
-                    if buf_name in key_set:
-                        buf_dtype = f.get_tensor(buf_name).dtype
-                        buf = getattr(model, buf_name, None)
-                        if isinstance(buf, torch.Tensor) and buf.dtype != buf_dtype:
-                            setattr(model, buf_name, buf.to(dtype=buf_dtype))
+            # Construct on meta device (avoids multi-second CPU random init & 10.5 GB V2 FP32 spike),
+            # cast parameters to target_dtype while preserving FP32 load_bias / mgah_* buffers,
+            # then materialize directly onto target_device via to_empty().
+            with torch.device("meta"):
+                model: torch.nn.Module = MyLLMLoopMoE(model_cfg)
+            model.to(dtype=target_dtype)
+            _ensure_fp32_moe_biases(model)
 
-            safetensors_load_model(model, str(base_weights_file), strict=True)
-            if model_cfg.tie_word_embeddings:
+            lora_plan: Optional[Tuple[Dict[str, Tuple[str, str]], float]] = None
+            if adapter_dir is not None:
+                lora_plan = self._plan_fast_lora_merge(model, model_cfg, adapter_dir)
+
+            model = model.to_empty(device=target_device)
+            tied = bool(getattr(model_cfg, "tie_word_embeddings", False))
+            if tied and hasattr(model, "tie_weights"):
                 model.tie_weights()
+            if hasattr(model, "rotary_emb"):
+                if hasattr(model.rotary_emb, "reset_cache"):
+                    model.rotary_emb.reset_cache(target_device)
+                else:
+                    re_mod = model.rotary_emb
+                    re_mod.inv_freq = re_mod._compute_inv_freq(device=target_device)
+                    re_mod.max_seq_len_cached = 0
+                    re_mod._build_cache(re_mod.max_position_embeddings, device=target_device)
+            if hasattr(model, "reset_non_persistent_buffers"):
+                model.reset_non_persistent_buffers(target_device)
+            else:
+                for bname, buf in model.named_buffers():
+                    if bname.endswith(
+                        (
+                            "_accum_counts",
+                            "_accum_tokens",
+                            "_mgah_accum_sum",
+                            "_mgah_accum_sq_sum",
+                            "_mgah_accum_count",
+                        )
+                    ):
+                        buf.zero_()
+
+            with safe_open(str(base_weights_file), framework="pt", device="cpu") as f_meta:
+                file_keys = list(f_meta.keys())
+                file_key_set = set(file_keys)
+                saved_dtype_str: Optional[str] = None
+                if file_keys:
+                    ref_key = (
+                        "lm_head.weight"
+                        if "lm_head.weight" in file_key_set
+                        else (
+                            "tok_embeddings.weight"
+                            if "tok_embeddings.weight" in file_key_set
+                            else file_keys[0]
+                        )
+                    )
+                    saved_dtype_str = f_meta.get_slice(ref_key).get_dtype()
+
+            _st_dtype_map = {
+                "F32": torch.float32,
+                "BF16": torch.bfloat16,
+                "F16": torch.float16,
+                "F64": torch.float64,
+            }
+            saved_dtype = _st_dtype_map.get(saved_dtype_str or "", None)
+
+            target_tensors = model.state_dict()
+            expected_keys = set(target_tensors.keys())
+            unexpected_keys = file_key_set - expected_keys
+            if unexpected_keys:
+                raise RuntimeError(
+                    f"Error(s) in loading state_dict for {type(model).__name__}: "
+                    f"Unexpected key(s) in state_dict: {sorted(unexpected_keys)}"
+                )
+            covered_keys = set(file_key_set)
+            if tied and ("lm_head.weight" in covered_keys or "tok_embeddings.weight" in covered_keys):
+                covered_keys.add("lm_head.weight")
+                covered_keys.add("tok_embeddings.weight")
+            missing_keys = expected_keys - covered_keys
+            if missing_keys:
+                raise RuntimeError(
+                    f"Error(s) in loading state_dict for {type(model).__name__}: "
+                    f"Missing key(s) in state_dict: {sorted(missing_keys)}"
+                )
+
+            # Stream directly onto target_device when saved_dtype == target_dtype;
+            # stream per-tensor via CPU when converting F32 -> BF16 to prevent VRAM spikes on V2.
+            stream_dev = (
+                str(target_device)
+                if (target_device.type == "cuda" and saved_dtype == target_dtype)
+                else "cpu"
+            )
+            used_peft_fallback = adapter_dir is not None and lora_plan is None
+            lora_pairs = lora_plan[0] if lora_plan is not None else None
+            lora_scale = lora_plan[1] if lora_plan is not None else 0.0
+            lora_plan = None
+            adapter_weights_file = (
+                (adapter_dir / "adapter_model.safetensors") if adapter_dir is not None else None
+            )
+
+            with torch.no_grad():
+                dst = None
+                w_base = None
+                a_t = None
+                b_t = None
+                merged = None
+                if lora_pairs is not None and adapter_weights_file is not None:
+                    with safe_open(str(base_weights_file), framework="pt", device=stream_dev) as f_base, \
+                         safe_open(str(adapter_weights_file), framework="pt", device=stream_dev) as f_adapter:
+                        for key in file_keys:
+                            dst = target_tensors[key]
+                            w_base = f_base.get_tensor(key)
+                            if w_base.shape != dst.shape:
+                                raise RuntimeError(
+                                    f"Shape mismatch for {key}: checkpoint {tuple(w_base.shape)} vs model {tuple(dst.shape)}"
+                                )
+                            if key in lora_pairs:
+                                key_a, key_b = lora_pairs[key]
+                                a_t = f_adapter.get_tensor(key_a)
+                                b_t = f_adapter.get_tensor(key_b)
+                                merged = w_base.float() + (b_t.float() @ a_t.float()) * lora_scale
+                                dst.copy_(merged.to(dtype=dst.dtype))
+                            else:
+                                if w_base.dtype != dst.dtype:
+                                    w_base = w_base.to(dtype=dst.dtype)
+                                dst.copy_(w_base)
+                else:
+                    with safe_open(str(base_weights_file), framework="pt", device=stream_dev) as f_base:
+                        for key in file_keys:
+                            dst = target_tensors[key]
+                            w_base = f_base.get_tensor(key)
+                            if w_base.shape != dst.shape:
+                                raise RuntimeError(
+                                    f"Shape mismatch for {key}: checkpoint {tuple(w_base.shape)} vs model {tuple(dst.shape)}"
+                                )
+                            if w_base.dtype != dst.dtype:
+                                w_base = w_base.to(dtype=dst.dtype)
+                            dst.copy_(w_base)
+                del dst, w_base, a_t, b_t, merged
+
+            if tied and hasattr(model, "tie_weights"):
+                model.tie_weights()
+            del target_tensors, lora_pairs
 
             _ensure_fp32_moe_biases(model)
             self._apply_moe_biases(model, base_dir / "moe_biases.pt")
 
             if adapter_dir is not None:
-                from peft import PeftModel
+                if used_peft_fallback:
+                    from peft import PeftModel
 
-                model = PeftModel.from_pretrained(model, str(adapter_dir))
+                    # Preserve exact FP32 mgah_* & load_bias tensors across PeftModel.to(target_dtype)
+                    fp32_buf_snapshot = {
+                        bname: bval.detach().float().clone()
+                        for bname, bval in model.named_buffers()
+                        if bname.endswith("load_bias")
+                        or bname.startswith(("mgah_", "_mgah_"))
+                    }
+                    model = PeftModel.from_pretrained(model, str(adapter_dir))
+                    model = model.to(device=target_device, dtype=target_dtype)
+                    if hasattr(model, "merge_and_unload"):
+                        model = model.merge_and_unload()
+                    if tied and hasattr(model, "tie_weights"):
+                        model.tie_weights()
+                    _ensure_fp32_moe_biases(model)
+                    cur_bufs = dict(model.named_buffers())
+                    for bname, snap in fp32_buf_snapshot.items():
+                        if bname in cur_bufs:
+                            cur_bufs[bname].data.copy_(
+                                snap.to(device=cur_bufs[bname].device, dtype=torch.float32)
+                            )
+                    del cur_bufs, fp32_buf_snapshot
                 if loop_controls_path is not None:
                     self._apply_loop_controls(model, loop_controls_path)
                 biases_in_lora = lora_root / "moe_biases.pt"
                 if biases_in_lora.is_file():
                     self._apply_moe_biases(model, biases_in_lora)
 
-            model = model.to(device=target_device, dtype=target_dtype)
             _ensure_fp32_moe_biases(model)
             model.eval()
+            if hasattr(model, "prepare_for_inference"):
+                model.prepare_for_inference(
+                    enable_cuda_graph=(target_device.type == "cuda"),
+                    max_graph_kv_cap=4096,
+                )
 
             tok_path_candidates: List[Path] = []
             if tokenizer_dir is not None:
@@ -832,10 +1194,22 @@ class ModelManager:
                     None, load_inference_presets_file(self._presets_path)
                 )
             if old_model is not None:
+                base_old: Any = None
                 try:
-                    del old_model
+                    base_old = _unwrap_model(old_model)
+                    if hasattr(base_old, "clear_inference_cache"):
+                        base_old.clear_inference_cache()
+                    elif hasattr(old_model, "clear_inference_cache"):
+                        old_model.clear_inference_cache()
                 except Exception:
                     pass
+                finally:
+                    base_old = None
+                    del base_old
+                    old_model = None
+                    del old_model
+            else:
+                del old_model
 
             gc.collect()
             import torch
@@ -1147,6 +1521,7 @@ class ModelManager:
             token_ids: List[int] = []
             exit_steps: List[int] = []
             hit_stop_str = False
+            inc_dec = _IncrementalVisibleDecoder(self.tokenizer, stop_seqs) if stop_seqs else None
             stream_kwargs: Dict[str, Any] = {
                 "max_new_tokens": max_new,
                 "temperature": temp,
@@ -1166,11 +1541,12 @@ class ModelManager:
                 stream_kwargs["context_penalty_tokens"] = context_penalty_tokens
 
             for tid, estep in stream_fn(input_ids, **stream_kwargs):
-                token_ids.append(int(tid))
+                tid_int = int(tid)
+                token_ids.append(tid_int)
                 exit_steps.append(int(estep))
-                if stop_seqs:
-                    cur_vis = self._decode_visible(token_ids)
-                    if any(s in cur_vis for s in stop_seqs):
+                if inc_dec is not None:
+                    _, matched_stop = inc_dec.step(tid_int)
+                    if matched_stop:
                         hit_stop_str = True
                         break
 
@@ -1266,7 +1642,6 @@ class ModelManager:
             )
             input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
             stop_seqs = [s for s in (stop or []) if s]
-            max_stop_len = max((len(s) for s in stop_seqs), default=0)
 
             if self.device.type == "cuda":
                 torch.cuda.synchronize()
@@ -1278,9 +1653,7 @@ class ModelManager:
 
             token_ids: List[int] = []
             exit_steps: List[int] = []
-            emitted_len = 0
-            hit_stop_str = False
-            full_vis = ""
+            inc_dec = _IncrementalVisibleDecoder(self.tokenizer, stop_seqs)
 
             stream_kwargs: Dict[str, Any] = {
                 "max_new_tokens": max_new,
@@ -1303,44 +1676,26 @@ class ModelManager:
             for tid, estep in stream_fn(input_ids, **stream_kwargs):
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                token_ids.append(int(tid))
-                exit_steps.append(int(estep))
-                full_vis = self._decode_visible(token_ids)
-
-                if stop_seqs:
-                    stop_pos = -1
-                    for s in stop_seqs:
-                        pos = full_vis.find(s)
-                        if pos != -1 and (stop_pos == -1 or pos < stop_pos):
-                            stop_pos = pos
-                    if stop_pos != -1:
-                        hit_stop_str = True
-                        full_vis = full_vis[:stop_pos]
-                        if len(full_vis) > emitted_len:
-                            chunk = full_vis[emitted_len:]
-                            emitted_len = len(full_vis)
-                            yield {"type": "delta", "delta": chunk, "exit_step": int(estep)}
-                        break
-
-                # Hold back incomplete UTF-8 replacement chars or trailing stop-sequence prefix
-                safe_end = len(full_vis)
-                if max_stop_len > 1:
-                    safe_end = max(emitted_len, safe_end - (max_stop_len - 1))
-                while safe_end > emitted_len and full_vis[safe_end - 1] == "\ufffd":
-                    safe_end -= 1
-
-                if safe_end > emitted_len:
-                    chunk = full_vis[emitted_len:safe_end]
-                    emitted_len = safe_end
-                    yield {"type": "delta", "delta": chunk, "exit_step": int(estep)}
+                tid_int = int(tid)
+                estep_int = int(estep)
+                token_ids.append(tid_int)
+                exit_steps.append(estep_int)
+                chunk, matched_stop = inc_dec.step(tid_int)
+                if chunk:
+                    yield {"type": "delta", "delta": chunk, "exit_step": estep_int}
+                if matched_stop:
+                    break
 
             # Flush any buffered tail once generation finishes cleanly
-            if len(full_vis) > emitted_len:
+            tail_chunk = inc_dec.flush()
+            if tail_chunk:
                 yield {
                     "type": "delta",
-                    "delta": full_vis[emitted_len:],
+                    "delta": tail_chunk,
                     "exit_step": int(exit_steps[-1]) if exit_steps else 1,
                 }
+            full_vis = inc_dec.full_text()
+            hit_stop_str = inc_dec.hit_stop_str
 
             if self.device.type == "cuda":
                 torch.cuda.synchronize()

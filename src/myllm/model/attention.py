@@ -50,6 +50,8 @@ class GQAAttention(nn.Module):
         reuse_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         past_len: int = 0,
         use_cache: bool = False,
+        static_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        kv_write_pos: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         bsz, q_len, _ = x.shape
 
@@ -61,6 +63,27 @@ class GQAAttention(nn.Module):
             q, _ = apply_rotary_pos_emb(q, None, cos, sin)
             k, v = reuse_kv
             new_kv = None
+        elif static_kv is not None:
+            k_buf, v_buf = static_kv
+            k_cur = self.k_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            v_cur = self.v_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            if self.use_qk_norm:
+                k_cur = self.k_norm(k_cur)
+            q, k_cur = apply_rotary_pos_emb(q, k_cur, cos, sin)
+            if kv_write_pos is not None:
+                k_in = k_cur if k_cur.dtype == k_buf.dtype else k_cur.to(k_buf.dtype)
+                v_in = v_cur if v_cur.dtype == v_buf.dtype else v_cur.to(v_buf.dtype)
+                k_buf.index_copy_(2, kv_write_pos, k_in)
+                v_buf.index_copy_(2, kv_write_pos, v_in)
+                k, v = k_buf, v_buf
+                new_kv = None
+            else:
+                end_len = past_len + q_len
+                k_buf[:, :, past_len:end_len, :].copy_(k_cur)
+                v_buf[:, :, past_len:end_len, :].copy_(v_cur)
+                k = k_buf[:, :, :end_len, :]
+                v = v_buf[:, :, :end_len, :]
+                new_kv = (k, v) if use_cache else None
         else:
             k = self.k_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
             v = self.v_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)

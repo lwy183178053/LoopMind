@@ -61,6 +61,42 @@ class FineGrainedMoE(nn.Module):
             torch.zeros(self.n_routers, dtype=torch.float32),
             persistent=False,
         )
+        self._inference_packed: bool = False
+
+    @torch.no_grad()
+    def prepare_for_inference(self) -> None:
+        """Pack routed expert weights into non-persistent buffers and alias views with 0 extra VRAM."""
+        self.eval()
+        if len(self.routed_experts) == 0:
+            self._inference_packed = True
+            return
+
+        first_w = self.routed_experts[0].gate_proj.weight
+        if (
+            getattr(self, "_inference_packed", False)
+            and hasattr(self, "_w_gate")
+            and hasattr(self, "_w_up")
+            and hasattr(self, "_w_down")
+            and self._w_gate.device == first_w.device
+            and self._w_gate.dtype == first_w.dtype
+            and first_w.data_ptr() == self._w_gate[0].data_ptr()
+        ):
+            return
+
+        w_gate = torch.stack([e.gate_proj.weight.detach() for e in self.routed_experts], dim=0)
+        w_up = torch.stack([e.up_proj.weight.detach() for e in self.routed_experts], dim=0)
+        w_down = torch.stack([e.down_proj.weight.detach() for e in self.routed_experts], dim=0)
+
+        self.register_buffer("_w_gate", w_gate, persistent=False)
+        self.register_buffer("_w_up", w_up, persistent=False)
+        self.register_buffer("_w_down", w_down, persistent=False)
+
+        for idx, expert in enumerate(self.routed_experts):
+            expert.gate_proj.weight = nn.Parameter(self._w_gate[idx], requires_grad=False)
+            expert.up_proj.weight = nn.Parameter(self._w_up[idx], requires_grad=False)
+            expert.down_proj.weight = nn.Parameter(self._w_down[idx], requires_grad=False)
+
+        self._inference_packed = True
 
     def _run_shared(self, x_flat: torch.Tensor) -> torch.Tensor:
         if self.n_shared_experts == 1:
@@ -121,6 +157,27 @@ class FineGrainedMoE(nn.Module):
         weights: torch.Tensor,
     ) -> torch.Tensor:
         """Fast path for small decode batches (e.g. 1 token): skip sort/bincount overhead."""
+        if getattr(self, "_inference_packed", False) and hasattr(self, "_w_gate"):
+            n_tokens = x_flat.shape[0]
+            flat_idx = topk_idx.reshape(-1)
+            wg = self._w_gate[flat_idx]
+            wu = self._w_up[flat_idx]
+            wd = self._w_down[flat_idx]
+
+            x_in = x_flat if x_flat.dtype == wg.dtype else x_flat.to(wg.dtype)
+            x_exp = (
+                x_in.unsqueeze(1)
+                .expand(n_tokens, self.top_k, self.d_model)
+                .reshape(n_tokens * self.top_k, self.d_model, 1)
+            )
+            gate_out = torch.bmm(wg, x_exp)
+            up_out = torch.bmm(wu, x_exp)
+            act = F.silu(gate_out) * up_out
+            down_out = torch.bmm(wd, act).squeeze(-1).view(n_tokens, self.top_k, self.d_model)
+            w_cast = weights.to(down_out.dtype).unsqueeze(-1)
+            routed_out = (down_out * w_cast).sum(dim=1)
+            return routed_out if routed_out.dtype == x_flat.dtype else routed_out.to(x_flat.dtype)
+
         routed_out = torch.zeros_like(x_flat)
         w_cast = weights.to(x_flat.dtype)
         idx_cpu = topk_idx.tolist()
@@ -137,6 +194,7 @@ class FineGrainedMoE(nn.Module):
         x: torch.Tensor,
         loop_idx: int = 0,
         token_mask: Optional[torch.Tensor] = None,
+        return_stats: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         bsz, seq_len, dim = x.shape
         r_idx = loop_idx if self.n_routers > 1 else 0
@@ -156,6 +214,16 @@ class FineGrainedMoE(nn.Module):
 
         # Launch shared expert work early so GPU stays busy before any host count readback
         shared_out = self._run_shared(x_flat)
+
+        if (not self.training) and (not return_stats):
+            if n_tokens <= 4:
+                routed_out = self._dispatch_routed_small_decode(x_flat, topk_idx, weights)
+            else:
+                flat_exp_idx = topk_idx.reshape(-1)
+                counts_all = torch.bincount(flat_exp_idx, minlength=self.n_routed_experts)
+                routed_out = self._dispatch_routed_sparse(x_flat, topk_idx, weights, counts_all)
+            out = (shared_out + routed_out).view(bsz, seq_len, dim)
+            return out, {}
 
         flat_exp_idx = topk_idx.reshape(-1)
         counts_all = torch.bincount(flat_exp_idx, minlength=self.n_routed_experts)

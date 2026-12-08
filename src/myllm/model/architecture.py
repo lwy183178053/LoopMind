@@ -3,7 +3,9 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, fields
 import math
+import struct
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+import weakref
 
 import torch
 import torch.nn as nn
@@ -14,6 +16,18 @@ from ..config import ModelConfig
 from .core import RecurrentCore
 from .engram import MiniEngram
 from .layers import DenseBlock, RMSNorm, RotaryEmbedding
+
+
+_WARMUP_STREAMS: Dict[int, torch.cuda.Stream] = {}
+
+
+def _get_warmup_stream(device: torch.device) -> torch.cuda.Stream:
+    dev_idx = int(device.index) if device.index is not None else int(torch.cuda.current_device())
+    stream = _WARMUP_STREAMS.get(dev_idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=dev_idx)
+        _WARMUP_STREAMS[dev_idx] = stream
+    return stream
 
 
 @dataclass
@@ -59,6 +73,275 @@ class ModelOutput:
 
     def __iter__(self) -> Iterator[str]:
         return iter(self.keys())
+
+
+class _StaticKVCache(dict):
+    __slots__ = ("_ws_token", "__weakref__")
+
+    def __init__(
+        self,
+        *args: Any,
+        _ws_token: Optional[Tuple[int, int, int, int]] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._ws_token = _ws_token
+
+
+class _InferenceOutput(dict):
+    __slots__ = ("_exit_step_int",)
+
+    def __init__(
+        self,
+        *args: Any,
+        _exit_step_int: Optional[int] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._exit_step_int = _exit_step_int
+
+
+def _compute_kv_cap(cur_cap: int, needed_len: int) -> int:
+    if cur_cap <= 0:
+        target = max(256, needed_len + 128)
+        cap = 256
+        while cap < target:
+            cap *= 2
+        return cap
+    if needed_len <= cur_cap:
+        return cur_cap
+    if cur_cap < 8192:
+        new_cap = cur_cap * 2
+        while new_cap < needed_len:
+            new_cap *= 2
+        return max(new_cap, needed_len)
+    return max(cur_cap + 8192, needed_len)
+
+
+def _clone_kv_pairs(
+    pairs: Sequence[Optional[Tuple[torch.Tensor, torch.Tensor]]],
+) -> List[Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+    cloned: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
+    for pair in pairs:
+        if pair is None:
+            cloned.append(None)
+        else:
+            cloned.append((pair[0].clone(), pair[1].clone()))
+    return cloned
+
+
+class _InferenceKVWorkspace:
+    """Growable zero-initialized static KV buffer workspace for inference."""
+
+    def __init__(
+        self,
+        bsz: int,
+        kv_cap: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        n_prelude: int,
+        n_core: int,
+        n_coda: int,
+        n_kv_heads: int,
+        head_dim: int,
+        storage_gen: int = 1,
+    ) -> None:
+        self.bsz = int(bsz)
+        self.kv_cap = int(kv_cap)
+        self.device = device
+        self.dtype = dtype
+        self.n_prelude = int(n_prelude)
+        self.n_core = int(n_core)
+        self.n_coda = int(n_coda)
+        self.n_kv_heads = int(n_kv_heads)
+        self.head_dim = int(head_dim)
+        self.storage_gen = int(storage_gen)
+        self.active_past_len = 0
+        self.active_seq_id = 0
+        self.live_caches: List[weakref.ref[_StaticKVCache]] = []
+
+        shape = (self.bsz, self.n_kv_heads, self.kv_cap, self.head_dim)
+        self.prelude_kv: List[Tuple[torch.Tensor, torch.Tensor]] = [
+            (
+                torch.zeros(shape, device=device, dtype=dtype),
+                torch.zeros(shape, device=device, dtype=dtype),
+            )
+            for _ in range(self.n_prelude)
+        ]
+        self.core_kv: List[Tuple[torch.Tensor, torch.Tensor]] = [
+            (
+                torch.zeros(shape, device=device, dtype=dtype),
+                torch.zeros(shape, device=device, dtype=dtype),
+            )
+            for _ in range(self.n_core)
+        ]
+        self.coda_kv: List[Tuple[torch.Tensor, torch.Tensor]] = [
+            (
+                torch.zeros(shape, device=device, dtype=dtype),
+                torch.zeros(shape, device=device, dtype=dtype),
+            )
+            for _ in range(self.n_coda)
+        ]
+
+    def storage_signature(self) -> Tuple[int, int, int, int]:
+        return (
+            self.storage_gen,
+            self.prelude_kv[0][0].data_ptr() if self.prelude_kv else 0,
+            self.core_kv[0][0].data_ptr() if self.core_kv else 0,
+            self.coda_kv[0][0].data_ptr() if self.coda_kv else 0,
+        )
+
+    def detach_caches(self, min_past_len: Optional[int] = None) -> None:
+        kept: List[weakref.ref[_StaticKVCache]] = []
+        for r in self.live_caches:
+            cache = r()
+            if cache is None or cache._ws_token is None:
+                continue
+            if min_past_len is None or int(cache.get("past_len", 0)) > min_past_len:
+                cache["prelude_kv"] = _clone_kv_pairs(cache["prelude_kv"])
+                cache["core_kv"] = _clone_kv_pairs(cache["core_kv"])
+                cache["coda_kv"] = _clone_kv_pairs(cache["coda_kv"])
+                cache._ws_token = None
+            else:
+                kept.append(r)
+        self.live_caches = kept
+
+    def grow(self, new_cap: int, keep_len: int) -> None:
+        if new_cap <= self.kv_cap:
+            return
+        self.detach_caches(min_past_len=None)
+        shape = (self.bsz, self.n_kv_heads, new_cap, self.head_dim)
+        for group in (self.prelude_kv, self.core_kv, self.coda_kv):
+            for idx, (old_k, old_v) in enumerate(group):
+                new_k = torch.zeros(shape, device=self.device, dtype=self.dtype)
+                new_v = torch.zeros(shape, device=self.device, dtype=self.dtype)
+                if keep_len > 0:
+                    new_k[:, :, :keep_len, :].copy_(old_k[:, :, :keep_len, :])
+                    new_v[:, :, :keep_len, :].copy_(old_v[:, :, :keep_len, :])
+                group[idx] = (new_k, new_v)
+        self.kv_cap = int(new_cap)
+        self.storage_gen += 1
+
+    def load_external_kv(self, kv_cache: Dict[str, Any], past_len: int) -> None:
+        if past_len <= 0:
+            return
+        for dst_group, key in (
+            (self.prelude_kv, "prelude_kv"),
+            (self.core_kv, "core_kv"),
+            (self.coda_kv, "coda_kv"),
+        ):
+            src_group = kv_cache.get(key) or []
+            for idx, (dst_k, dst_v) in enumerate(dst_group):
+                if idx < len(src_group) and src_group[idx] is not None:
+                    src_k, src_v = src_group[idx]
+                    dst_k[:, :, :past_len, :].copy_(src_k[:, :, :past_len, :])
+                    dst_v[:, :, :past_len, :].copy_(src_v[:, :, :past_len, :])
+
+    def build_cache_dict(
+        self,
+        kv_len: int,
+        engram_state: Optional[Tuple[torch.Tensor, torch.Tensor]],
+    ) -> _StaticKVCache:
+        self.active_past_len = int(kv_len)
+        self.active_seq_id += 1
+        token = (id(self), self.storage_gen, self.active_seq_id, int(kv_len))
+        cache = _StaticKVCache(
+            {
+                "past_len": int(kv_len),
+                "prelude_kv": [
+                    (k[:, :, :kv_len, :], v[:, :, :kv_len, :]) for k, v in self.prelude_kv
+                ],
+                "core_kv": [
+                    (k[:, :, :kv_len, :], v[:, :, :kv_len, :]) for k, v in self.core_kv
+                ],
+                "coda_kv": [
+                    (k[:, :, :kv_len, :], v[:, :, :kv_len, :]) for k, v in self.coda_kv
+                ],
+                "engram_state": engram_state,
+            },
+            _ws_token=token,
+        )
+        self.live_caches = [r for r in self.live_caches if r() is not None]
+        self.live_caches.append(weakref.ref(cache))
+        return cache
+
+    def clear(self) -> None:
+        self.live_caches.clear()
+        self.prelude_kv.clear()
+        self.core_kv.clear()
+        self.coda_kv.clear()
+
+
+class _GraphRuntimeBuffers:
+    """Static bsz=1, seq_len=1 decode scratch buffers shared across CUDA Graph buckets."""
+
+    def __init__(
+        self,
+        device: torch.device,
+        dtype: torch.dtype,
+        d_model: int,
+        head_dim: int,
+        vocab_size: int,
+        n_loops_cap: int,
+        engram_pad_len: int,
+        has_engram: bool,
+        use_mgah: bool,
+    ) -> None:
+        self.device = device
+        self.dtype = dtype
+        self.n_loops_cap = int(n_loops_cap)
+        self.engram_pad_len = int(engram_pad_len)
+
+        self.input_ids_buf = torch.zeros((1, 1), device=device, dtype=torch.long)
+        self.cos_buf = torch.zeros((1, 1, 1, head_dim), device=device, dtype=dtype)
+        self.sin_buf = torch.zeros((1, 1, 1, head_dim), device=device, dtype=dtype)
+        self.kv_write_pos_buf = torch.zeros((1,), device=device, dtype=torch.long)
+        self.kv_len_buf = torch.zeros((), device=device, dtype=torch.long)
+
+        if has_engram:
+            self.engram_prev_tokens_buf = torch.full((1, 2), -1, device=device, dtype=torch.long)
+            self.engram_conv_state_buf = torch.zeros(
+                (1, max(0, self.engram_pad_len), d_model), device=device, dtype=dtype
+            )
+        else:
+            self.engram_prev_tokens_buf = None
+            self.engram_conv_state_buf = None
+
+        self.mem_features_buf = (
+            torch.zeros((1, 1, 2), device=device, dtype=torch.float32) if use_mgah else None
+        )
+        self.history_bufs: List[torch.Tensor] = [
+            torch.zeros((1, 1, d_model), device=device, dtype=dtype)
+            for _ in range(self.n_loops_cap + 1)
+        ]
+        self.surv_buf = torch.ones((1, 1, 1), device=device, dtype=torch.float32)
+        self.cum_p_buf = torch.zeros((1, 1, 1), device=device, dtype=torch.float32)
+        self.exit_state_buf = torch.zeros((1, 1, d_model), device=device, dtype=dtype)
+        self.logits_buf = torch.zeros((1, 1, vocab_size), device=device, dtype=dtype)
+
+
+class _GraphBucket:
+    """Captured CUDA Graphs (1 Loop-0 + (eff_loops-1) Loop-r + 1 Coda) for one KV bucket."""
+
+    def __init__(
+        self,
+        bucket_cap: int,
+        eff_loops: int,
+        storage_sig: Tuple[int, int, int, int],
+        pos_range: torch.Tensor,
+        attn_mask_buf: torch.Tensor,
+        g_loop0: torch.cuda.CUDAGraph,
+        g_loops: List[torch.cuda.CUDAGraph],
+        g_coda: torch.cuda.CUDAGraph,
+    ) -> None:
+        self.bucket_cap = int(bucket_cap)
+        self.eff_loops = int(eff_loops)
+        self.storage_sig = storage_sig
+        self.pos_range = pos_range
+        self.attn_mask_buf = attn_mask_buf
+        self.g_loop0 = g_loop0
+        self.g_loops = g_loops
+        self.g_coda = g_coda
 
 
 class MyLLMLoopMoE(nn.Module):
@@ -107,6 +390,15 @@ class MyLLMLoopMoE(nn.Module):
         self._init_special_controls()
         if config.tie_word_embeddings:
             self.tie_weights()
+
+        self._inference_prepared: bool = False
+        self._cuda_graph_enabled: bool = False
+        self._max_graph_kv_cap: int = 4096
+        self._static_ws: Optional[_InferenceKVWorkspace] = None
+        self._graph_pool: Optional[Any] = None
+        self._graph_buckets: Dict[Tuple[int, int], _GraphBucket] = {}
+        self._graph_state: Optional[_GraphRuntimeBuffers] = None
+        self._exit_steps_const: Dict[Tuple[torch.device, int], torch.Tensor] = {}
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -229,6 +521,61 @@ class MyLLMLoopMoE(nn.Module):
         self._mgah_accum_sum.zero_()
         self._mgah_accum_sq_sum.zero_()
         self._mgah_accum_count.zero_()
+
+    @torch.no_grad()
+    def reset_non_persistent_buffers(self, device: Optional[torch.device] = None) -> None:
+        """Zero and materialize all non-persistent buffers on `device` (e.g. after `to_empty()`)."""
+        dev = torch.device(device) if device is not None else self.tok_embeddings.weight.device
+        for layer in self.core.layers:
+            if layer.use_moe:
+                moe = layer.moe
+                if hasattr(moe, "_accum_counts") and isinstance(moe._accum_counts, torch.Tensor):
+                    moe._accum_counts = torch.zeros(
+                        moe.n_routers,
+                        moe.n_routed_experts,
+                        device=dev,
+                        dtype=torch.float32,
+                    )
+                if hasattr(moe, "_accum_tokens") and isinstance(moe._accum_tokens, torch.Tensor):
+                    moe._accum_tokens = torch.zeros(
+                        moe.n_routers,
+                        device=dev,
+                        dtype=torch.float32,
+                    )
+        for attr in ("_mgah_accum_sum", "_mgah_accum_sq_sum", "_mgah_accum_count"):
+            if hasattr(self, attr) and isinstance(getattr(self, attr), torch.Tensor):
+                setattr(self, attr, torch.zeros((), device=dev, dtype=torch.float32))
+
+    def _clear_cuda_graphs(self) -> None:
+        self._graph_buckets.clear()
+        self._graph_pool = None
+        self._graph_state = None
+
+    def clear_inference_cache(self) -> None:
+        """Release captured CUDA Graphs, graph pool references, and static KV workspaces."""
+        self._clear_cuda_graphs()
+        self._exit_steps_const.clear()
+        if self._static_ws is not None:
+            self._static_ws.clear()
+            self._static_ws = None
+
+    @torch.no_grad()
+    def prepare_for_inference(
+        self,
+        enable_cuda_graph: bool = True,
+        max_graph_kv_cap: int = 4096,
+    ) -> None:
+        """Prepare MoE packed buffers and lazy bucketed CUDA Graph / static KV decode state."""
+        self.eval()
+        for layer in self.core.layers:
+            if layer.use_moe:
+                layer.moe.prepare_for_inference()
+        self.clear_inference_cache()
+        self._inference_prepared = True
+        self._max_graph_kv_cap = max(128, int(max_graph_kv_cap))
+        self._cuda_graph_enabled = bool(enable_cuda_graph) and (
+            self.tok_embeddings.weight.device.type == "cuda"
+        )
 
     @staticmethod
     def build_attention_mask(
@@ -437,6 +784,32 @@ class MyLLMLoopMoE(nn.Module):
         dynamic_prior = c_exp * p_fast.view(1, 1, -1) + (1.0 - c_exp) * p_deep.view(1, 1, -1)
         dynamic_prior = dynamic_prior / dynamic_prior.sum(dim=-1, keepdim=True).clamp_min(1e-8)
         return mem_features, mem_conf, dynamic_prior
+
+    def _compute_mem_features(
+        self,
+        signals: Optional[Tuple[torch.Tensor, torch.Tensor]],
+    ) -> Optional[torch.Tensor]:
+        """Fast inference-only MGAH bypass features (skips dynamic_prior & H2D prior copies)."""
+        if signals is None or not bool(getattr(self.config, "use_memory_guided_halting", True)):
+            return None
+
+        alpha_det, rho_det = signals
+        alpha_f = alpha_det.detach().float()
+        rho_f = rho_det.detach().float()
+        raw_score = torch.sqrt((alpha_f * rho_f.clamp(0.0, 2.0)).clamp_min(0.0))
+
+        mean = self.mgah_score_mean.float()
+        var = self.mgah_score_var.float().clamp_min(1e-4)
+        z = ((raw_score - mean) / torch.sqrt(var + 1e-5)).clamp(-4.0, 4.0)
+        mem_conf = torch.sigmoid(z)
+
+        return torch.stack(
+            (
+                mem_conf - 0.5,
+                torch.log1p(rho_f.clamp(0.0, 4.0)) - 0.3,
+            ),
+            dim=-1,
+        )
 
     def _encode_prelude(
         self,
@@ -821,6 +1194,389 @@ class MyLLMLoopMoE(nn.Module):
         }
         return seq_logprobs, valid_token_counts, aux_stats
 
+    def _get_exit_steps_const(self, device: torch.device, step_val: int) -> torch.Tensor:
+        key = (device, int(step_val))
+        t = self._exit_steps_const.get(key)
+        if t is None:
+            t = torch.full((1, 1), int(step_val), dtype=torch.long, device=device)
+            self._exit_steps_const[key] = t
+        return t
+
+    def _ensure_static_workspace(
+        self,
+        bsz: int,
+        needed_cap: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        kv_cache: Optional[Dict[str, Any]],
+        past_len: int,
+    ) -> _InferenceKVWorkspace:
+        ws = self._static_ws
+        if (
+            ws is None
+            or ws.bsz != bsz
+            or ws.device != device
+            or ws.dtype != dtype
+        ):
+            old_gen = ws.storage_gen if ws is not None else 0
+            if ws is not None:
+                ws.detach_caches(min_past_len=None)
+                ws.clear()
+            init_cap = _compute_kv_cap(0, needed_cap)
+            ws = _InferenceKVWorkspace(
+                bsz=bsz,
+                kv_cap=init_cap,
+                device=device,
+                dtype=dtype,
+                n_prelude=self.config.n_prelude,
+                n_core=self.config.n_core_layers,
+                n_coda=self.config.n_coda,
+                n_kv_heads=self.config.n_kv_heads,
+                head_dim=self.config.head_dim,
+                storage_gen=old_gen + 1,
+            )
+            self._static_ws = ws
+            self._clear_cuda_graphs()
+            if kv_cache is not None and past_len > 0:
+                ws.load_external_kv(kv_cache, past_len)
+            ws.active_past_len = past_len
+            return ws
+
+        is_ws_backed = (
+            isinstance(kv_cache, _StaticKVCache)
+            and kv_cache._ws_token is not None
+            and kv_cache._ws_token[0] == id(ws)
+            and kv_cache._ws_token[1] == ws.storage_gen
+        )
+
+        if ws.kv_cap < needed_cap:
+            new_cap = _compute_kv_cap(ws.kv_cap, needed_cap)
+            ws.grow(new_cap, keep_len=past_len if is_ws_backed else 0)
+            self._clear_cuda_graphs()
+            if kv_cache is not None and (not is_ws_backed) and past_len > 0:
+                ws.load_external_kv(kv_cache, past_len)
+            ws.active_past_len = past_len
+            return ws
+
+        if kv_cache is None:
+            ws.detach_caches(min_past_len=None)
+            ws.active_past_len = 0
+        elif is_ws_backed:
+            if kv_cache._ws_token[2] == ws.active_seq_id and past_len == ws.active_past_len:
+                pass
+            else:
+                ws.detach_caches(min_past_len=past_len)
+                ws.active_past_len = past_len
+        else:
+            ws.detach_caches(min_past_len=None)
+            if past_len > 0:
+                ws.load_external_kv(kv_cache, past_len)
+            ws.active_past_len = past_len
+        return ws
+
+    def _ensure_graph_runtime_buffers(
+        self,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> _GraphRuntimeBuffers:
+        gs = self._graph_state
+        n_loops_cap = max(int(self.config.n_loops), int(self.core.effective_n_loops))
+        has_engram = (self.engram is not None) and (self.config.n_prelude > 0)
+        pad_len = (self.engram.kernel_size - 1) if has_engram else 0
+        use_mgah = bool(
+            self.config.use_early_exit
+            and getattr(self.config, "use_memory_guided_halting", True)
+            and has_engram
+        )
+        if (
+            gs is None
+            or gs.device != device
+            or gs.dtype != dtype
+            or gs.n_loops_cap < n_loops_cap
+        ):
+            gs = _GraphRuntimeBuffers(
+                device=device,
+                dtype=dtype,
+                d_model=self.config.d_model,
+                head_dim=self.config.head_dim,
+                vocab_size=self.config.vocab_size,
+                n_loops_cap=n_loops_cap,
+                engram_pad_len=pad_len,
+                has_engram=has_engram,
+                use_mgah=use_mgah,
+            )
+            self._graph_state = gs
+        return gs
+
+    def _capture_graph_bucket(
+        self,
+        bucket_cap: int,
+        eff_loops: int,
+        ws: _InferenceKVWorkspace,
+        gs: _GraphRuntimeBuffers,
+        past_len: int,
+        input_ids: torch.Tensor,
+        engram_state: Optional[Tuple[torch.Tensor, torch.Tensor]],
+    ) -> _GraphBucket:
+        device = ws.device
+        has_engram = (self.engram is not None) and (self.config.n_prelude > 0)
+        pad_len = (self.engram.kernel_size - 1) if has_engram else 0
+        use_mgah = bool(
+            self.config.use_early_exit
+            and getattr(self.config, "use_memory_guided_halting", True)
+            and has_engram
+        )
+
+        pre_kv_slice = [(k[:, :, :bucket_cap, :], v[:, :, :bucket_cap, :]) for k, v in ws.prelude_kv]
+        core_kv_slice = [(k[:, :, :bucket_cap, :], v[:, :, :bucket_cap, :]) for k, v in ws.core_kv]
+        coda_kv_slice = [(k[:, :, :bucket_cap, :], v[:, :, :bucket_cap, :]) for k, v in ws.coda_kv]
+
+        pos_range = torch.arange(bucket_cap, device=device, dtype=torch.long).view(1, 1, 1, bucket_cap)
+        attn_mask_buf = torch.zeros((1, 1, 1, bucket_cap), device=device, dtype=torch.bool)
+
+        saved_prev = None
+        saved_conv = None
+        if has_engram:
+            assert gs.engram_prev_tokens_buf is not None
+            assert gs.engram_conv_state_buf is not None
+            self._load_engram_buffers(gs, engram_state, pad_len)
+            saved_prev = gs.engram_prev_tokens_buf.clone()
+            if pad_len > 0:
+                saved_conv = gs.engram_conv_state_buf.clone()
+
+        kv_len = past_len + 1
+        gs.input_ids_buf.copy_(input_ids)
+        gs.cos_buf.copy_(self.rotary_emb.cos_cached[past_len:kv_len].view(1, 1, 1, -1))
+        gs.sin_buf.copy_(self.rotary_emb.sin_cached[past_len:kv_len].view(1, 1, 1, -1))
+        gs.kv_write_pos_buf.fill_(past_len)
+        gs.kv_len_buf.fill_(kv_len)
+        torch.lt(pos_range, gs.kv_len_buf, out=attn_mask_buf)
+
+        def _fn_loop0() -> None:
+            gs.surv_buf.fill_(1.0)
+            gs.cum_p_buf.zero_()
+            h = self.tok_embeddings(gs.input_ids_buf)
+            if h.dtype != gs.dtype:
+                h = h.to(gs.dtype)
+            for idx, block in enumerate(self.prelude):
+                h, _ = block(
+                    h,
+                    cos=gs.cos_buf,
+                    sin=gs.sin_buf,
+                    attn_mask=attn_mask_buf,
+                    past_len=0,
+                    use_cache=False,
+                    static_kv=pre_kv_slice[idx],
+                    kv_write_pos=gs.kv_write_pos_buf,
+                )
+                if idx == 0 and self.engram is not None:
+                    if use_mgah:
+                        h, (new_pt, new_cs), sigs = self.engram(
+                            h,
+                            gs.input_ids_buf,
+                            prev_tokens=gs.engram_prev_tokens_buf,
+                            conv_state=gs.engram_conv_state_buf if pad_len > 0 else None,
+                            use_cache=True,
+                            return_signals=True,
+                        )
+                        mf = self._compute_mem_features(sigs)
+                        if mf is not None and gs.mem_features_buf is not None:
+                            gs.mem_features_buf.copy_(mf)
+                    else:
+                        h, (new_pt, new_cs) = self.engram(
+                            h,
+                            gs.input_ids_buf,
+                            prev_tokens=gs.engram_prev_tokens_buf,
+                            conv_state=gs.engram_conv_state_buf if pad_len > 0 else None,
+                            use_cache=True,
+                        )
+                    assert gs.engram_prev_tokens_buf is not None
+                    gs.engram_prev_tokens_buf.copy_(new_pt)
+                    if pad_len > 0 and gs.engram_conv_state_buf is not None:
+                        gs.engram_conv_state_buf.copy_(new_cs)
+
+            gs.history_bufs[0].copy_(h)
+            x0 = self.core._run_inference_core_layers(
+                gs.history_bufs[0],
+                r=0,
+                cos=gs.cos_buf,
+                sin=gs.sin_buf,
+                attn_mask=attn_mask_buf,
+                kv_cache=None,
+                new_core_kv=[],
+                past_len=0,
+                use_cache=True,
+                use_reuse_mode=True,
+                static_core_kv=core_kv_slice,
+                kv_write_pos=gs.kv_write_pos_buf,
+            )
+            gs.history_bufs[1].copy_(x0)
+            if eff_loops == 1 or self.config.use_early_exit:
+                if eff_loops > 1:
+                    lam0 = self.core.exit_gate(
+                        gs.history_bufs[1],
+                        mem_features=gs.mem_features_buf if use_mgah else None,
+                        loop_idx=0,
+                    )
+                    gs.surv_buf.copy_((1.0 - lam0).clamp_min(0.0))
+                    gs.cum_p_buf.copy_(lam0)
+                if self.core.config.residual_mode == "attnres":
+                    es0 = self.core.attnres_aggregate(
+                        gs.history_bufs[:2], self.core.depth_queries[self.core.n_loops - 1]
+                    )
+                else:
+                    es0 = gs.history_bufs[1]
+                gs.exit_state_buf.copy_(es0)
+
+        def _make_loop_fn(loop_r: int):
+            def _fn_loop_r() -> None:
+                if self.core.config.residual_mode == "attnres":
+                    x_in = self.core.attnres_aggregate(
+                        gs.history_bufs[: loop_r + 1], self.core.depth_queries[loop_r - 1]
+                    )
+                else:
+                    x_in = gs.history_bufs[loop_r]
+                xr = self.core._run_inference_core_layers(
+                    x_in,
+                    r=loop_r,
+                    cos=gs.cos_buf,
+                    sin=gs.sin_buf,
+                    attn_mask=attn_mask_buf,
+                    kv_cache=None,
+                    new_core_kv=[],
+                    past_len=0,
+                    use_cache=False,
+                    use_reuse_mode=True,
+                    static_core_kv=core_kv_slice,
+                    kv_write_pos=gs.kv_write_pos_buf,
+                )
+                gs.history_bufs[loop_r + 1].copy_(xr)
+                if loop_r < eff_loops - 1:
+                    if self.config.use_early_exit:
+                        lam_r = self.core.exit_gate(
+                            gs.history_bufs[loop_r + 1],
+                            mem_features=gs.mem_features_buf if use_mgah else None,
+                            loop_idx=loop_r,
+                        )
+                        p_r = gs.surv_buf * lam_r
+                        gs.surv_buf.copy_((gs.surv_buf - p_r).clamp_min(0.0))
+                        gs.cum_p_buf.add_(p_r)
+                        if self.core.config.residual_mode == "attnres":
+                            es_r = self.core.attnres_aggregate(
+                                gs.history_bufs[: loop_r + 2],
+                                self.core.depth_queries[self.core.n_loops - 1 + loop_r],
+                            )
+                        else:
+                            es_r = gs.history_bufs[loop_r + 1]
+                        gs.exit_state_buf.copy_(es_r)
+                else:
+                    if self.core.config.residual_mode == "attnres":
+                        es_r = self.core.attnres_aggregate(
+                            gs.history_bufs[: loop_r + 2],
+                            self.core.depth_queries[self.core.n_loops - 1 + loop_r],
+                        )
+                    else:
+                        es_r = gs.history_bufs[loop_r + 1]
+                    gs.exit_state_buf.copy_(es_r)
+
+            return _fn_loop_r
+
+        def _fn_coda() -> None:
+            c_h = gs.exit_state_buf
+            for idx, block in enumerate(self.coda):
+                c_h, _ = block(
+                    c_h,
+                    cos=gs.cos_buf,
+                    sin=gs.sin_buf,
+                    attn_mask=attn_mask_buf,
+                    past_len=0,
+                    use_cache=False,
+                    static_kv=coda_kv_slice[idx],
+                    kv_write_pos=gs.kv_write_pos_buf,
+                )
+            gs.logits_buf.copy_(self.lm_head(self.final_norm(c_h)))
+
+        loop_fns = [_make_loop_fn(r) for r in range(1, eff_loops)]
+
+        if self._graph_pool is None:
+            self._graph_pool = torch.cuda.graph_pool_handle()
+
+        warmup_stream = _get_warmup_stream(device)
+        warmup_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(warmup_stream):
+            for _ in range(2):
+                _fn_loop0()
+                for fn_r in loop_fns:
+                    fn_r()
+                _fn_coda()
+        torch.cuda.current_stream(device).wait_stream(warmup_stream)
+
+        g_loop0 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_loop0, pool=self._graph_pool):
+            _fn_loop0()
+
+        g_loops: List[torch.cuda.CUDAGraph] = []
+        for fn_r in loop_fns:
+            g_r = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_r, pool=self._graph_pool):
+                fn_r()
+            g_loops.append(g_r)
+
+        g_coda = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_coda, pool=self._graph_pool):
+            _fn_coda()
+
+        if has_engram:
+            assert gs.engram_prev_tokens_buf is not None
+            assert saved_prev is not None
+            gs.engram_prev_tokens_buf.copy_(saved_prev)
+            if pad_len > 0 and saved_conv is not None and gs.engram_conv_state_buf is not None:
+                gs.engram_conv_state_buf.copy_(saved_conv)
+
+        bucket = _GraphBucket(
+            bucket_cap=bucket_cap,
+            eff_loops=eff_loops,
+            storage_sig=ws.storage_signature(),
+            pos_range=pos_range,
+            attn_mask_buf=attn_mask_buf,
+            g_loop0=g_loop0,
+            g_loops=g_loops,
+            g_coda=g_coda,
+        )
+        self._graph_buckets[(bucket_cap, eff_loops)] = bucket
+        return bucket
+
+    @staticmethod
+    def _load_engram_buffers(
+        gs: _GraphRuntimeBuffers,
+        engram_state: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        pad_len: int,
+    ) -> None:
+        assert gs.engram_prev_tokens_buf is not None
+        assert gs.engram_conv_state_buf is not None
+        if engram_state is not None:
+            prev_toks, conv_st = engram_state
+            if prev_toks is None:
+                gs.engram_prev_tokens_buf.fill_(-1)
+            elif prev_toks.shape[1] == 2:
+                gs.engram_prev_tokens_buf.copy_(prev_toks)
+            elif prev_toks.shape[1] < 2:
+                gs.engram_prev_tokens_buf.fill_(-1)
+                if prev_toks.shape[1] > 0:
+                    gs.engram_prev_tokens_buf[:, -prev_toks.shape[1] :].copy_(prev_toks)
+            else:
+                gs.engram_prev_tokens_buf.copy_(prev_toks[:, -2:])
+
+            if pad_len > 0:
+                if conv_st is not None:
+                    gs.engram_conv_state_buf.copy_(conv_st)
+                else:
+                    gs.engram_conv_state_buf.zero_()
+        else:
+            gs.engram_prev_tokens_buf.fill_(-1)
+            if pad_len > 0:
+                gs.engram_conv_state_buf.zero_()
+
     @torch.compiler.disable
     def forward_inference(
         self,
@@ -831,13 +1587,11 @@ class MyLLMLoopMoE(nn.Module):
         doc_ids: Optional[torch.Tensor] = None,
         use_cache: bool = True,
     ) -> Dict[str, Any]:
-        _, seq_len = input_ids.shape
+        bsz, seq_len = input_ids.shape
         device = input_ids.device
 
         past_len = int(kv_cache["past_len"]) if kv_cache is not None else 0
-        prelude_past = kv_cache["prelude_kv"] if kv_cache is not None else [None] * self.config.n_prelude
-        core_past = kv_cache["core_kv"] if kv_cache is not None else [None] * self.config.n_core_layers
-        coda_past = kv_cache["coda_kv"] if kv_cache is not None else [None] * self.config.n_coda
+        kv_len = past_len + seq_len
         engram_state = kv_cache["engram_state"] if kv_cache is not None else None
 
         threshold = (
@@ -846,16 +1600,251 @@ class MyLLMLoopMoE(nn.Module):
             else float(self.config.early_exit_threshold)
         )
 
+        use_static_path = (
+            self._inference_prepared
+            and use_cache
+            and self.config.loop_kv_mode == "reuse_loop0"
+        )
+
+        if use_static_path:
+            h_dtype = (
+                torch.get_autocast_dtype(device.type)
+                if torch.is_autocast_enabled(device.type)
+                else self.tok_embeddings.weight.dtype
+            )
+            can_cuda_graph = (
+                self._cuda_graph_enabled
+                and not self.training
+                and not torch.is_grad_enabled()
+                and bsz == 1
+                and seq_len == 1
+                and device.type == "cuda"
+                and doc_ids is None
+                and attention_mask is None
+                and kv_len <= self._max_graph_kv_cap
+                and (not torch.is_autocast_enabled("cuda") or self.tok_embeddings.weight.dtype == h_dtype)
+            )
+            bucket_cap = 0
+            needed_cap = kv_len
+            if can_cuda_graph:
+                bucket_cap = 128
+                while bucket_cap < kv_len:
+                    bucket_cap *= 2
+                bucket_cap = min(bucket_cap, self._max_graph_kv_cap)
+                needed_cap = max(kv_len, bucket_cap)
+
+            ws = self._ensure_static_workspace(
+                bsz=bsz,
+                needed_cap=needed_cap,
+                device=device,
+                dtype=h_dtype,
+                kv_cache=kv_cache,
+                past_len=past_len,
+            )
+
+            if can_cuda_graph:
+                if (
+                    kv_len > self.rotary_emb.max_seq_len_cached
+                    or self.rotary_emb.cos_cached.device != device
+                ):
+                    self.rotary_emb._build_cache(
+                        max(kv_len, self.rotary_emb.max_position_embeddings),
+                        device=device,
+                    )
+
+                eff_loops = self.core.effective_n_loops
+                gs = self._ensure_graph_runtime_buffers(device=device, dtype=h_dtype)
+                bkey = (bucket_cap, eff_loops)
+                bucket = self._graph_buckets.get(bkey)
+                cur_sig = ws.storage_signature()
+                if bucket is None or bucket.storage_sig != cur_sig:
+                    if bucket is not None and bucket.storage_sig != cur_sig:
+                        self._graph_buckets.clear()
+                    bucket = self._capture_graph_bucket(
+                        bucket_cap=bucket_cap,
+                        eff_loops=eff_loops,
+                        ws=ws,
+                        gs=gs,
+                        past_len=past_len,
+                        input_ids=input_ids,
+                        engram_state=engram_state,
+                    )
+
+                has_engram = (self.engram is not None) and (self.config.n_prelude > 0)
+                pad_len = (self.engram.kernel_size - 1) if has_engram else 0
+                if has_engram:
+                    self._load_engram_buffers(gs, engram_state, pad_len)
+
+                gs.input_ids_buf.copy_(input_ids)
+                gs.cos_buf.copy_(self.rotary_emb.cos_cached[past_len:kv_len].view(1, 1, 1, -1))
+                gs.sin_buf.copy_(self.rotary_emb.sin_cached[past_len:kv_len].view(1, 1, 1, -1))
+                gs.kv_write_pos_buf.fill_(past_len)
+                gs.kv_len_buf.fill_(kv_len)
+                torch.lt(bucket.pos_range, gs.kv_len_buf, out=bucket.attn_mask_buf)
+
+                bucket.g_loop0.replay()
+
+                exit_step_val = eff_loops
+                if eff_loops > 1:
+                    if self.config.use_early_exit:
+                        thr_f32 = (
+                            struct.unpack("f", struct.pack("f", threshold))[0]
+                            if (math.isfinite(threshold) and abs(threshold) <= 3.4e38)
+                            else threshold
+                        )
+                        if float(gs.cum_p_buf[0, 0, 0].item()) >= thr_f32:
+                            exit_step_val = 1
+                        else:
+                            for r in range(1, eff_loops):
+                                bucket.g_loops[r - 1].replay()
+                                if r < eff_loops - 1:
+                                    if float(gs.cum_p_buf[0, 0, 0].item()) >= thr_f32:
+                                        exit_step_val = r + 1
+                                        break
+                    else:
+                        for r in range(1, eff_loops):
+                            bucket.g_loops[r - 1].replay()
+
+                bucket.g_coda.replay()
+
+                new_engram_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+                if has_engram:
+                    assert gs.engram_prev_tokens_buf is not None
+                    assert gs.engram_conv_state_buf is not None
+                    new_engram_state = (
+                        gs.engram_prev_tokens_buf.clone(),
+                        gs.engram_conv_state_buf.clone()
+                        if pad_len > 0
+                        else gs.engram_conv_state_buf[:, :0, :].clone(),
+                    )
+
+                new_cache = ws.build_cache_dict(kv_len=kv_len, engram_state=new_engram_state)
+                exit_steps_t = self._get_exit_steps_const(device, exit_step_val)
+                return _InferenceOutput(
+                    {
+                        "logits": gs.logits_buf.clone(),
+                        "kv_cache": new_cache,
+                        "exit_steps": exit_steps_t,
+                    },
+                    _exit_step_int=exit_step_val,
+                )
+
+            # Eager static KV path (prefill, bsz > 1, doc_ids/mask, kv_len > max_graph_kv_cap, or CUDA Graph disabled)
+            h = self.tok_embeddings(input_ids)
+            if torch.is_autocast_enabled(h.device.type):
+                h = h.to(torch.get_autocast_dtype(h.device.type))
+            cos_all, sin_all = self.rotary_emb(h, seq_len=kv_len)
+            cos = cos_all[:, :, past_len:kv_len, :]
+            sin = sin_all[:, :, past_len:kv_len, :]
+            if cos.dtype != h.dtype:
+                cos = cos.to(h.dtype)
+                sin = sin.to(h.dtype)
+
+            attn_mask = self.build_attention_mask(
+                q_len=seq_len,
+                kv_len=kv_len,
+                device=device,
+                doc_ids=doc_ids,
+                attention_mask=attention_mask,
+                past_len=past_len,
+            )
+
+            new_engram_state = None
+            engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+            use_mgah = bool(
+                self.config.use_early_exit
+                and getattr(self.config, "use_memory_guided_halting", True)
+                and self.engram is not None
+            )
+            for idx, block in enumerate(self.prelude):
+                h, _ = block(
+                    h,
+                    cos=cos,
+                    sin=sin,
+                    attn_mask=attn_mask,
+                    past_len=past_len,
+                    use_cache=True,
+                    static_kv=ws.prelude_kv[idx],
+                )
+                if idx == 0 and self.engram is not None:
+                    prev_toks, conv_st = engram_state if engram_state is not None else (None, None)
+                    if use_mgah:
+                        h, new_engram_state, engram_signals = self.engram(
+                            h,
+                            input_ids,
+                            doc_ids=doc_ids,
+                            prev_tokens=prev_toks,
+                            conv_state=conv_st,
+                            use_cache=True,
+                            return_signals=True,
+                        )
+                    else:
+                        h, new_engram_state = self.engram(
+                            h,
+                            input_ids,
+                            doc_ids=doc_ids,
+                            prev_tokens=prev_toks,
+                            conv_state=conv_st,
+                            use_cache=True,
+                        )
+
+            mem_features = (
+                self._compute_mem_features(engram_signals)
+                if (use_mgah and engram_signals is not None)
+                else None
+            )
+
+            exit_state, _, exit_steps = self.core.forward_inference(
+                h,
+                cos=cos,
+                sin=sin,
+                attn_mask=attn_mask,
+                kv_cache=None,
+                past_len=past_len,
+                early_exit_threshold=threshold,
+                use_cache=True,
+                mem_features=mem_features,
+                static_core_kv=ws.core_kv,
+            )
+
+            c_h = exit_state
+            for idx, block in enumerate(self.coda):
+                c_h, _ = block(
+                    c_h,
+                    cos=cos,
+                    sin=sin,
+                    attn_mask=attn_mask,
+                    past_len=past_len,
+                    use_cache=True,
+                    static_kv=ws.coda_kv[idx],
+                )
+
+            logits = self.lm_head(self.final_norm(c_h))
+            new_cache = ws.build_cache_dict(kv_len=kv_len, engram_state=new_engram_state)
+            return {
+                "logits": logits,
+                "kv_cache": new_cache,
+                "exit_steps": exit_steps,
+            }
+
+        # Standard legacy eager path (unprepared model, use_cache=False, or loop_kv_mode != "reuse_loop0")
+        prelude_past = kv_cache["prelude_kv"] if kv_cache is not None else [None] * self.config.n_prelude
+        core_past = kv_cache["core_kv"] if kv_cache is not None else [None] * self.config.n_core_layers
+        coda_past = kv_cache["coda_kv"] if kv_cache is not None else [None] * self.config.n_coda
+
         h = self.tok_embeddings(input_ids)
         if torch.is_autocast_enabled(h.device.type):
             h = h.to(torch.get_autocast_dtype(h.device.type))
-        cos_all, sin_all = self.rotary_emb(h, seq_len=past_len + seq_len)
-        cos = cos_all[:, :, past_len : past_len + seq_len, :]
-        sin = sin_all[:, :, past_len : past_len + seq_len, :]
+        cos_all, sin_all = self.rotary_emb(h, seq_len=kv_len)
+        cos = cos_all[:, :, past_len:kv_len, :]
+        sin = sin_all[:, :, past_len:kv_len, :]
+        if cos.dtype != h.dtype:
+            cos = cos.to(h.dtype)
+            sin = sin.to(h.dtype)
 
         attn_mask = self.build_attention_mask(
             q_len=seq_len,
-            kv_len=past_len + seq_len,
+            kv_len=kv_len,
             device=device,
             doc_ids=doc_ids,
             attention_mask=attention_mask,
@@ -864,7 +1853,7 @@ class MyLLMLoopMoE(nn.Module):
 
         new_prelude_kv: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
         new_engram_state = None
-        engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        engram_signals = None
         use_mgah = bool(
             self.config.use_early_exit
             and getattr(self.config, "use_memory_guided_halting", True)
@@ -903,11 +1892,11 @@ class MyLLMLoopMoE(nn.Module):
                         use_cache=True,
                     )
 
-        mem_features: Optional[torch.Tensor] = None
-        if use_mgah and engram_signals is not None:
-            mem_features, _, _ = self._compute_memory_guidance(
-                engram_signals, valid_mask=None, update_ema=False
-            )
+        mem_features = (
+            self._compute_mem_features(engram_signals)
+            if (use_mgah and engram_signals is not None)
+            else None
+        )
 
         exit_state, new_core_kv, exit_steps = self.core.forward_inference(
             h,
@@ -939,7 +1928,7 @@ class MyLLMLoopMoE(nn.Module):
 
         new_cache = (
             {
-                "past_len": past_len + seq_len,
+                "past_len": kv_len,
                 "prelude_kv": new_prelude_kv,
                 "core_kv": new_core_kv,
                 "coda_kv": new_coda_kv,
@@ -1059,7 +2048,21 @@ class MyLLMLoopMoE(nn.Module):
 
         k = int(top_k)
         if 0 < k < next_logits.numel():
-            kth_val = torch.topk(next_logits, k).values[-1]
+            topk_vals, topk_idx = torch.topk(next_logits, k)
+            kth_val = topk_vals[-1]
+            if torch.isfinite(topk_vals[0]) and torch.isfinite(kth_val):
+                if 0.0 < top_p < 1.0:
+                    topk_probs = F.softmax(topk_vals, dim=-1)
+                    cum_probs = torch.cumsum(topk_probs, dim=-1)
+                    remove_mask = cum_probs > top_p
+                    remove_mask[..., 1:] = remove_mask[..., :-1].clone()
+                    remove_mask[..., 0] = False
+                    topk_vals = topk_vals.masked_fill(remove_mask, float("-inf"))
+                probs = F.softmax(topk_vals, dim=-1)
+                if (not torch.isfinite(probs).all()) or float(probs.sum().item()) <= 0.0:
+                    return int(topk_idx[torch.argmax(topk_vals, dim=-1)].item())
+                picked = torch.multinomial(probs, num_samples=1)
+                return int(topk_idx[picked].item())
             if torch.isfinite(kth_val):
                 next_logits = next_logits.masked_fill(next_logits < kth_val, float("-inf"))
 
@@ -1154,7 +2157,8 @@ class MyLLMLoopMoE(nn.Module):
                 if step_idx + 1 >= max_new_tokens:
                     break
 
-                step_input = torch.tensor([[next_id]], device=input_ids.device, dtype=torch.long)
+                step_input = torch.empty((1, 1), device=input_ids.device, dtype=torch.long)
+                step_input.fill_(next_id)
                 step_out = self.forward_inference(
                     step_input,
                     kv_cache=kv_cache,
@@ -1163,7 +2167,11 @@ class MyLLMLoopMoE(nn.Module):
                 )
                 kv_cache = step_out["kv_cache"]
                 last_logits = step_out["logits"][:, -1, :]
-                last_exit_step = int(step_out["exit_steps"][0, 0].item())
+                last_exit_step = (
+                    step_out._exit_step_int
+                    if getattr(step_out, "_exit_step_int", None) is not None
+                    else int(step_out["exit_steps"][0, 0].item())
+                )
         finally:
             if was_training:
                 self.train()
@@ -1248,7 +2256,8 @@ class MyLLMLoopMoE(nn.Module):
                 if step_idx + 1 >= max_new_tokens:
                     break
 
-                step_input = torch.tensor([[next_id]], device=input_ids.device, dtype=torch.long)
+                step_input = torch.empty((1, 1), device=input_ids.device, dtype=torch.long)
+                step_input.fill_(next_id)
                 step_out = self.forward_inference(
                     step_input,
                     kv_cache=kv_cache,
@@ -1257,7 +2266,11 @@ class MyLLMLoopMoE(nn.Module):
                 )
                 kv_cache = step_out["kv_cache"]
                 last_logits = step_out["logits"][:, -1, :]
-                last_exit_step = int(step_out["exit_steps"][0, 0].item())
+                last_exit_step = (
+                    step_out._exit_step_int
+                    if getattr(step_out, "_exit_step_int", None) is not None
+                    else int(step_out["exit_steps"][0, 0].item())
+                )
 
             n_gen = len(token_exit_steps)
             avg_exit = float(sum(token_exit_steps) / n_gen) if n_gen > 0 else 0.0
