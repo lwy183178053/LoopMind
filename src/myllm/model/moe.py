@@ -17,6 +17,9 @@ class FineGrainedMoE(nn.Module):
         super().__init__()
         self.d_model = config.d_model
         self.d_ff_expert = config.d_ff_expert
+        self.d_ff_shared_expert = int(
+            getattr(config, "d_ff_shared_expert", None) or config.d_ff_expert
+        )
         self.n_shared_experts = config.n_shared_experts
         self.n_routed_experts = config.n_routed_experts
         self.top_k = config.top_k
@@ -28,10 +31,10 @@ class FineGrainedMoE(nn.Module):
         )
 
         if self.n_shared_experts == 1:
-            self.shared_expert = SwiGLU(self.d_model, self.d_ff_expert)
+            self.shared_expert = SwiGLU(self.d_model, self.d_ff_shared_expert)
         else:
             self.shared_expert = nn.ModuleList(
-                [SwiGLU(self.d_model, self.d_ff_expert) for _ in range(self.n_shared_experts)]
+                [SwiGLU(self.d_model, self.d_ff_shared_expert) for _ in range(self.n_shared_experts)]
             )
 
         self.routed_experts = nn.ModuleList(

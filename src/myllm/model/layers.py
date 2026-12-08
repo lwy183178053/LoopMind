@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -31,22 +32,33 @@ class RMSNorm(nn.Module):
 
 
 class RotaryEmbedding(nn.Module):
-    """Rotary Position Embedding (RoPE) with dynamic sequence extension."""
+    """Rotary Position Embedding (RoPE) with dynamic sequence extension and optional YaRN scaling."""
 
     def __init__(
         self,
         dim: int,
         max_position_embeddings: int = 1024,
         base: float = 50000.0,
+        yarn_factor: float = 1.0,
+        yarn_original_max_position_embeddings: int = 32768,
+        yarn_beta_fast: float = 32.0,
+        yarn_beta_slow: float = 1.0,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.max_position_embeddings = max_position_embeddings
         self.base = float(base)
-
-        inv_freq = 1.0 / (
-            self.base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
+        self.yarn_factor = float(yarn_factor)
+        self.yarn_original_max_position_embeddings = int(yarn_original_max_position_embeddings)
+        self.yarn_beta_fast = float(yarn_beta_fast)
+        self.yarn_beta_slow = float(yarn_beta_slow)
+        self.mscale = (
+            0.1 * math.log(self.yarn_factor) + 1.0
+            if self.yarn_factor > 1.0
+            else 1.0
         )
+
+        inv_freq = self._compute_inv_freq(device=torch.device("cpu"))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.max_seq_len_cached = 0
         self.register_buffer(
@@ -61,8 +73,33 @@ class RotaryEmbedding(nn.Module):
         )
         self._build_cache(max_position_embeddings, device=inv_freq.device)
 
+    def _compute_inv_freq(self, device: torch.device) -> torch.Tensor:
+        pos_freqs = self.base ** (
+            torch.arange(0, self.dim, 2, device=device, dtype=torch.float32) / self.dim
+        )
+        inv_freq_extrap = 1.0 / pos_freqs
+        if self.yarn_factor <= 1.0:
+            return inv_freq_extrap
+
+        # Standard YaRN (Peng et al., 2023): keep high frequencies untouched, interpolate low frequencies
+        inv_freq_interp = 1.0 / (self.yarn_factor * pos_freqs)
+        orig_max = max(1, self.yarn_original_max_position_embeddings)
+
+        def _corr_dim(num_rotations: float) -> float:
+            return (
+                self.dim * math.log(orig_max / (num_rotations * 2.0 * math.pi))
+            ) / (2.0 * math.log(self.base))
+
+        low = max(math.floor(_corr_dim(self.yarn_beta_fast)), 0)
+        high = min(math.ceil(_corr_dim(self.yarn_beta_slow)), self.dim // 2 - 1)
+        if low >= high:
+            high = low + 0.001
+        dims = torch.arange(self.dim // 2, device=device, dtype=torch.float32)
+        ramp = ((dims - low) / (high - low)).clamp(0.0, 1.0)
+        return inv_freq_extrap * (1.0 - ramp) + inv_freq_interp * ramp
+
     def _apply(self, fn, recurse: bool = True):
-        """Preserve exact FP32 RoPE frequencies & sin/cos cache even when `.to(dtype=bf16/fp16)` is called."""
+        """Preserve exact FP32 RoPE/YaRN frequencies & sin/cos cache even when `.to(dtype=bf16/fp16)` is called."""
         cached_len = max(self.max_position_embeddings, int(self.max_seq_len_cached))
         ret = super()._apply(fn, recurse=recurse)
         dev = self.inv_freq.device
@@ -71,9 +108,7 @@ class RotaryEmbedding(nn.Module):
             or self.cos_cached.dtype != torch.float32
             or self.sin_cached.dtype != torch.float32
         ):
-            self.inv_freq = 1.0 / (
-                self.base ** (torch.arange(0, self.dim, 2, device=dev, dtype=torch.float32) / self.dim)
-            )
+            self.inv_freq = self._compute_inv_freq(device=dev)
             self.max_seq_len_cached = 0
             self._build_cache(cached_len, device=dev)
         return ret
@@ -84,8 +119,12 @@ class RotaryEmbedding(nn.Module):
         t = torch.arange(seq_len, device=device, dtype=torch.float32)
         freqs = torch.outer(t, self.inv_freq.to(device))
         emb = torch.cat((freqs, freqs), dim=-1)
-        self.cos_cached = emb.cos()
-        self.sin_cached = emb.sin()
+        if self.mscale != 1.0:
+            self.cos_cached = emb.cos() * self.mscale
+            self.sin_cached = emb.sin() * self.mscale
+        else:
+            self.cos_cached = emb.cos()
+            self.sin_cached = emb.sin()
         self.max_seq_len_cached = seq_len
 
     def forward(

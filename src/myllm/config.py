@@ -15,15 +15,23 @@ class ModelConfig:
     n_q_heads: int = 16
     n_kv_heads: int = 4
     head_dim: int = 64
+    use_qk_norm: bool = True
+    use_gated_attn: bool = False
     rope_theta: float = 50000.0
+    yarn_factor: float = 1.0
+    yarn_original_max_position_embeddings: int = 32768
+    yarn_beta_fast: float = 32.0
+    yarn_beta_slow: float = 1.0
     n_prelude: int = 2
     n_coda: int = 2
     n_core_layers: int = 6
     n_loops: int = 4
+    active_loops: Optional[int] = None
     early_exit_threshold: float = 0.8
     loop_kv_mode: str = "reuse_loop0"
     d_ff_dense: int = 2816
     n_shared_experts: int = 1
+    d_ff_shared_expert: Optional[int] = None
     n_routed_experts: int = 8
     top_k: int = 2
     d_ff_expert: int = 1280
@@ -48,9 +56,12 @@ class ModelConfig:
     loop_independent_router: bool = True
     loop_gated_update: bool = True
     residual_mode: str = "attnres"
+    init_mode: str = "fixed"
     use_mtp: bool = False
     grad_checkpoint: bool = True
     coda_grad_checkpoint: bool = False
+    use_chunked_ce: bool = False
+    ce_chunk_size: int = 2048
     # MoE balancing hyperparameters
     moe_bias_gamma: float = 0.001
     moe_aux_loss_weight: float = 1e-4

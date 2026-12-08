@@ -80,7 +80,13 @@ def _resolve_existing_path(
     if p.exists():
         return p
 
-    bases = (anchor_dir, anchor_dir.parent, anchor_dir.parent.parent, Path.cwd())
+    anchor_bases = (
+        anchor_dir,
+        anchor_dir.parent,
+        anchor_dir.parent.parent,
+        anchor_dir.parent.parent.parent,
+    )
+    bases = anchor_bases + (Path.cwd(),)
     if rel_path:
         rel_parts = [seg for seg in re.split(r"[\\/]+", str(rel_path)) if seg and seg != "."]
         if rel_parts:
@@ -89,16 +95,18 @@ def _resolve_existing_path(
                 if cand.exists():
                     return cand
 
-    # Cross-platform fallback (e.g., Linux '/root/.../checkpoints/stage1/final' loaded on Windows)
+    # Cross-platform fallback (e.g., Linux '/root/.../checkpoints/stage1/final' loaded on Windows).
+    # Always prefer paths anchored near `anchor_dir` before falling back to `Path.cwd()`.
     raw_no_drive = re.sub(r"^[A-Za-z]:", "", str(raw_path))
     parts = [seg for seg in re.split(r"[\\/]+", raw_no_drive) if seg and seg != "."]
-    for k in (3, 2, 1):
-        if len(parts) >= k:
-            tail = parts[-k:]
-            for base in bases:
-                cand = base.joinpath(*tail).resolve()
-                if cand.exists():
-                    return cand
+    for base_group in (anchor_bases, (Path.cwd(),)):
+        for k in (3, 2, 1):
+            if len(parts) >= k:
+                tail = parts[-k:]
+                for base in base_group:
+                    cand = base.joinpath(*tail).resolve()
+                    if cand.exists():
+                        return cand
     return p
 
 

@@ -30,8 +30,15 @@ class GQAAttention(nn.Module):
         self.v_proj = nn.Linear(self.d_model, self.n_kv_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.n_q_heads * self.head_dim, self.d_model, bias=False)
 
-        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.use_qk_norm = bool(getattr(config, "use_qk_norm", True))
+        if self.use_qk_norm:
+            self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+        # Pure Gated Attention (output gating Y * sigmoid(W_g x)): 100% FlashAttention-2 compatible
+        self.use_gated_attn = bool(getattr(config, "use_gated_attn", False))
+        if self.use_gated_attn:
+            self.g_proj = nn.Linear(self.d_model, self.n_q_heads * self.head_dim, bias=False)
 
     def forward(
         self,
@@ -47,7 +54,8 @@ class GQAAttention(nn.Module):
         bsz, q_len, _ = x.shape
 
         q = self.q_proj(x).view(bsz, q_len, self.n_q_heads, self.head_dim).transpose(1, 2)
-        q = self.q_norm(q)
+        if self.use_qk_norm:
+            q = self.q_norm(q)
 
         if reuse_kv is not None:
             q, _ = apply_rotary_pos_emb(q, None, cos, sin)
@@ -56,7 +64,8 @@ class GQAAttention(nn.Module):
         else:
             k = self.k_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
             v = self.v_proj(x).view(bsz, q_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
-            k = self.k_norm(k)
+            if self.use_qk_norm:
+                k = self.k_norm(k)
             q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
             if kv_cache is not None:
@@ -119,4 +128,7 @@ class GQAAttention(nn.Module):
             )
 
         out = out.transpose(1, 2).contiguous().view(bsz, q_len, self.n_q_heads * self.head_dim)
+        if self.use_gated_attn:
+            gate = torch.sigmoid(self.g_proj(x).float()).to(out.dtype)
+            out = out * gate
         return self.o_proj(out), new_kv

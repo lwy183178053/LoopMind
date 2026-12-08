@@ -1,0 +1,132 @@
+# LoopMind v2 (灵环 2B) — Stage 1C: 32K Long-Context ABF + Final WSD Cosine Decay (18B -> 22B tokens)
+# Resumes from Stage 1B `stable_end` (step 68,670) onto 32K long-context high-purity corpus
+# (`rope_theta: 1000000.0`, `use_chunked_ce: true`, `grad_checkpoint: true`, `coda_grad_checkpoint: true`).
+# Batch: 1 x 8 x 32768 = 262,144 tokens/step -> steps 68,670 -> 83,920 (~4.0B tokens, decays to 0.05x LR).
+# Zero-shot 128K inference: set `yarn_factor: 4.0` (with `yarn_original_max_position_embeddings: 32768`).
+
+model:
+  model_name: LoopMind-2B-v2
+  vocab_size: 49152
+  d_model: 2048
+  max_seq_len: 32768
+  n_q_heads: 16
+  n_kv_heads: 4
+  head_dim: 128
+  use_qk_norm: true
+  use_gated_attn: true
+  rope_theta: 1000000.0
+  yarn_factor: 1.0
+  yarn_original_max_position_embeddings: 32768
+  yarn_beta_fast: 32.0
+  yarn_beta_slow: 1.0
+  n_prelude: 4
+  n_core_layers: 10
+  n_coda: 4
+  n_loops: 3
+  active_loops: null
+  early_exit_threshold: 0.78
+  loop_kv_mode: reuse_loop0
+  d_ff_dense: 5632
+  n_shared_experts: 1
+  d_ff_shared_expert: 1024
+  n_routed_experts: 24
+  top_k: 4
+  d_ff_expert: 1024
+  engram_buckets: 524288
+  engram_dim: 384
+  engram_conv_kernel: 4
+  rms_norm_eps: 1.0e-06
+  tie_word_embeddings: true
+  use_engram: true
+  use_moe: true
+  use_early_exit: true
+  early_exit_beta: 0.02
+  phase_a_aux_exit_weight: 0.15
+  phase_a_kl_scale: 0.10
+  use_memory_guided_halting: true
+  mgah_fast_prior:
+    - 0.70
+    - 0.22
+    - 0.08
+  mgah_deep_prior:
+    - 0.15
+    - 0.30
+    - 0.55
+  mgah_ema_momentum: 0.02
+  loop_independent_norm: true
+  loop_independent_router: true
+  loop_gated_update: true
+  residual_mode: attnres
+  init_mode: mup_depth_scaled
+  use_mtp: false
+  grad_checkpoint: true
+  coda_grad_checkpoint: true
+  use_chunked_ce: true
+  ce_chunk_size: 2048
+  moe_bias_gamma: 0.001
+  moe_aux_loss_weight: 0.0001
+  moe_z_loss_weight: 0.0001
+  pad_token_id: 0
+  bos_token_id: 1
+  eos_token_id: 2
+  im_start_token_id: 3
+  im_end_token_id: 4
+  unk_token_id: 5
+  think_start_token_id: 6
+  think_end_token_id: 7
+
+data:
+  raw_dir: data_v2/raw
+  cleaned_dir: data_v2/cleaned
+  tokenizer_dir: data_v2/tokenizer
+  processed_dir: data_v2/bucket_32k_000
+  vocab_size: 49152
+  max_seq_len: 32768
+  seed: 42
+
+train:
+  seed: 42
+  dtype: bfloat16
+  device: cuda
+  use_compile: true
+  use_bf16_weights: true
+  checkpoints_dir: checkpoints_v2_32k
+  logs_dir: logs_v2/stage1c_32k
+  keep_last_checkpoints: 2
+  pretrain_micro_batch_size: 1
+  pretrain_grad_accum_steps: 8
+  pretrain_total_steps: 83920
+  pretrain_warmup_steps: 1000
+  pretrain_phase_a_ratio: 0.591
+  pretrain_decay_start_ratio: 0.818
+  pretrain_save_stable_snapshot: false
+  pretrain_muon_lr: 0.003
+  pretrain_adamw_lr: 0.0006
+  pretrain_engram_lr_mult: 4.0
+  pretrain_weight_decay: 0.01
+  pretrain_min_lr_ratio: 0.05
+  pretrain_grad_clip: 1.0
+  pretrain_eval_interval: 500
+  pretrain_eval_max_batches: 24
+  pretrain_save_interval: 500
+  pretrain_log_interval: 10
+  pretrain_probe_interval: 2000
+  phase_b_prior:
+    - 0.45
+    - 0.33
+    - 0.22
+  probe_prompts:
+    - 请解释什么是机器学习中的注意力机制。
+    - 写一个Python函数判断一个正整数是否为质数。
+    - Explain why the sky appears blue in simple terms.
+
+serve:
+  host: 0.0.0.0
+  port: 8000
+  web_dir: web
+  default_device: cuda
+  default_early_exit_threshold: 0.78
+  default_max_new_tokens: 256
+  default_temperature: 0.7
+  default_top_p: 0.9
+  default_repetition_penalty: 1.1

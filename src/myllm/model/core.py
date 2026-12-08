@@ -141,6 +141,13 @@ class RecurrentCore(nn.Module):
 
         self.exit_gate = ExitGate(self.d_model, n_loops=self.n_loops, eps=eps)
 
+    @property
+    def effective_n_loops(self) -> int:
+        raw = getattr(self.config, "active_loops", None)
+        if raw is None:
+            return self.n_loops
+        return max(1, min(self.n_loops, int(raw)))
+
     def attnres_aggregate(
         self,
         history: List[torch.Tensor],
@@ -301,7 +308,8 @@ class RecurrentCore(nn.Module):
         mask_f = token_mask.float() if token_mask is not None else None
         denom = mask_f.sum().clamp_min(1.0) if mask_f is not None else None
 
-        for r in range(self.n_loops):
+        eff_loops = self.effective_n_loops
+        for r in range(eff_loops):
             if use_ckpt:
                 def _fn(
                     *tensors: torch.Tensor,
@@ -403,7 +411,7 @@ class RecurrentCore(nn.Module):
             gates_list.append(gates_layer)
 
         exit_probs = ExitGate.compute_exit_probs(lambdas)
-        n_total_moe = float(self.n_loops * self.n_core_layers)
+        n_total_moe = float(eff_loops * self.n_core_layers)
         stats = {
             "aux_loss": aux_total / n_total_moe,
             "z_loss": z_total / n_total_moe,
@@ -518,9 +526,10 @@ class RecurrentCore(nn.Module):
         kv_len = past_len + seq_len
         history: List[torch.Tensor] = [h_prelude]
 
+        eff_loops = self.effective_n_loops
         exited = torch.zeros((bsz, seq_len), dtype=torch.bool, device=device)
         exit_state = torch.zeros_like(h_prelude)
-        exit_steps = torch.full((bsz, seq_len), self.n_loops, dtype=torch.long, device=device)
+        exit_steps = torch.full((bsz, seq_len), eff_loops, dtype=torch.long, device=device)
 
         surv = torch.ones((bsz, seq_len, 1), dtype=torch.float32, device=device)
         cum_p = torch.zeros((bsz, seq_len, 1), dtype=torch.float32, device=device)
@@ -530,7 +539,7 @@ class RecurrentCore(nn.Module):
         ]
         use_reuse_mode = self.config.loop_kv_mode == "reuse_loop0"
 
-        for r in range(self.n_loops):
+        for r in range(eff_loops):
             # Only compact prefill with 4D masked SDPA once >= 25% of tokens have exited
             can_sparse_prefill = (
                 use_reuse_mode
@@ -586,7 +595,7 @@ class RecurrentCore(nn.Module):
                 mem_act = mem_features[:, active_pos, :] if mem_features is not None else None
                 lambda_act = self.exit_gate(x_act, mem_features=mem_act, loop_idx=r)
                 surv_act = surv[:, active_pos, :]
-                if r < self.n_loops - 1:
+                if r < eff_loops - 1:
                     p_act = surv_act * lambda_act
                     surv[:, active_pos, :] = (surv_act - p_act).clamp_min(0.0)
                 else:
@@ -594,7 +603,7 @@ class RecurrentCore(nn.Module):
                 cum_p[:, active_pos, :] = cum_p[:, active_pos, :] + p_act
                 cum_act = cum_p[0, active_pos, 0]
 
-                if r == self.n_loops - 1:
+                if r == eff_loops - 1:
                     exit_local = torch.ones_like(active_pos, dtype=torch.bool)
                 elif self.config.use_early_exit:
                     exit_local = cum_act >= early_exit_threshold
@@ -644,7 +653,7 @@ class RecurrentCore(nn.Module):
                 mem_act = mem_features[active_b] if mem_features is not None else None
                 lambda_act = self.exit_gate(x_act, mem_features=mem_act, loop_idx=r)
                 surv_act = surv[active_b]
-                if r < self.n_loops - 1:
+                if r < eff_loops - 1:
                     p_act = surv_act * lambda_act
                     surv[active_b] = (surv_act - p_act).clamp_min(0.0)
                 else:
@@ -652,7 +661,7 @@ class RecurrentCore(nn.Module):
                 cum_p[active_b] = cum_p[active_b] + p_act
                 cum_act = cum_p[active_b, 0, 0]
 
-                if r == self.n_loops - 1:
+                if r == eff_loops - 1:
                     exit_local = torch.ones_like(active_b, dtype=torch.bool)
                 elif self.config.use_early_exit:
                     exit_local = cum_act >= early_exit_threshold
@@ -696,14 +705,14 @@ class RecurrentCore(nn.Module):
                 history.append(x)
 
                 lambda_r = self.exit_gate(x, mem_features=mem_features, loop_idx=r)
-                if r < self.n_loops - 1:
+                if r < eff_loops - 1:
                     p_r = surv * lambda_r
                     surv = (surv - p_r).clamp_min(0.0)
                 else:
                     p_r = surv
                 cum_p = cum_p + p_r
 
-                if r == self.n_loops - 1:
+                if r == eff_loops - 1:
                     should_exit = ~exited
                 elif self.config.use_early_exit:
                     should_exit = (~exited) & (cum_p.squeeze(-1) >= early_exit_threshold)
