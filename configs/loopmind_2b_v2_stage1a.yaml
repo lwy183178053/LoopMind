@@ -5,7 +5,7 @@
 # Batch: 4 x 16 x 4096 = 262,144 tokens/step -> 38,150 steps ~= 10.0B tokens (WSD plateau 1.0x LR).
 
 model:
-  model_name: LoopMind-2B-v2
+  model_name: LoopMind-2.6B-v2
   vocab_size: 49152
   d_model: 2048
   max_seq_len: 4096
@@ -16,7 +16,7 @@ model:
   use_gated_attn: true
   rope_theta: 100000.0
   yarn_factor: 1.0
-  yarn_original_max_position_embeddings: 32768
+  yarn_original_max_position_embeddings: 65536
   yarn_beta_fast: 32.0
   yarn_beta_slow: 1.0
   n_prelude: 4

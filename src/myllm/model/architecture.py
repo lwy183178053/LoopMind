@@ -484,14 +484,19 @@ class MyLLMLoopMoE(nn.Module):
         device = input_ids.device
 
         cos, sin = self.rotary_emb(self.tok_embeddings.weight, seq_len=seq_len)
-        attn_mask = self.build_attention_mask(
-            q_len=seq_len,
-            kv_len=seq_len,
-            device=device,
-            doc_ids=doc_ids,
-            attention_mask=attention_mask,
-            past_len=0,
-        )
+        if bool(getattr(self.config, "use_flash_causal_only", False)):
+            # Long-context (e.g. 64K) full-block training: skip O(T^2) 4D bool mask (4.3 GB at 64K)
+            # so SDPA dispatches native O(T) FlashAttention-2 (`is_causal=True`).
+            attn_mask = None
+        else:
+            attn_mask = self.build_attention_mask(
+                q_len=seq_len,
+                kv_len=seq_len,
+                device=device,
+                doc_ids=doc_ids,
+                attention_mask=attention_mask,
+                past_len=0,
+            )
 
         token_mask: Optional[torch.Tensor]
         if attention_mask is not None:
@@ -713,14 +718,19 @@ class MyLLMLoopMoE(nn.Module):
         device = input_ids.device
 
         cos, sin = self.rotary_emb(self.tok_embeddings.weight, seq_len=seq_len)
-        attn_mask = self.build_attention_mask(
-            q_len=seq_len,
-            kv_len=seq_len,
-            device=device,
-            doc_ids=doc_ids,
-            attention_mask=attention_mask,
-            past_len=0,
-        )
+        if bool(getattr(self.config, "use_flash_causal_only", False)):
+            # Long-context (e.g. 64K) full-block training: skip O(T^2) 4D bool mask (4.3 GB at 64K)
+            # so SDPA dispatches native O(T) FlashAttention-2 (`is_causal=True`).
+            attn_mask = None
+        else:
+            attn_mask = self.build_attention_mask(
+                q_len=seq_len,
+                kv_len=seq_len,
+                device=device,
+                doc_ids=doc_ids,
+                attention_mask=attention_mask,
+                past_len=0,
+            )
         token_mask = attention_mask.bool() if attention_mask is not None else (labels != -100)
 
         use_mgah = bool(

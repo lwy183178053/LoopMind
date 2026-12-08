@@ -102,13 +102,19 @@ def test_v2_2b_meta_param_counts_and_optim_partition() -> None:
     for cfg_name in (
         "loopmind_2b_v2_stage1a.yaml",
         "loopmind_2b_v2_stage1b.yaml",
-        "loopmind_2b_v2_stage1c_32k.yaml",
+        "loopmind_2b_v2_stage1c_64k.yaml",
     ):
         cfg = load_config(PROJECT_ROOT / "configs" / cfg_name)
         assert cfg.model.vocab_size == 49152
         assert cfg.model.use_gated_attn is True
         assert cfg.model.use_qk_norm is True
         assert cfg.model.init_mode == "mup_depth_scaled"
+
+    cfg_1c = load_config(PROJECT_ROOT / "configs" / "loopmind_2b_v2_stage1c_64k.yaml")
+    assert cfg_1c.model.max_seq_len == 65536
+    assert cfg_1c.model.use_flash_causal_only is True
+    assert cfg_1c.model.use_chunked_ce is True
+    assert cfg_1c.model.yarn_original_max_position_embeddings == 65536
 
     cfg_1a = load_config(PROJECT_ROOT / "configs" / "loopmind_2b_v2_stage1a.yaml")
     with torch.device("meta"):
@@ -305,3 +311,35 @@ def test_v2_chunked_ce_exact_value_and_grad_parity(coda_ckpt: bool) -> None:
         atol=1e-4,
         rtol=1e-4,
     )
+
+
+def test_v2_64k_flash_causal_only_and_yarn_2x_128k() -> None:
+    torch.manual_seed(31)
+    cfg = _tiny_v2_config(
+        use_flash_causal_only=True,
+        use_chunked_ce=True,
+        ce_chunk_size=8,
+        active_loops=None,
+    )
+    model = MyLLMLoopMoE(cfg)
+    x = torch.randint(8, cfg.vocab_size, (2, 16))
+    y = x.clone()
+    doc_ids = torch.zeros_like(x)
+    out = model(x, labels=y, doc_ids=doc_ids, attention_mask=torch.ones_like(x), phase="B", early_exit_beta=0.02)
+    assert out.loss is not None and torch.isfinite(out.loss)
+    out.loss.backward()
+
+    # Fixed 64K -> 128K YaRN 2x extrapolation check
+    rope_64k_to_128k = RotaryEmbedding(
+        dim=128,
+        max_position_embeddings=256,
+        base=2_000_000.0,
+        yarn_factor=2.0,
+        yarn_original_max_position_embeddings=65536,
+    )
+    dummy = torch.zeros(1, 3, 128, dtype=torch.bfloat16)
+    pos_ids = torch.tensor([[0, 65535, 131071]], dtype=torch.long)
+    cos, sin = rope_64k_to_128k(dummy, position_ids=pos_ids)
+    assert torch.isfinite(cos).all() and torch.isfinite(sin).all()
+    expected_mscale = 0.1 * math.log(2.0) + 1.0
+    assert (cos.pow(2) + sin.pow(2)).mean().item() == pytest.approx(expected_mscale ** 2, rel=1e-4)

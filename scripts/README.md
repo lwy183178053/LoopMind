@@ -28,8 +28,8 @@
 
 | 脚本 | 职责 | 关键参数 |
 |---|---|---|
-| [`prepare_v2_rolling_data.py`](prepare_v2_rolling_data.py) | 训练 49K 词表并打包 2B/桶 预训练数据；默认启用网页脏标签清洗（`strip_web_markup=not is_code`）与紧凑 `runs_u32` 格式（~4.08 GB/桶）；支持流式连续多桶与本地 Parquet | `--train-tokenizer`, `--vocab-size 49152`, `--prefix bucket\|bucket_32k`, `--buckets 0-4`, `--bucket-tokens`, `--seq-len 4096\|32768`, `--source-mode streaming\|local`, `--local-parquet-glob`, `--compact-doc-ids` / `--full-doc-ids`, `--dry-run` |
-| [`push_v2_dataset_hf.py`](push_v2_dataset_hf.py) | 本地 SHA-256 校验、生成 `dataset_manifest.json`（含 `3.0 MB/s` Xet 上传 ETA），并推送词表/分桶/特色包至 HF 私有仓库 | `--data-root data_v2`, `--repo-id`, `--push-tokenizer`, `--prefix bucket\|bucket_32k`, `--buckets 0-4`, `--push-specialty`, `--all`, `--compress none\|zlib`, `--dry-run`, `--verify-remote` |
+| [`prepare_v2_rolling_data.py`](prepare_v2_rolling_data.py) | 训练 49K 词表并打包 2B/桶 预训练数据；默认启用网页脏标签清洗（`strip_web_markup=not is_code`）与紧凑 `runs_u32` 格式（~4.08 GB/桶）；支持流式连续多桶与本地 Parquet | `--train-tokenizer`, `--vocab-size 49152`, `--prefix bucket\|bucket_64k`, `--buckets 0-4`, `--bucket-tokens`, `--seq-len 4096\|65536`, `--source-mode streaming\|local`, `--local-parquet-glob`, `--compact-doc-ids` / `--full-doc-ids`, `--dry-run` |
+| [`push_v2_dataset_hf.py`](push_v2_dataset_hf.py) | 本地 SHA-256 校验、生成 `dataset_manifest.json`（含 `3.0 MB/s` Xet 上传 ETA），并推送词表/分桶/特色包至 HF 私有仓库 | `--data-root data_v2`, `--repo-id`, `--push-tokenizer`, `--prefix bucket\|bucket_64k`, `--buckets 0-4`, `--push-specialty`, `--all`, `--compress none\|zlib`, `--dry-run`, `--verify-remote` |
 | [`colab_hub_train_ctl.py`](colab_hub_train_ctl.py) | 无浏览器 `h3-hub` Colab GPU 控制器：抢占 `G4/H100/A100`、从 HF 拉取预打包桶（`--require-prepacked`）、生成 `logs_v2/runtime_config.yaml`、磁盘安全续训与去重 Checkpoint 同步 | `status`, `logs <node_id> --tail 40`, `stop <node_id>`, `launch --accel --fallback --config --prefix --buckets --require-prepacked --resume-from --reset-cursor` |
 
 > 完整操作步骤请参阅 [doc/V2_LOCAL_PREP_WORKFLOW.md](../doc/V2_LOCAL_PREP_WORKFLOW.md)。
@@ -41,6 +41,7 @@
 | 脚本 | 职责 | 关键参数 |
 |---|---|---|
 | [`prepare_specialty_data.py`](prepare_specialty_data.py) | 构建高审美前端 UI（Juice 反 AI Slop）与幽默/《S.H.I.T.》/知乎高赞数据包，输出便携 `raw/*.jsonl` 并可选分词至 32K 4K | `--tokenizer-dir`, `--out-dir`, `--reuse-humor`, `--keep-raw-cache`, `--seed` |
+| [`prepare_search_agent_data.py`](prepare_search_agent_data.py) | 构建**「不知道就调 `web_search` 查证、绝不瞎编」**中英多跳搜索反思 SFT + 反幻觉 DPO 数据集（词表无关，V1 & V2 通用） | `--out-root data/search_agent`, `--cmrc-max 4000`, `--hotpot-max 3000`, `--direct-max 1500` |
 | [`synthesize_specialty_data.py`](synthesize_specialty_data.py) | 对接任意 OpenAI 兼容接口（含 Colab LLM Hub）批量合成 Juice UI、`《S.H.I.T.》` 论文与去官腔幽默数据 | `--base-url`, `--api-key`, `--model`, `--mode design\|shit\|witty\|all`, `--count`, `--out` |
 
 ---

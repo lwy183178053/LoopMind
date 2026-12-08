@@ -1,9 +1,9 @@
-# LoopMind v2（灵环 2B）架构规格与单卡 A100 训练规划
+# LoopMind V2（灵环 2.6B）正式架构规格与训练定稿
 
-> **定位**：基于 LoopMind-325M 全流程验证经验与最新 Loop Transformer（如 GLM-5.4、Ouro）工程教训升级的下一代主力端侧/本地大模型。  
-> **目标硬件**：单张免费 NVIDIA A100（80GB 优先；兼容 40GB）或 **G4 Blackwell（96 GB，约 9~11 天吃满 20B）** 完成预训练与长上下文退火 + 本地 RTX 5070（12 GB）全速推理与 LoRA 后训练。  
-> **选定方案**：方案 A — **`d_model = 2048`，`4 : 10 : 4 × 3 轮`，细粒度 MoE `1 共享 + 24 路由 (Top-4)` + 纯 `Gated Attention` + DeepSeek 21% 配比 Engram (`524K × 384`)**（精确总参 **`2.62B` (`2,622,304,833`)** / 单字唯一激活 **`0.95B`**）。  
-> **状态**：✅ 全部架构改进、三阶段 YAML 配置（`configs/loopmind_2b_v2_stage1{a,b,c_32k}.yaml`）、本机紧凑打包与 HF Xet 同步流水线及单测已落地并验证通过；详见 [PROJECT_MAP.md](PROJECT_MAP.md) 与 [V2_LOCAL_PREP_WORKFLOW.md](V2_LOCAL_PREP_WORKFLOW.md)。
+> **定位**：LoopMind 正式主力版本 **V2（`LoopMind-2.6B`）**——固定 **`22B`** 全不重样预训练、原生 **`64K (65,536)`** 长上下文退火 + 推理固定 YaRN `2×` 无损外推 **`128K (131,072)`**。  
+> **目标硬件**：Colab `G4 Blackwell (96G)`（兜底 `H100 80G`）24/7 全自动接力预训练 + 本地 RTX 5070（12 GB）满载 `128K` 推理与后训练。  
+> **唯一锁定方案**：**`d_model = 2048`，`4 : 10 : 4 × 3 轮`，细粒度 MoE `1 共享 + 24 路由 (Top-4)` + 纯 `Gated Attention` + DeepSeek 21.1% 配比 Engram (`524K × 384`)**（精确总参 **`2.62B` (`2,622,304,833`)** / 单字唯一激活 **`0.95B`**）。  
+> **状态**：✅ 全部架构升级、三阶段固定配置（`configs/loopmind_2b_v2_stage1{a,b,c_64k}.yaml`）、64K FlashAttention-2 零掩码模式、搜索反思数据集（`search_agent`）与 24/7 Colab 托管流水线已全部落地。详见 [PROJECT_MAP.md](PROJECT_MAP.md) 与 [V2_LOCAL_PREP_WORKFLOW.md](V2_LOCAL_PREP_WORKFLOW.md)。
 
 ---
 
@@ -23,7 +23,7 @@
 | **特殊 Token 预留** | 控制 / 思考 / 工具 / 多模态 | 完整预留（见下节） | `0..7` 核心槽 + 词表末尾 64 个原子槽位（含 `<tool_call>`、`<\|vision_start\|>`、`<\|image_pad\|>` 等），未来零痛外挂 SigLIP |
 | **循环增强机制** | 门控 / 残差 / 早停 / KV | **GLM 逐 Token 门控 + Kimi AttnRes + MGAH 记忆引导早停 + `reuse_loop0` 完整历史 KV（+256 滑窗增量 KV）** | 保持 100% 全注意力 FlashAttention-2（不做 SWA 滑窗、不做稀疏索引复用，保证超长文多跳检索与工具定义不丢失） |
 | **初始化** | 参数初始化策略 | **μP + 残差输出深度缩放** | 输入矩阵 `std = 1 / sqrt(d_in)`，残差输出 `o_proj / down_proj` 额外除以 `sqrt(2 × 38)`；控制门保持零步恒等保护 |
-| **上下文扩展** | `max_seq_len` / `rope_theta` / `YaRN` | **实训 `4K → 16K → 32K (→ 可选 64K)`，推理 YaRN 免训外推 `128K`** | `rope_theta`: `100,000 → 1,000,000`；推理启 YaRN (`2×~4×` + 注意力温度补偿)，原生对接 128K Agent 生态 |
+| **上下文扩展** | `max_seq_len` / `rope_theta` / `YaRN` | **固定实训 `4K → 64K (65,536)`，推理固定 YaRN `2×` 外推 `128K (131,072)`** | `rope_theta`: `100,000 → 2,000,000`；Stage 1C 固定启用 `use_flash_causal_only: true`（$O(T)$ FlashAttention-2）+ `Chunked CE`；推理固定 `yarn_factor = 2.0` 无损外推 `128K` |
 
 ### 1.1 特殊 Token 词表槽位规划（与 `src/myllm/data/tokenizer.py` 严格对齐）
 `train_bilingual_tokenizer(..., include_reserved_specials=True)` 将 `SPECIAL_TOKENS` 固定在 `0..7`，并将 64 个 `RESERVED_SPECIAL_TOKENS` 严格追加在词表末尾（**v2 `49,152` 词表位于 `49088..49151`**；**v1 `32,832` 词表位于 `32768..32831`**）：
@@ -83,22 +83,17 @@
   - 后半段（Phase B-MGAH，`13B → 18B`）：启用 MGAH 记忆引导双先验（`fast_prior = [0.70, 0.22, 0.08]`，`deep_prior = [0.15, 0.30, 0.55]`），学会“简单词 1 轮秒过、难题 3 轮深思”。
 - **保存点**：在 `18B` 处保存满学习率完整优化器快照 `stable_end`。
 
-### Stage 1C：高质退火 + 渐进长上下文实训（`32K / 64K`）+ YaRN 免训外推 `128K`（最后 15% 语料，`18B → 22B` tokens，约 3~4 天）
-- **渐进扩窗实训（ABF）**：
-  1. `18B → 20.0B`：上下文 `8192 → 16384`，`rope_theta = 500,000`，语料切为超高纯度合成教材 + 数学推理 + 整仓库代码拼接；
-  2. `20.0B → 21.5B`：上下文 **`32768 (32K)`**，`rope_theta = 1,000,000`，全注意力 + 梯度检查点；
-  3. `21.5B → 22.0B`（A100 80GB 选冲项）：启用 **Chunked Cross-Entropy（分块算 Loss，避免 `65536 × 49152` FP32 logits 爆显存）** 跑少量 **`65536 (64K)`** 退火步数，WSD 余弦衰减至 `0.05× LR`，产出最终 **v2 超级底座**！
-- **推理免训外推至 `128K (131,072)`（YaRN）**：
-  - 对标 Qwen3 同款路线（原生实训 `32K` 或 `64K`，推理启用 **YaRN `factor = 2.0 ~ 4.0`** + `mscale` 注意力温度补偿）：
-  - **无需额外 128K 预训练**，高频位置编码保持不变（不伤语序与代码精度）、低频长程位置按比例平滑缩放，并补偿 QK-Norm 在超长文中的注意力尖锐度——直接对外提供完整 **`128K`** 窗口，无缝对接主流 Coding/Agent 框架（Cline、Cursor、OpenHands、Dify 等）！
+### Stage 1C：高质退火 + 固定原生 **`64K (65,536)`** 实训 + YaRN `2×` 无损外推 **`128K`**（最后 `4B` 全不重样语料，`18B → 22B` tokens）
+- **固定配置**：[`configs/loopmind_2b_v2_stage1c_64k.yaml`](../configs/loopmind_2b_v2_stage1c_64k.yaml)
+- **核心机制**：从 Stage 1B `stable_end`（step `68,670`）续训至 step `83,920`，上下文固定拉至原生 **`65,536 (64K)`**，`rope_theta = 2,000,000.0`，启用 **`use_flash_causal_only: true`**（跳过 `4.3 GB` 4D 掩码、直通 $O(T)$ FlashAttention-2）+ **`use_chunked_ce: true`**（`65536 × 49152` logits 显存 `12.9 GB → 0.4 GB`），WSD 余弦衰减至 `0.05× LR`，产出最终 **V2 超级底座**。
+- **推理固定外推至 `128K (131,072)`（YaRN `2×`）**：推理固定设置 `yarn_factor = 2.0`、`yarn_original_max_position_embeddings = 65536`，仅需 `2×` 平滑缩放 + `mscale` 温度补偿，几乎无损覆盖 `128K`，无缝对接主流 Coding/Agent 框架。
 
-### Stage 2 & 3：均衡后训练（本地 RTX 5070 或 A100 半天收官）
-- **Stage 2 Super-SFT（支持 4K ~ 16K）**：
-  - 均衡混训：**通用中英指令 35% + 深度 CoT (`<think>`) 35% + 工具调用 (`<tool_call>`) 20% + 长文检索/总结 10%** + **10% 预训练 Replay 防遗忘**。
-  - 解冻 LoRA (`r=32, alpha=64`) + 循环控制参数（`norms / gates / depth_queries / exit_gate / routers`）+ 特殊 Token 嵌入行（`0..15`），冻结 `routed_experts` 与 MGAH EMA。
-  - 训练同时支持开/关显式 `<think>` 思考模式。
-- **Stage 3 人类偏好对齐（DPO / SimPO）**：
-  - `Zhihu-RLHF` + `Infinity-Preference` + 代码/推理正负偏好对，拉齐自然中文对话质感、去“机器人味”与拒答/幻觉控制。
+### Stage 2 & 3：均衡后训练（融合「未知必搜 `web_search`」搜索反思 + 高审美/幽默品味）
+- **Stage 2 Super-SFT**：
+  - 均衡混训：**通用中英指令 30% + 深度 CoT (`<think>`) 25% + 工具调用 (`<tool_call>`) 15% + 搜索反思包（`search_agent`：未知/实时问题主动调用 `web_search` 查证、已知常识直答、无工具时坦诚拒编）15% + 特色高审美 UI/幽默构石 15%** + **10% 预训练 Replay 防遗忘**。
+  - 解冻 LoRA (`r=32, alpha=64`) + 循环控制参数（`norms / gates / depth_queries / exit_gate / routers`）+ 特殊 Token 嵌入行，冻结 `routed_experts` 与 MGAH EMA。
+- **Stage 3 人类偏好对齐（DPO）**：
+  - `Zhihu-RLHF` + `Infinity-Preference` + **反幻觉搜索 DPO（正：不确定必搜/诚实说明；负：自信瞎编）** + 高审美前端/去官腔偏好对。
 
 ---
 

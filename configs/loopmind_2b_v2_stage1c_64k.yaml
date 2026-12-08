@@ -1,22 +1,23 @@
-# LoopMind v2 (灵环 2B) — Stage 1C: 32K Long-Context ABF + Final WSD Cosine Decay (18B -> 22B tokens)
-# Resumes from Stage 1B `stable_end` (step 68,670) onto 32K long-context high-purity corpus
-# (`rope_theta: 1000000.0`, `use_chunked_ce: true`, `grad_checkpoint: true`, `coda_grad_checkpoint: true`).
-# Batch: 1 x 8 x 32768 = 262,144 tokens/step -> steps 68,670 -> 83,920 (~4.0B tokens, decays to 0.05x LR).
-# Zero-shot 128K inference: set `yarn_factor: 4.0` (with `yarn_original_max_position_embeddings: 32768`).
+# LoopMind-2.6B (V2) — Stage 1C: 原生 64K 长上下文扩窗 + WSD 退火收官 (18B -> 22B tokens)
+# 续训起点: Stage 1B `stable_end` (step 68,670, full LR) -> 全新未见 64K 长文/代码/数学桶 (`bucket_64k_000..001`, 4B tokens)
+# 核心配置: `max_seq_len: 65536`, `rope_theta: 2000000.0`, `use_flash_causal_only: true` (O(T) FlashAttention-2 零掩码),
+#           `use_chunked_ce: true` (logits 显存 12.9GB -> 0.4GB), `grad_checkpoint: true`, `coda_grad_checkpoint: true`
+# 批次: 1 x 4 x 65536 = 262,144 tokens/step -> steps 68,670 -> 83,920 (4.0B tokens, WSD 余弦衰减至 0.05x LR)
+# 推理固定外推: `yarn_factor: 2.0` + `yarn_original_max_position_embeddings: 65536` -> 无损 2x 外推至 128K (131,072)
 
 model:
-  model_name: LoopMind-2B-v2
+  model_name: LoopMind-2.6B-v2
   vocab_size: 49152
   d_model: 2048
-  max_seq_len: 32768
+  max_seq_len: 65536
   n_q_heads: 16
   n_kv_heads: 4
   head_dim: 128
   use_qk_norm: true
   use_gated_attn: true
-  rope_theta: 1000000.0
+  rope_theta: 2000000.0
   yarn_factor: 1.0
-  yarn_original_max_position_embeddings: 32768
+  yarn_original_max_position_embeddings: 65536
   yarn_beta_fast: 32.0
   yarn_beta_slow: 1.0
   n_prelude: 4
@@ -63,6 +64,7 @@ model:
   coda_grad_checkpoint: true
   use_chunked_ce: true
   ce_chunk_size: 2048
+  use_flash_causal_only: true
   moe_bias_gamma: 0.001
   moe_aux_loss_weight: 0.0001
   moe_z_loss_weight: 0.0001
@@ -79,11 +81,9 @@ data:
   raw_dir: data_v2/raw
   cleaned_dir: data_v2/cleaned
   tokenizer_dir: data_v2/tokenizer
-  # Supports single 32K bucket (`data_v2/bucket_32k_000`), multi-bucket manifest (`data_v2/buckets_stage1c.json`),
-  # comma-separated dirs, or root dir. Overridden dynamically via `logs_v2/runtime_config.yaml` on Colab.
-  processed_dir: data_v2/bucket_32k_000
+  processed_dir: data_v2/bucket_64k_000,data_v2/bucket_64k_001
   vocab_size: 49152
-  max_seq_len: 32768
+  max_seq_len: 65536
   seed: 42
 
 train:
@@ -92,11 +92,11 @@ train:
   device: cuda
   use_compile: true
   use_bf16_weights: true
-  checkpoints_dir: checkpoints_v2_32k
-  logs_dir: logs_v2/stage1c_32k
+  checkpoints_dir: checkpoints_v2_64k
+  logs_dir: logs_v2/stage1c_64k
   keep_last_checkpoints: 2
   pretrain_micro_batch_size: 1
-  pretrain_grad_accum_steps: 8
+  pretrain_grad_accum_steps: 4
   pretrain_total_steps: 83920
   pretrain_warmup_steps: 1000
   pretrain_phase_a_ratio: 0.591
@@ -109,7 +109,7 @@ train:
   pretrain_min_lr_ratio: 0.05
   pretrain_grad_clip: 1.0
   pretrain_eval_interval: 500
-  pretrain_eval_max_batches: 24
+  pretrain_eval_max_batches: 16
   pretrain_save_interval: 500
   pretrain_log_interval: 10
   pretrain_probe_interval: 2000

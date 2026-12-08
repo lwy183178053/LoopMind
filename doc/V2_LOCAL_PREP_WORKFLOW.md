@@ -13,7 +13,7 @@
 - **v2 数据集仓库**：`applewen/loopmind-2.6B-v2-dataset`（Private）
   - 存放：`tokenizer/`（`49,152` 词表）、`buckets/bucket_000 .. bucket_009/`、`specialty/raw/*`、`v2_pretrain_recipe.json`、`dataset_manifest.json`
 - **v2 权重仓库**：`applewen/loopmind-2b-v2-ckpts`（Private）
-  - 存放：`checkpoints_v2_stage1a/stage1/{latest.json, step_*, ...}`、`checkpoints_v2_stage1b/...`、`checkpoints_v2_32k/...`、`logs_v2/*`
+  - 存放：`checkpoints_v2_stage1a/stage1/{latest.json, step_*, ...}`、`checkpoints_v2_stage1b/...`、`checkpoints_v2_64k/...`、`logs_v2/*`
 
 ### 0.2 安装 v2 扩展依赖
 ```powershell
@@ -89,15 +89,15 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_v2_rolling_data.py `
     --local-parquet-glob "raw_parquets/*.parquet" `
     --out-root data_v2
   ```
-- **Stage 1B (`buckets 5..8`, `8B` tokens)** 与 **Stage 1C (`seq_len=32768`, `--prefix bucket_32k`)**：
+- **Stage 1B (`buckets 5..8`, `8B` tokens)** 与 **Stage 1C (`seq_len=65536`, `--prefix bucket_64k`, `4B` tokens)**：
   ```powershell
-  # Stage 1B (4K, 8B tokens)
+  # Stage 1B (4K, 8B 全不重样 tokens)
   $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_v2_rolling_data.py `
     --buckets 5-8 --bucket-tokens 2000000000 --seq-len 4096 --out-root data_v2
 
-  # Stage 1C (32K 长上下文退火, 提高 --min-doc-chars 以过滤过短碎片)
+  # Stage 1C (原生 64K 长上下文退火, 提高 --min-doc-chars 过滤碎片)
   $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_v2_rolling_data.py `
-    --buckets 0-1 --prefix bucket_32k --bucket-tokens 2000000000 --seq-len 32768 --min-doc-chars 4000 --out-root data_v2
+    --buckets 0-1 --prefix bucket_64k --bucket-tokens 2000000000 --seq-len 65536 --min-doc-chars 4000 --out-root data_v2
   ```
 
 ---
@@ -126,11 +126,11 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_v2_dataset_hf.py `
   --compress none `
   --verify-remote
 
-# 推送 Stage 1C 32K 长上下文退火分桶（注意传入 --prefix bucket_32k）
+# 推送 Stage 1C 原生 64K 长上下文退火分桶（传入 --prefix bucket_64k）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_v2_dataset_hf.py `
   --data-root data_v2 `
   --repo-id $env:HF_DATASET_REPO `
-  --prefix bucket_32k `
+  --prefix bucket_64k `
   --buckets 0-1 `
   --compress none `
   --verify-remote
@@ -181,7 +181,7 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
   --sync-interval-min 60
 ```
 
-### 3.3 12 小时断线续训 & 跨阶段接力（Stage 1A → Stage 1B → Stage 1C 32K）
+### 3.3 12 小时断线续训 & 跨阶段接力（Stage 1A → Stage 1B → Stage 1C 64K）
 - **同阶段 12 小时断线续训**：直接重复执行同一条 `launch` 命令！脚本检测到 `HF_CKPT_REPO` 已有 `checkpoints_v2_stage1a/stage1/latest.json` 后会自动传 `--resume auto`（保留优化器、WSD 学习率步数与 `CursorDataLoader` 游标）。
 - **跨阶段接力 Stage 1A → Stage 1B（解锁 3 轮循环 + MGAH，Buckets `5-8`）**：
   > 换新桶/换阶段时必须加 `--reset-cursor`，使 `CursorDataLoader` 从新数据集第 0 个 block 开始读取，同时保留模型权重与优化器步数。
@@ -196,15 +196,15 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
     --resume-from checkpoints_v2_stage1a/stage1/final `
     --reset-cursor
   ```
-- **跨阶段接力 Stage 1B → Stage 1C（32K 长上下文 ABF + WSD 余弦退火）**：
+- **跨阶段接力 Stage 1B → Stage 1C（原生 64K 长上下文 ABF + FlashAttention-2 + WSD 余弦退火）**：
   ```powershell
   $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
     --accel G4 `
     --fallback H100 `
-    --config configs/loopmind_2b_v2_stage1c_32k.yaml `
-    --prefix bucket_32k `
+    --config configs/loopmind_2b_v2_stage1c_64k.yaml `
+    --prefix bucket_64k `
     --buckets 0-1 `
-    --seq-len 32768 `
+    --seq-len 65536 `
     --require-prepacked `
     --resume-from checkpoints_v2_stage1b/stage1/stable_end `
     --reset-cursor
@@ -220,31 +220,31 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py stop <node
 
 ## 4. 第四步：拉回权重并在本地 RTX 5070（12 GB）推理与评测
 
-> v2 权重在 BF16 下仅占 **`5.24 GB`** 显存，32K 上下文总占用 **`~6.4 GB`**，开启 YaRN (`yarn_factor: 4.0`) 外推至 **`128K`** 也仅需 **`~9.7 GB`**，可在本地 12 GB RTX 5070 满载运行。
+> V2 权重在 BF16 下仅占 **`5.24 GB`** 显存，原生 64K 上下文总占用 **`~7.5 GB`**，开启 YaRN `2×` (`yarn_factor: 2.0`) 外推至 **`128K`** 也仅需 **`~9.7 GB`**，可在本地 12 GB RTX 5070 满载运行。
 
 ### 4.1 从 HF 权重仓下载训练完成的底座与 49K 分词器
 ```powershell
-python -c "import os; from huggingface_hub import snapshot_download; tok=os.environ.get('HF_TOKEN'); snapshot_download('applewen/loopmind-2b-v2-ckpts', repo_type='model', allow_patterns=['checkpoints_v2_32k/stage1/final/*'], local_dir='.', token=tok); snapshot_download('applewen/loopmind-2.6B-v2-dataset', repo_type='dataset', allow_patterns=['tokenizer/*'], local_dir='data_v2', token=tok)"
+python -c "import os; from huggingface_hub import snapshot_download; tok=os.environ.get('HF_TOKEN'); snapshot_download('applewen/loopmind-2b-v2-ckpts', repo_type='model', allow_patterns=['checkpoints_v2_64k/stage1/final/*'], local_dir='.', token=tok); snapshot_download('applewen/loopmind-2.6B-v2-dataset', repo_type='dataset', allow_patterns=['tokenizer/*'], local_dir='data_v2', token=tok)"
 ```
 
 ### 4.2 本地 CLI / WebUI / EvalScope 验证（待本地无后台训练占用 5070 时执行）
 ```powershell
 # 1. CLI 底座续写测试（自动应用 raw 模式默认 no_repeat_ngram_size=4）
 python scripts/infer_cli.py `
-  --config configs/loopmind_2b_v2_stage1c_32k.yaml `
-  --checkpoint checkpoints_v2_32k/stage1/final `
+  --config configs/loopmind_2b_v2_stage1c_64k.yaml `
+  --checkpoint checkpoints_v2_64k/stage1/final `
   --prompt "太阳系有八大行星，按照距离太阳由近及远分别是" `
   --device cuda
 
 # 2. 启动本地零 CDN WebUI
 python scripts/serve_web.py `
-  --config configs/loopmind_2b_v2_stage1c_32k.yaml `
-  --checkpoint checkpoints_v2_32k/stage1/final
+  --config configs/loopmind_2b_v2_stage1c_64k.yaml `
+  --checkpoint checkpoints_v2_64k/stage1/final
 
 # 3. EvalScope 客观跑分（quick 预设：C-Eval / CMMLU / ARC / GSM8K）
 python scripts/eval_evalscope.py `
-  --config configs/loopmind_2b_v2_stage1c_32k.yaml `
-  --checkpoint checkpoints_v2_32k/stage1/final `
+  --config configs/loopmind_2b_v2_stage1c_64k.yaml `
+  --checkpoint checkpoints_v2_64k/stage1/final `
   --preset quick `
   --few-shot 3
 ```

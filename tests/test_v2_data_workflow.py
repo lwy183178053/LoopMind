@@ -381,50 +381,50 @@ def test_colab_hub_train_ctl_helpers_runtime_yaml_and_tarball(tmp_path: Path) ->
 def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1) Stage 1C --prefix bucket_32k bucket naming + fallback command forwarding
-    bucket_names = ctl.build_bucket_names("0-1", prefix="bucket_32k")
-    assert bucket_names == ["bucket_32k_000", "bucket_32k_001"]
+    # 1) Stage 1C --prefix bucket_64k bucket naming + fallback command forwarding
+    bucket_names = ctl.build_bucket_names("0-1", prefix="bucket_64k")
+    assert bucket_names == ["bucket_64k_000", "bucket_64k_001"]
 
     pull_lines = ctl.build_bucket_pull_lines(
         bucket_indices=[0, 1],
         bucket_names=bucket_names,
-        bucket_tokens=1_000_000_000,
-        seq_len=32768,
-        prefix="bucket_32k",
+        bucket_tokens=2_000_000_000,
+        seq_len=65536,
+        prefix="bucket_64k",
         require_prepacked=False,
     )
     joined = "\n".join(pull_lines)
-    assert 'pull_bucket "bucket_32k_000"' in joined
-    assert 'pull_bucket "bucket_32k_001"' in joined
-    assert "--prefix bucket_32k" in joined
-    assert 'push_bucket "bucket_32k_000"' in joined
+    assert 'pull_bucket "bucket_64k_000"' in joined
+    assert 'pull_bucket "bucket_64k_001"' in joined
+    assert "--prefix bucket_64k" in joined
+    assert 'push_bucket "bucket_64k_000"' in joined
 
     # 2) Trailing / or \ normalization on checkpoints_dir
-    assert ctl.normalize_ckpt_root_name("checkpoints_v2_32k/") == "checkpoints_v2_32k"
-    assert ctl.normalize_ckpt_root_name("checkpoints_v2_32k\\") == "checkpoints_v2_32k"
-    assert ctl.normalize_ckpt_root_name("nested/checkpoints_v2_32k/") == "checkpoints_v2_32k"
+    assert ctl.normalize_ckpt_root_name("checkpoints_v2_64k/") == "checkpoints_v2_64k"
+    assert ctl.normalize_ckpt_root_name("checkpoints_v2_64k\\") == "checkpoints_v2_64k"
+    assert ctl.normalize_ckpt_root_name("nested/checkpoints_v2_64k/") == "checkpoints_v2_64k"
 
-    # 3) Stage 1C runtime config & manifest generation with bucket_32k_000, bucket_32k_001
+    # 3) Stage 1C runtime config & manifest generation with bucket_64k_000, bucket_64k_001
     work_dir = tmp_path / "vm_1c"
     (work_dir / "configs").mkdir(parents=True)
-    src_1c = Path(__file__).resolve().parents[1] / "configs" / "loopmind_2b_v2_stage1c_32k.yaml"
-    shutil.copy2(src_1c, work_dir / "configs" / "loopmind_2b_v2_stage1c_32k.yaml")
+    src_1c = Path(__file__).resolve().parents[1] / "configs" / "loopmind_2b_v2_stage1c_64k.yaml"
+    shutil.copy2(src_1c, work_dir / "configs" / "loopmind_2b_v2_stage1c_64k.yaml")
 
     rt_1c, man_1c = ctl.write_runtime_config(
         work_dir=work_dir,
-        base_config_rel="configs/loopmind_2b_v2_stage1c_32k.yaml",
+        base_config_rel="configs/loopmind_2b_v2_stage1c_64k.yaml",
         bucket_names=bucket_names,
-        checkpoints_dir_override="checkpoints_v2_32k/",
+        checkpoints_dir_override="checkpoints_v2_64k/",
     )
     assert man_1c is not None and man_1c.is_file()
     loaded_1c = load_config(rt_1c)
     assert loaded_1c.data.processed_dir == "data_v2/buckets_manifest.json"
-    assert loaded_1c.train.checkpoints_dir == "checkpoints_v2_32k"
+    assert loaded_1c.train.checkpoints_dir == "checkpoints_v2_64k"
     assert json.loads(man_1c.read_text(encoding="utf-8")) == {
-        "buckets": ["bucket_32k_000", "bucket_32k_001"]
+        "buckets": ["bucket_64k_000", "bucket_64k_001"]
     }
 
-    # 4) CLI `launch --prefix bucket_32k` forwards prefix cleanly into cmd_launch
+    # 4) CLI `launch --prefix bucket_64k` forwards prefix cleanly into cmd_launch
     captured: dict = {}
 
     def fake_cmd_launch(**kwargs) -> None:
@@ -439,17 +439,17 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
             "colab_hub_train_ctl.py",
             "launch",
             "--config",
-            "configs/loopmind_2b_v2_stage1c_32k.yaml",
+            "configs/loopmind_2b_v2_stage1c_64k.yaml",
             "--buckets",
             "0-1",
             "--prefix",
-            "bucket_32k",
+            "bucket_64k",
             "--seq-len",
-            "32768",
+            "65536",
         ],
     )
     ctl.main()
-    assert captured["prefix"] == "bucket_32k"
+    assert captured["prefix"] == "bucket_64k"
     assert captured["buckets_spec"] == "0-1"
-    assert captured["seq_len"] == 32768
+    assert captured["seq_len"] == 65536
 

@@ -8,13 +8,18 @@
 
 **LoopMind（灵环）** 采用原创 **Loop-Recurrent MoE** 架构（Prelude → Mini-Engram → 共享核心多轮循环 → Coda），共用一套 `src/myllm/` 代码底座并通过 `configs/*.yaml` 切换 **v1 (`325M`)** 与 **v2 (`2.62B`)**，融合 DeepSeek-V3 无辅助损失动态偏置细粒度 MoE、Kimi AttnRes 深度残差、**Memory-Guided Adaptive Halting (MGAH)** 记忆引导自适应早停、纯 Gated Attention 输出门控、YaRN 免训超长外推与全层 Loop-0 KV 复用。
 
-| 规格项 | **v1 (`LoopMind-325M`)** | **v2 (`LoopMind-2.6B`)** |
+| 规格项 | **V1 (`LoopMind-325M`)** | **V2 (`LoopMind-2.6B`)** |
 | :--- | :--- | :--- |
-| 层数与循环 | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `4 : 10 : 4 × 3 轮`（18 物理 / 38 等效，`active_loops: 1→3`） |
+| 精确参数量 | 总参 `324.4M` / 激活 `182.8M` | 总参 **`2.62B`** / 单字唯一激活 **`0.95B`** |
+| 层数与循环 | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `4 : 10 : 4 × 3 轮`（18 物理 / 38 等效，Stage 1A `active_loops=1` → Stage 1B/1C `3 轮`） |
 | 宽度 / 注意力 | `d=1024`, 16Q/4KV (`hd=64`), QK-Norm | `d=2048`, 16Q/4KV (`hd=128`), QK-Norm + **Gated Attention** |
 | 专家与 Engram | 1 共享 + 8 路由 Top-2；Engram `65K×128` | 1 共享 + 24 路由 Top-4；Engram `524K×384` (`403M`, 21.1%) |
-| 词表与上下文 | `32,832` BPE；原生 `4K` → YaRN 外推 **`16K`** | `49,152` BPE；原生 `32K` → YaRN 外推 **`128K`** |
-| 精确参数量 | 总参 `324.4M` / 激活 `182.8M` | 总参 **`2.62B`** / 单字唯一激活 **`0.95B`** |
+| 词表与预训练量 | `32,832` BPE；固定 **`3.15B`** tokens | `49,152` BPE；固定 **`22B`** 全不重样 tokens |
+| 上下文（实训 → 外推） | 原生 **`4K`** → YaRN `2×` 外推 **`8K`** | 原生 **`64K`** → YaRN `2×` 外推 **`128K`** |
+| 后训练特色能力 | 通用 + CoT + Tools + 搜索反思 + 特色品味 | 通用 + CoT + Tools + **搜索反思（未知必搜不瞎编）** + 高审美 UI / 幽默构石 |
+| HF 私有仓库 | `applewen/loopmind-325M-v1-dataset` | `applewen/loopmind-2.6B-v2-dataset` / `applewen/loopmind-2b-v2-ckpts` |
+
+> **说明**：当前本地 1.5B 1K 实验版本标记为 **V0（临时验证版）**，待云端 5090 完成 V1（`3.15B + 4K`）后将彻底移除，仅保留正式 **V1** 与 **V2** 两条定稿线。
 | 主力训练工作流 | AutoDL 5090 预训练 + 本地 RTX 5070 后训练 | **本机 CPU 打包（`~4.08 GB`/桶）→ HF Xet 推送 → Colab G4/H100 直训** |
 
 ---

@@ -62,6 +62,7 @@ class ModelConfig:
     coda_grad_checkpoint: bool = False
     use_chunked_ce: bool = False
     ce_chunk_size: int = 2048
+    use_flash_causal_only: bool = False
     # MoE balancing hyperparameters
     moe_bias_gamma: float = 0.001
     moe_aux_loss_weight: float = 1e-4
