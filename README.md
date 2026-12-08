@@ -1,15 +1,17 @@
 # LoopMind（灵环）— 自研循环递归 MoE 大语言模型
 
-**LoopMind-325M** 采用原创 **Loop-Recurrent MoE** 架构（Prelude 2L → Mini-Engram → 共享核心 6L × 4 轮循环 → Coda 2L），仅 10 个物理层即可展开至 **28 等效深度**（几何规格对标 Qwen3-0.6B），并融合 DeepSeek-V3 无辅助损失动态偏置细粒度 MoE、Kimi AttnRes 深度残差、**Memory-Guided Adaptive Halting (MGAH)** 记忆引导自适应早停、活跃 Token 稀疏早停压缩与全层 Loop-0 KV 复用。
+> **项目全景总览（v1 325M & v2 2.62B 代码、配置与数据集地图）**：请直接看 [**doc/PROJECT_MAP.md**](doc/PROJECT_MAP.md)  
+> **v2 (2.62B) 架构规格书**：[**doc/loopmind_v2_2b_plan.md**](doc/loopmind_v2_2b_plan.md)
 
-| 规格项 | 参数 |
-| :--- | :--- |
-| 模型代号 | `LoopMind-325M`（中文名：灵环） |
-| 层数结构 | 10 物理层 / **28 等效层**（`2 + 6×4 + 2`） |
-| 隐藏维度 / 注意力 | `d_model=1024`，16Q / 4KV GQA（`head_dim=64`）+ QK-Norm + RoPE |
-| 专家结构 | 1 共享专家 + 8 路由专家 Top-2（`d_ff_expert=1280`） |
-| 词表与语料配比 | `32,832` ByteLevel BPE（含 64 个预留工具/多模态特殊槽位），**85% 中文 + 15% 英文/代码** |
-| 参数规模 | 总参 `324.4M` / 激活 `182.8M` / 展开等效 `443.4M` |
+**LoopMind（灵环）** 采用原创 **Loop-Recurrent MoE** 架构（Prelude → Mini-Engram → 共享核心多轮循环 → Coda），共用一套 `src/myllm/` 代码底座并通过 `configs/*.yaml` 切换 **v1 (`325M`)** 与 **v2 (`2.62B`)**，融合 DeepSeek-V3 无辅助损失动态偏置细粒度 MoE、Kimi AttnRes 深度残差、**Memory-Guided Adaptive Halting (MGAH)** 记忆引导自适应早停、纯 Gated Attention 输出门控、YaRN 免训超长外推与全层 Loop-0 KV 复用。
+
+| 规格项 | **v1 (`LoopMind-325M`)** | **v2 (`LoopMind-2.6B`)** |
+| :--- | :--- | :--- |
+| 层数与循环 | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `4 : 10 : 4 × 3 轮`（18 物理 / 38 等效，`active_loops: 1→3`） |
+| 宽度 / 注意力 | `d=1024`, 16Q/4KV (`hd=64`), QK-Norm | `d=2048`, 16Q/4KV (`hd=128`), QK-Norm + **Gated Attention** |
+| 专家与 Engram | 1 共享 + 8 路由 Top-2；Engram `65K×128` | 1 共享 + 24 路由 Top-4；Engram `524K×384` (`403M`, 21.1%) |
+| 词表与上下文 | `32,832` BPE；原生 `4K` → YaRN 外推 **`16K`** | `49,152` BPE；原生 `32K` → YaRN 外推 **`128K`** |
+| 精确参数量 | 总参 `324.4M` / 激活 `182.8M` | 总参 **`2.62B`** / 单字唯一激活 **`0.95B`** |
 
 ---
 
