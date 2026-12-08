@@ -183,6 +183,8 @@ def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path) -> None:
         assert 'data-effort="high"' in r_html.text
         assert 'data-effort="custom"' not in r_html.text
         assert 'id="params-popover"' not in r_html.text
+        assert 'id="context-pill"' in r_html.text
+        assert 'id="context-pill-text"' in r_html.text
         assert 'id="welcome-subtitle"' in r_html.text
         assert 'id="welcome-examples"' in r_html.text
         assert '<link rel="icon" href="data:,"' in r_html.text
@@ -766,6 +768,27 @@ def test_web_and_openai_sampling_params_wiring_and_validation(tmp_path: Path) ->
         assert "Visible reply" in prompt_clean
         assert len(mm.extract_prior_assistant_tokens([{"role": "assistant", "content": "Visible reply"}])) > 0
 
+        # Context length API (`/api/infer/context`) and status metadata
+        st = client.get("/api/model/status").json()
+        assert st["max_context_length"] == st["max_seq_len"]
+        r_ctx = client.post(
+            "/api/infer/context",
+            json={
+                "mode": "chat",
+                "messages": [
+                    {"role": "user", "content": "Hello world"},
+                    {"role": "assistant", "content": "<think>\nhidden</think>\nHi there!"},
+                    {"role": "user", "content": "Next turn"},
+                ],
+                "enable_thinking": False,
+            },
+        )
+        assert r_ctx.status_code == 200, r_ctx.text
+        ctx_body = r_ctx.json()
+        assert ctx_body["current_tokens"] > 0
+        assert ctx_body["max_context_length"] == st["max_context_length"]
+        assert 0.0 <= ctx_body["usage_ratio"]
+
         assert client.post("/api/model/unload").status_code == 200
 
 
@@ -776,13 +799,21 @@ def test_unified_inference_presets_yaml_matching() -> None:
     doc = load_inference_presets_file()
     v0 = match_model_inference_presets(ModelConfig(model_name="LoopMind-325M", d_model=1024, max_seq_len=1024), doc)
     assert v0["profile_key"] == "LoopMind-325M-V0"
+    assert v0["max_context_length"] == 1024
+    assert v0["native_context_length"] == 1024
     assert v0["presets"]["low"]["early_exit_threshold"] < v0["presets"]["medium"]["early_exit_threshold"] < v0["presets"]["high"]["early_exit_threshold"]
 
     v1 = match_model_inference_presets(ModelConfig(model_name="LoopMind-325M", d_model=1024, max_seq_len=4096), doc)
     assert v1["profile_key"] == "LoopMind-325M"
+    assert v1["native_context_length"] == 4096
+    assert v1["max_context_length"] == 8192
+    assert v1["yarn_factor"] == pytest.approx(2.0)
 
     v2 = match_model_inference_presets(ModelConfig(model_name="LoopMind-2.6B-v2", d_model=2048, max_seq_len=65536), doc)
     assert v2["profile_key"] == "LoopMind-2.6B-v2"
+    assert v2["native_context_length"] == 65536
+    assert v2["max_context_length"] == 131072
+    assert v2["yarn_factor"] == pytest.approx(2.0)
 
     tiny = match_model_inference_presets(ModelConfig(model_name="LoopMind-325M", d_model=64, max_seq_len=64), doc)
     assert tiny["profile_key"] == "default"

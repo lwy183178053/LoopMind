@@ -143,18 +143,31 @@ def match_model_inference_presets(
                 continue
             presets = entry.get("presets")
             if isinstance(presets, dict) and all(k in presets for k in ("low", "medium", "high")):
+                raw_max_ctx = entry.get("max_context_length")
+                raw_nat_ctx = entry.get("native_context_length")
+                raw_yarn = entry.get("yarn_factor")
                 return {
                     "profile_key": str(profile_key),
                     "calibrated_on": str(entry.get("calibrated_on", "")),
+                    "max_context_length": int(raw_max_ctx) if raw_max_ctx is not None else None,
+                    "native_context_length": int(raw_nat_ctx) if raw_nat_ctx is not None else None,
+                    "yarn_factor": float(raw_yarn) if raw_yarn is not None else 1.0,
                     "presets": {
                         k: {**_BUILTIN_DEFAULT_PRESETS[k], **dict(presets[k])}
                         for k in ("low", "medium", "high")
                     },
                 }
 
+    default_block = doc.get("default") if isinstance(doc.get("default"), dict) else {}
+    raw_def_max = default_block.get("max_context_length")
+    raw_def_nat = default_block.get("native_context_length")
+    raw_def_yarn = default_block.get("yarn_factor")
     return {
         "profile_key": "default",
         "calibrated_on": "default",
+        "max_context_length": int(raw_def_max) if raw_def_max is not None else None,
+        "native_context_length": int(raw_def_nat) if raw_def_nat is not None else None,
+        "yarn_factor": float(raw_def_yarn) if raw_def_yarn is not None else 1.0,
         "presets": {
             k: {**_BUILTIN_DEFAULT_PRESETS[k], **dict(default_presets.get(k, {}))}
             for k in ("low", "medium", "high")
@@ -281,6 +294,9 @@ class ModelManager:
             return {
                 "profile_key": self._active_preset_bundle["profile_key"],
                 "calibrated_on": self._active_preset_bundle["calibrated_on"],
+                "max_context_length": self._active_preset_bundle.get("max_context_length"),
+                "native_context_length": self._active_preset_bundle.get("native_context_length"),
+                "yarn_factor": self._active_preset_bundle.get("yarn_factor", 1.0),
                 "presets": {k: dict(v) for k, v in self._active_preset_bundle["presets"].items()},
             }
 
@@ -662,6 +678,21 @@ class ModelManager:
             model_cfg, tok_from_ckpt = self._extract_model_config(
                 ckpt, base_dir, self.config.model
             )
+            preset_bundle = match_model_inference_presets(
+                model_cfg, load_inference_presets_file(self._presets_path)
+            )
+            native_ctx = int(
+                preset_bundle.get("native_context_length") or model_cfg.max_seq_len
+            )
+            max_ctx = int(
+                preset_bundle.get("max_context_length") or model_cfg.max_seq_len
+            )
+            yarn_factor = float(preset_bundle.get("yarn_factor") or getattr(model_cfg, "yarn_factor", 1.0))
+            if max_ctx > model_cfg.max_seq_len:
+                model_cfg.max_seq_len = max_ctx
+                if yarn_factor > 1.0:
+                    model_cfg.yarn_factor = yarn_factor
+                    model_cfg.yarn_original_max_position_embeddings = native_ctx
             model: torch.nn.Module = MyLLMLoopMoE(model_cfg)
 
             with safe_open(str(base_weights_file), framework="pt", device="cpu") as f:
@@ -744,9 +775,6 @@ class ModelManager:
             else:
                 stage_label = ckpt.parent.name
 
-            preset_bundle = match_model_inference_presets(
-                model_cfg, load_inference_presets_file(self._presets_path)
-            )
             with self._meta_lock:
                 self.model = model
                 self.tokenizer = tokenizer
@@ -765,7 +793,10 @@ class ModelManager:
                     "stage": stage_label,
                     "step": ts.get("global_step") or _parse_step_from_name(ckpt.name) or 0,
                     "vocab_size": model_cfg.vocab_size,
-                    "max_seq_len": model_cfg.max_seq_len,
+                    "max_seq_len": max_ctx,
+                    "max_context_length": max_ctx,
+                    "native_context_length": native_ctx,
+                    "yarn_factor": yarn_factor,
                     "n_loops": model_cfg.n_loops,
                     "param_count": sum(p.numel() for p in model.parameters()),
                     "preset_profile_key": preset_bundle["profile_key"],
@@ -905,7 +936,9 @@ class ModelManager:
             if max_new_tokens is not None
             else int(self.config.serve.default_max_new_tokens)
         )
-        max_seq_len = int(self._loaded_info.get("max_seq_len", 1024)) if self._loaded_info else 1024
+        max_seq_len = int(
+            self._loaded_info.get("max_context_length", self._loaded_info.get("max_seq_len", 1024))
+        ) if self._loaded_info else 1024
         max_new = max(1, min(max_seq_len, max_new))
         temp = (
             float(temperature)
@@ -1001,6 +1034,67 @@ class ModelManager:
         joined = "\n".join(prior_parts)
         ids = [int(t) for t in tok.encode(joined, add_bos=False, add_eos=False) if int(t) > 7]
         return ids[-max_tokens:] if len(ids) > max_tokens else ids
+
+    def count_context_tokens(
+        self,
+        messages: Optional[Sequence[Dict[str, str]]] = None,
+        prompt: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        mode: str = "chat",
+        enable_thinking: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Count exact current context tokens against the loaded model's configured max_context_length."""
+        with self._meta_lock:
+            tok = self.tokenizer
+            info = dict(self._loaded_info) if self._loaded_info is not None else None
+        if tok is None or info is None:
+            raise RuntimeError("No model/tokenizer is currently loaded.")
+
+        max_ctx = int(info.get("max_context_length") or info.get("max_seq_len") or 1024)
+        native_ctx = int(info.get("native_context_length") or max_ctx)
+        yarn_factor = float(info.get("yarn_factor") or 1.0)
+
+        if mode == "raw":
+            text = str(prompt or "")
+            cur_tokens = len(tok.encode(text, add_bos=False, add_eos=False)) if text else 0
+        else:
+            msg_list = list(messages or [])
+            if not msg_list and not (system_prompt and system_prompt.strip()):
+                cur_tokens = 0
+            else:
+                normalized: List[Dict[str, str]] = []
+                if system_prompt and system_prompt.strip() and (
+                    len(msg_list) == 0 or str(msg_list[0].get("role", "")).strip() != "system"
+                ):
+                    normalized.append({"role": "system", "content": system_prompt.strip()})
+                for m in msg_list:
+                    role = str(m.get("role", "user")).strip()
+                    content = str(m.get("content", ""))
+                    if role == "assistant":
+                        content = strip_thinking_for_history(content)
+                        if not content:
+                            continue
+                    elif role == "user" and not content:
+                        continue
+                    normalized.append({"role": role, "content": content})
+                if not normalized:
+                    cur_tokens = 0
+                else:
+                    add_gen = normalized[-1]["role"] != "assistant"
+                    formatted = tok.apply_chat_template(normalized, add_generation_prompt=add_gen)
+                    if add_gen and enable_thinking is True:
+                        formatted += "<think>\n"
+                    cur_tokens = len(tok.encode(formatted, add_bos=False, add_eos=False))
+
+        usage_ratio = round(float(cur_tokens) / float(max(1, max_ctx)), 4)
+        return {
+            "current_tokens": int(cur_tokens),
+            "max_context_length": max_ctx,
+            "native_context_length": native_ctx,
+            "yarn_factor": yarn_factor,
+            "usage_ratio": usage_ratio,
+            "truncated": bool(cur_tokens >= max_ctx),
+        }
 
     def generate(
         self,
@@ -1106,6 +1200,9 @@ class ModelManager:
 
             finish_reason = "length" if (n_gen >= max_new and not hit_stop_str) else "stop"
 
+            max_ctx = int(
+                self._loaded_info.get("max_context_length", self._loaded_info.get("max_seq_len", 1024))
+            ) if self._loaded_info else 1024
             return {
                 "text": text,
                 "raw_text": raw_text,
@@ -1118,6 +1215,8 @@ class ModelManager:
                 "tokens_per_sec": tok_per_sec,
                 "prompt_tokens": len(ids),
                 "completion_tokens": n_gen,
+                "context_tokens": len(ids) + n_gen,
+                "max_context_length": max_ctx,
                 "early_exit_threshold": thr,
                 "finish_reason": finish_reason,
             }
@@ -1263,6 +1362,9 @@ class ModelManager:
                     if idx_s != -1:
                         text = text[:idx_s]
 
+            max_ctx = int(
+                self._loaded_info.get("max_context_length", self._loaded_info.get("max_seq_len", 1024))
+            ) if self._loaded_info else 1024
             yield {
                 "type": "done",
                 "text": text,
@@ -1271,6 +1373,8 @@ class ModelManager:
                 "token_exit_steps": exit_steps,
                 "prompt_tokens": len(ids),
                 "completion_tokens": n_gen,
+                "context_tokens": len(ids) + n_gen,
+                "max_context_length": max_ctx,
                 "avg_exit_steps": round(avg_exit, 4),
                 "exit_distribution": exit_dist,
                 "latency_ms": round(elapsed_ms, 2),

@@ -4,6 +4,9 @@
 
 default:
   description: "通用默认预设（兜底与单元测试模型）"
+  max_context_length: null
+  native_context_length: null
+  yarn_factor: 1.0
   presets:
     low:
       label: "快速"
@@ -47,6 +50,9 @@ models:
       d_model: 1024
       max_seq_len_lte: 1024
     calibrated_on: "checkpoints/stage3/final"
+    native_context_length: 1024
+    max_context_length: 1024
+    yarn_factor: 1.0
     presets:
       low:
         label: "快速"
@@ -89,6 +95,9 @@ models:
       d_model: 1024
       max_seq_len_gt: 1024
     calibrated_on: "pending_v1_dpo"
+    native_context_length: 4096
+    max_context_length: 8192
+    yarn_factor: 2.0
     presets:
       low:
         label: "快速"
@@ -130,6 +139,9 @@ models:
       model_name: LoopMind-2.6B-v2
       d_model: 2048
     calibrated_on: "pending_v2_dpo"
+    native_context_length: 65536
+    max_context_length: 131072
+    yarn_factor: 2.0
     presets:
       low:
         label: "快速"

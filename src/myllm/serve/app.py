@@ -60,6 +60,14 @@ class ChatRequest(BaseModel):
     frequency_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
 
 
+class ContextCountRequest(BaseModel):
+    mode: str = "chat"
+    messages: Optional[List[ChatMessage]] = None
+    prompt: Optional[str] = None
+    system_prompt: Optional[str] = None
+    enable_thinking: Optional[bool] = None
+
+
 def create_app(
     config: Optional[AppConfig] = None,
     config_path: Optional[str | Path] = None,
@@ -174,6 +182,40 @@ def create_app(
     @app.get("/api/model/status")
     async def model_status() -> Dict[str, Any]:
         return mm.get_status()
+
+    @app.post("/api/infer/context")
+    async def infer_context(req: ContextCountRequest) -> Dict[str, Any]:
+        if not mm.get_status().get("loaded"):
+            return {
+                "loaded": False,
+                "current_tokens": 0,
+                "max_context_length": 0,
+                "native_context_length": 0,
+                "yarn_factor": 1.0,
+                "usage_ratio": 0.0,
+                "truncated": False,
+            }
+        msgs = [{"role": m.role, "content": m.content} for m in (req.messages or [])]
+        try:
+            res = await asyncio.to_thread(
+                mm.count_context_tokens,
+                messages=msgs,
+                prompt=req.prompt,
+                system_prompt=req.system_prompt,
+                mode=req.mode,
+                enable_thinking=req.enable_thinking,
+            )
+            return {"loaded": True, **res}
+        except (RuntimeError, ValueError):
+            return {
+                "loaded": False,
+                "current_tokens": 0,
+                "max_context_length": 0,
+                "native_context_length": 0,
+                "yarn_factor": 1.0,
+                "usage_ratio": 0.0,
+                "truncated": False,
+            }
 
     @app.post("/api/infer/generate")
     async def infer_generate(req: GenerateRequest) -> Dict[str, Any]:

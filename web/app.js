@@ -44,6 +44,14 @@
       vram: null,
     },
     loadingCkptPath: null,
+    contextInfo: {
+      currentTokens: 0,
+      maxTokens: 0,
+      nativeTokens: 0,
+      yarnFactor: 1.0,
+    },
+    contextTimer: null,
+    contextReqSeq: 0,
   };
 
   // ==================== DOM Helpers ====================
@@ -82,6 +90,8 @@
     btnDeepThink: $("btn-deep-think"),
     effortSegmented: $("effort-segmented"),
     btnLoopBadges: $("btn-loop-badges"),
+    contextPill: $("context-pill"),
+    contextPillText: $("context-pill-text"),
     modeIndicator: $("mode-indicator"),
     btnWelcomePickModel: $("btn-welcome-pick-model"),
     footnoteHint: $("footnote-hint"),
@@ -478,9 +488,160 @@
     return isSessionGenerating(state.activeSessionId);
   }
 
+  function formatTokenCount(n, isCapacity) {
+    const val = Math.max(0, Math.round(Number(n) || 0));
+    if (isCapacity && val >= 1024 && val % 1024 === 0) {
+      return (val / 1024) + "K";
+    }
+    if (val >= 10240) {
+      return (val / 1024).toFixed(1).replace(/\.0$/, "") + "K";
+    }
+    if (isCapacity && val >= 1000) {
+      return (val / 1024).toFixed(1).replace(/\.0$/, "") + "K";
+    }
+    return String(val);
+  }
+
+  function renderContextIndicator() {
+    if (!el.contextPill || !el.contextPillText) return;
+    const loaded = Boolean(state.modelStatus && state.modelStatus.loaded);
+    const maxCtx = Number(
+      state.contextInfo.maxTokens ||
+      (state.modelStatus && (state.modelStatus.max_context_length || state.modelStatus.max_seq_len)) ||
+      0
+    );
+    if (!loaded || maxCtx <= 0) {
+      el.contextPill.classList.add("hidden");
+      return;
+    }
+
+    const cur = Math.max(0, Number(state.contextInfo.currentTokens || 0));
+    const ratio = cur / Math.max(1, maxCtx);
+    const pct = (ratio * 100).toFixed(1);
+    el.contextPill.classList.remove("hidden");
+    el.contextPill.classList.toggle("is-danger", ratio >= 0.9);
+    el.contextPill.classList.toggle("is-warn", ratio >= 0.75 && ratio < 0.9);
+    el.contextPillText.textContent =
+      "上下文 " + formatTokenCount(cur, false) + " / " + formatTokenCount(maxCtx, true);
+
+    const nativeCtx = Number(
+      state.contextInfo.nativeTokens ||
+      (state.modelStatus && state.modelStatus.native_context_length) ||
+      maxCtx
+    );
+    const yarnF = Number(
+      state.contextInfo.yarnFactor ||
+      (state.modelStatus && state.modelStatus.yarn_factor) ||
+      1.0
+    );
+    let tip = "当前上下文：" + cur.toLocaleString() + " / " + maxCtx.toLocaleString() + " tokens（" + pct + "%）";
+    if (yarnF > 1.0 && maxCtx > nativeCtx) {
+      tip += " · 原生 " + formatTokenCount(nativeCtx, true) + "（YaRN " + yarnF + "x 外推）";
+    }
+    if (ratio >= 0.9) {
+      tip += " · 接近上限，建议开启新对话";
+    }
+    el.contextPill.title = tip;
+  }
+
+  function buildContextMessagesForApi(includeDraft) {
+    const sess = getActiveSession();
+    const msgs = [];
+    if (sess && Array.isArray(sess.messages)) {
+      for (let i = 0; i < sess.messages.length; i++) {
+        const m = sess.messages[i];
+        if (!m || m.pending || m.error) continue;
+        if (m.role === "user") {
+          msgs.push({ role: "user", content: m.content });
+        } else if (m.role === "assistant") {
+          const cleanContent = stripThinkingForHistory(m.content);
+          if (cleanContent) {
+            msgs.push({ role: "assistant", content: cleanContent });
+          }
+        }
+      }
+    }
+    if (includeDraft && el.chatInput) {
+      const draft = el.chatInput.value.trim();
+      if (draft) {
+        msgs.push({ role: "user", content: draft });
+      }
+    }
+    return msgs;
+  }
+
+  async function refreshContextUsageNow() {
+    const st = state.modelStatus;
+    if (!st || !st.loaded) {
+      state.contextInfo.currentTokens = 0;
+      state.contextInfo.maxTokens = 0;
+      renderContextIndicator();
+      return;
+    }
+
+    const maxCtx = Number(st.max_context_length || st.max_seq_len || 0);
+    state.contextInfo.maxTokens = maxCtx;
+    state.contextInfo.nativeTokens = Number(st.native_context_length || maxCtx);
+    state.contextInfo.yarnFactor = Number(st.yarn_factor || 1.0);
+
+    const payload =
+      state.mode === "raw"
+        ? {
+            mode: "raw",
+            prompt: el.chatInput ? el.chatInput.value : "",
+          }
+        : {
+            mode: "chat",
+            messages: buildContextMessagesForApi(true),
+            enable_thinking: state.enableThinking,
+          };
+
+    if (
+      (state.mode === "raw" && !payload.prompt) ||
+      (state.mode !== "raw" && payload.messages.length === 0)
+    ) {
+      state.contextInfo.currentTokens = 0;
+      renderContextIndicator();
+      return;
+    }
+
+    const reqSeq = ++state.contextReqSeq;
+    try {
+      const res = await apiJson("/api/infer/context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (reqSeq !== state.contextReqSeq) return;
+      state.contextInfo.currentTokens = Number(res.current_tokens || 0);
+      state.contextInfo.maxTokens = Number(res.max_context_length || maxCtx);
+      state.contextInfo.nativeTokens = Number(res.native_context_length || state.contextInfo.maxTokens);
+      state.contextInfo.yarnFactor = Number(res.yarn_factor || 1.0);
+      renderContextIndicator();
+    } catch (_) {
+      renderContextIndicator();
+    }
+  }
+
+  function scheduleContextRefresh(immediate) {
+    if (state.contextTimer) {
+      clearTimeout(state.contextTimer);
+      state.contextTimer = null;
+    }
+    if (immediate) {
+      refreshContextUsageNow();
+    } else {
+      state.contextTimer = setTimeout(() => {
+        state.contextTimer = null;
+        refreshContextUsageNow();
+      }, 220);
+    }
+  }
+
   function startNewChat() {
     if (state.activeSessionId === null) {
       el.chatInput.focus();
+      scheduleContextRefresh(true);
       showToast("已在空白新对话中");
       return;
     }
@@ -488,6 +649,7 @@
     renderHistorySidebar();
     renderChatView();
     updateSendButtonState();
+    scheduleContextRefresh(true);
     el.chatInput.focus();
   }
 
@@ -497,6 +659,7 @@
     renderHistorySidebar();
     renderChatView();
     updateSendButtonState();
+    scheduleContextRefresh(true);
   }
 
   function deleteSession(sessionId) {
@@ -513,6 +676,7 @@
     renderHistorySidebar();
     renderChatView();
     updateSendButtonState();
+    scheduleContextRefresh(true);
   }
 
   function getTimeGroupLabel(ts) {
@@ -761,7 +925,9 @@
     if (loaded) {
       const devStr = (st.device || "cuda").toUpperCase();
       const loraStr = st.has_lora ? " · LoRA" : "";
-      el.sidebarModelSub.textContent = devStr + " · " + (st.dtype || "bf16") + loraStr;
+      const maxCtx = Number(st.max_context_length || st.max_seq_len || 0);
+      const ctxStr = maxCtx > 0 ? (" · " + formatTokenCount(maxCtx, true)) : "";
+      el.sidebarModelSub.textContent = devStr + " · " + (st.dtype || "bf16") + loraStr + ctxStr;
     } else {
       el.sidebarModelSub.textContent = "点击选择本地 Checkpoint";
     }
@@ -790,6 +956,7 @@
       el.modalVramBar.style.width = "0%";
     }
     renderEffortButtons();
+    renderContextIndicator();
   }
 
   function renderCheckpointList() {
@@ -906,6 +1073,7 @@
       }
       renderModelStatusUI();
       renderCheckpointList();
+      scheduleContextRefresh(true);
     } catch (_) {
       // Quietly handle initial transient failures
     }
@@ -947,6 +1115,7 @@
         showToast("已加载 " + ckpt.id);
       }
       closeModal();
+      scheduleContextRefresh(true);
     } catch (err) {
       showToast("加载失败：" + err.message, true);
     } finally {
@@ -958,6 +1127,11 @@
 
   async function handleUnloadModel() {
     if (!state.modelStatus.loaded || state.loadingCkptPath) return;
+    if (state.contextTimer) {
+      clearTimeout(state.contextTimer);
+      state.contextTimer = null;
+    }
+    state.contextReqSeq += 1;
     el.btnUnloadModel.disabled = true;
     el.btnUnloadModel.textContent = "卸载中...";
     try {
@@ -1251,8 +1425,18 @@
             tokens_per_sec: ev.tokens_per_sec,
             latency_ms: ev.latency_ms,
             completion_tokens: ev.completion_tokens,
+            prompt_tokens: ev.prompt_tokens,
+            context_tokens: ev.context_tokens,
+            max_context_length: ev.max_context_length,
             early_exit_threshold: ev.early_exit_threshold,
           };
+          if (sess.id === state.activeSessionId && typeof ev.context_tokens === "number") {
+            state.contextInfo.currentTokens = ev.context_tokens;
+            if (typeof ev.max_context_length === "number") {
+              state.contextInfo.maxTokens = ev.max_context_length;
+            }
+            renderContextIndicator();
+          }
         } else if (ev.type === "error") {
           throw new Error(ev.error || "流式推理异常");
         }
@@ -1315,6 +1499,7 @@
       renderHistorySidebar();
       if (sess.id === state.activeSessionId) {
         renderChatView();
+        scheduleContextRefresh(true);
         if (abortedByUser) {
           el.chatInput.focus();
         }
@@ -1446,6 +1631,7 @@
       state.enableThinking = !state.enableThinking;
       renderDeepThinkButton();
       savePrefsToStorage();
+      scheduleContextRefresh(true);
     });
 
     if (el.effortSegmented) {
@@ -1483,6 +1669,7 @@
     el.chatInput.addEventListener("input", () => {
       autoResizeInput();
       updateSendButtonState();
+      scheduleContextRefresh(false);
     });
 
     el.chatInput.addEventListener("keydown", (e) => {

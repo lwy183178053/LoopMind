@@ -350,10 +350,12 @@ def test_live_uvicorn_playwright_ui_e2e() -> None:
                 )
                 page.wait_for_selector("#model-modal", state="hidden", timeout=10000)
 
-                # Verify custom parameter popover is removed and 3-tier calibrated presets work cleanly
+                # Verify custom parameter popover is removed, context indicator is live, and 3-tier presets work
                 assert page.locator("#btn-params-popover").count() == 0
                 assert page.locator("#params-popover").count() == 0
                 assert page.locator("#effort-segmented [data-effort='custom']").count() == 0
+                page.wait_for_selector("#context-pill:not(.hidden)", timeout=5000)
+                assert "/ 1K" in page.locator("#context-pill-text").inner_text()
                 page.locator("#effort-segmented [data-effort='low']").click()
                 assert "active" in (page.locator("#effort-segmented [data-effort='low']").get_attribute("class") or "")
 

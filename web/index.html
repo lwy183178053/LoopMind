@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LoopMind · 灵环极简对话</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/styles.css?v=4" />
+  <link rel="stylesheet" href="/styles.css?v=5" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -161,6 +161,10 @@
               </div>
 
               <div class="composer-right-actions">
+                <span id="context-pill" class="context-pill hidden" title="当前上下文 / 最大上下文">
+                  <span class="context-pill-dot" aria-hidden="true"></span>
+                  <span id="context-pill-text">上下文 0 / 1K</span>
+                </span>
                 <span id="mode-indicator" class="mode-indicator hidden">底座续写</span>
                 <button id="btn-send" class="btn-send" type="button" title="发送 (Enter)" aria-label="发送消息" disabled>
                   <svg class="icon-send-arrow" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -240,6 +244,6 @@
   <!-- Subtle Floating Toast -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/app.js?v=4"></script>
+  <script src="/app.js?v=5"></script>
 </body>
 </html>
