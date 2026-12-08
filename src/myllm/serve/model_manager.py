@@ -7,19 +7,43 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-import torch
 import yaml
-from peft import PeftModel
-from safetensors import safe_open
-from safetensors.torch import load_file as safetensors_load_file
-from safetensors.torch import load_model as safetensors_load_model
 
 from ..config import AppConfig, ModelConfig, _filter_kwargs
-from ..data.tokenizer import BilingualTokenizer
-from ..model.architecture import MyLLMLoopMoE
-from ..train.lora_utils import ensure_fp32_moe_biases, unwrap_model
+
+if TYPE_CHECKING:
+    import torch
+    from ..data.tokenizer import BilingualTokenizer
+
+
+def _unwrap_model(model: Any) -> Any:
+    """Return the underlying `MyLLMLoopMoE` module from a `PeftModel` or wrapper without importing `peft`."""
+    cur = model
+    if hasattr(cur, "get_base_model"):
+        try:
+            cur = cur.get_base_model()
+        except Exception:
+            pass
+    while hasattr(cur, "model") and not hasattr(cur, "tok_embeddings"):
+        cur = cur.model
+    return cur
+
+
+def _ensure_fp32_moe_biases(model: Any) -> None:
+    """Keep MoE `load_bias` and MGAH EMA buffers in FP32 without importing `peft`."""
+    import torch
+
+    base = _unwrap_model(model)
+    for mod in base.modules():
+        if hasattr(mod, "load_bias") and isinstance(mod.load_bias, torch.Tensor):
+            if mod.load_bias.dtype != torch.float32:
+                mod.load_bias = mod.load_bias.float()
+    for buf_name in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
+        buf = getattr(base, buf_name, None)
+        if isinstance(buf, torch.Tensor) and buf.dtype != torch.float32:
+            setattr(base, buf_name, buf.float())
 
 REASONING_EFFORT_THRESHOLDS: Dict[str, float] = {
     "low": 0.55,
@@ -312,6 +336,8 @@ class ModelManager:
 
     @staticmethod
     def get_vram_stats() -> Dict[str, Any]:
+        import torch
+
         if not torch.cuda.is_available():
             return {
                 "cuda_available": False,
@@ -493,6 +519,8 @@ class ModelManager:
     def _apply_moe_biases(model: torch.nn.Module, bias_path: Path) -> None:
         if not bias_path.is_file():
             return
+        import torch
+
         payload = torch.load(str(bias_path), map_location="cpu", weights_only=True)
         buffers = dict(model.named_buffers())
         if isinstance(payload, dict):
@@ -514,10 +542,12 @@ class ModelManager:
     def _apply_loop_controls(model: torch.nn.Module, controls_path: Path) -> None:
         if not controls_path.is_file():
             return
+        from safetensors.torch import load_file as safetensors_load_file
+
         state = safetensors_load_file(str(controls_path), device="cpu")
         params = dict(model.named_parameters())
         buffers = dict(model.named_buffers())
-        base = unwrap_model(model)
+        base = _unwrap_model(model)
         for k, v in state.items():
             if k == "special_tok_embeddings":
                 if hasattr(base, "tok_embeddings"):
@@ -609,6 +639,12 @@ class ModelManager:
             if self.model is not None:
                 self.unload_model()
 
+            import torch
+            from safetensors import safe_open
+            from safetensors.torch import load_model as safetensors_load_model
+            from ..data.tokenizer import BilingualTokenizer
+            from ..model.architecture import MyLLMLoopMoE
+
             req_device = device or self.config.serve.default_device
             if req_device == "cuda" and not torch.cuda.is_available():
                 if device is None:
@@ -655,10 +691,12 @@ class ModelManager:
             if model_cfg.tie_word_embeddings:
                 model.tie_weights()
 
-            ensure_fp32_moe_biases(model)
+            _ensure_fp32_moe_biases(model)
             self._apply_moe_biases(model, base_dir / "moe_biases.pt")
 
             if adapter_dir is not None:
+                from peft import PeftModel
+
                 model = PeftModel.from_pretrained(model, str(adapter_dir))
                 if loop_controls_path is not None:
                     self._apply_loop_controls(model, loop_controls_path)
@@ -667,7 +705,7 @@ class ModelManager:
                     self._apply_moe_biases(model, biases_in_lora)
 
             model = model.to(device=target_device, dtype=target_dtype)
-            ensure_fp32_moe_biases(model)
+            _ensure_fp32_moe_biases(model)
             model.eval()
 
             tok_path_candidates: List[Path] = []
@@ -769,6 +807,8 @@ class ModelManager:
                     pass
 
             gc.collect()
+            import torch
+
             if torch.cuda.is_available():
                 try:
                     torch.cuda.synchronize()
@@ -962,7 +1002,6 @@ class ModelManager:
         ids = [int(t) for t in tok.encode(joined, add_bos=False, add_eos=False) if int(t) > 7]
         return ids[-max_tokens:] if len(ids) > max_tokens else ids
 
-    @torch.inference_mode()
     def generate(
         self,
         prompt: str,
@@ -978,7 +1017,9 @@ class ModelManager:
         frequency_penalty: Optional[float] = None,
         context_penalty_tokens: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
-        with self._lock:
+        import torch
+
+        with torch.inference_mode(), self._lock:
             if self.model is None or self.tokenizer is None or self.device is None:
                 raise RuntimeError("No model is currently loaded. Load a checkpoint first.")
 
@@ -1081,7 +1122,6 @@ class ModelManager:
                 "finish_reason": finish_reason,
             }
 
-    @torch.inference_mode()
     def stream_generate(
         self,
         prompt: str,
@@ -1101,7 +1141,9 @@ class ModelManager:
         """Yield incremental delta events `{"type": "delta", "delta": ..., "exit_step": ...}` and a final `done` event."""
         if cancel_event is not None and cancel_event.is_set():
             return
-        with self._lock:
+        import torch
+
+        with torch.inference_mode(), self._lock:
             if cancel_event is not None and cancel_event.is_set():
                 return
             if self.model is None or self.tokenizer is None or self.device is None:
