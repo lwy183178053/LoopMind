@@ -19,10 +19,10 @@
 | **初始化 & 加速** | `fixed (0.02)`，全程 4 轮 | **`μP + 深度缩放`**，Stage 1A **`active_loops: 1 → 3`** 提速 2× + **Chunked CE** |
 | **实训长度 → YaRN 免训外推** | 实训 `1K → 4K` → **YaRN `4×` 免训外推 `16K`** | 实训 `4K → 32K` → **YaRN `4×` 免训外推 `128K`** |
 | **本地 RTX 5070 12G 推理** | BF16 权重 `0.65 GB`；16K KV 仅 `~0.32 GB` | BF16 权重 `5.24 GB`；32K 仅 `6.4 GB`，**128K 全程 `~9.7 GB`** |
-| **训练算力分工** | AutoDL 5090（1.5B→3.0B→4K 底座）+ 本地 5070（SFT/DPO） | 朋友服务器 `h3-hub` → **Colab G4 (96G) / H100 (80G)** 全自动接力 |
+| **训练算力分工** | AutoDL 5090（1.5B→3.0B→4K 底座）+ 本地 5070（SFT/DPO） | **本机 CPU 清洗打包 → HF Xet 推送（`~3.0 MB/s`）→ Colab G4 (96G) / H100 (80G) 全自动接力** |
 | **HF 私有仓库** | 数据：`applewen/loopmind-325M-v1-dataset` | 数据：`applewen/loopmind-2.6B-v2-dataset`<br>权重：`applewen/loopmind-2b-v2-ckpts` |
 
-> **关于 v1 外推 `16K`**：YaRN 已经直接合入共用底座 [layers.py](file:///e:/AllProject/python项目/MyLLM/src/myllm/model/layers.py) 的 `RotaryEmbedding`。等明天云端 5090 跑完 Stage 1C（`4K, rope_theta=200000`）拉回本地后，推理配置只需把 `yarn_factor: 4.0`、`yarn_original_max_position_embeddings: 4096` 打开，无需额外训练即可把 v1 无缝拉长到 `16K`（`8K` 最锐利，`16K` 可用于长文总结/多轮对话，显存占用不到 `1 GB`）。
+> **关于 v1 外推 `16K`**：YaRN 已经直接合入共用底座 [layers.py](../src/myllm/model/layers.py) 的 `RotaryEmbedding`。云端 5090 跑完 Stage 1C（`4K, rope_theta=200000`）拉回本地后，推理配置只需把 `yarn_factor: 4.0`、`yarn_original_max_position_embeddings: 4096` 打开，无需额外训练即可把 v1 无缝拉长到 `16K`（`8K` 最锐利，`16K` 可用于长文总结/多轮对话，显存占用不到 `1 GB`）。
 
 ---
 
@@ -36,8 +36,10 @@ MyLLM/
 │   │                          #   moe (动态偏置细粒度 MoE), engram (Mini-Engram), layers (YaRN RoPE/RMSNorm)
 │   ├── train/                 #   pretrain, sft, dpo, optim (MuonAdamW + Engram 4xLR), scheduler (WSD),
 │   │                          #   checkpoint (原子断点/游标), lora_utils (LoRA + 控制门解冻)
-│   ├── data/                  #   tokenizer (32K/49K BPE), pretrain_pack (.bin memmap), cleaning, specialty_seeds
-│   └── serve/                 #   app (FastAPI), openai_api (/v1/chat/completions & /v1/responses), model_manager
+│   ├── data/                  #   tokenizer (32K/49K BPE), pretrain_pack (dense + 紧凑 runs_u32 + 多桶),
+│   │                          #   cleaners (NFKC + strip_web_markup 网页脏标过滤), specialty_seeds
+│   └── serve/                 #   app (FastAPI), openai_api (/v1/chat/completions & /v1/responses),
+│                              #   model_manager (支持 raw no_repeat_ngram=4 与 chat 解耦采样)
 │
 ├── configs/                   # 【两套独立 YAML 配置】
 │   ├── default.yaml                  # v1 本地 5070 (12G) 1K 配置
@@ -48,20 +50,21 @@ MyLLM/
 │   ├── loopmind_2b_v2_stage1b.yaml   # v2 Stage 1B (2.62B, 3 轮+MGAH, 4K, 10->18B)
 │   └── loopmind_2b_v2_stage1c_32k.yaml # v2 Stage 1C (2.62B, 32K+Chunked CE+退火, 18->22B)
 │
-├── scripts/                   # 【执行入口脚本】
+├── scripts/                   # 【执行入口脚本】（完整分类索引见 scripts/README.md）
 │   ├── (v1 数据)  prepare_data.py / prepare_expansion_data.py
 │   ├── (特色数据) prepare_specialty_data.py / synthesize_specialty_data.py  # v1 & v2 通用
-│   ├── (v2 数据)  prepare_v2_rolling_data.py                                # 100% 服务端流式打包
+│   ├── (v2 数据)  prepare_v2_rolling_data.py / push_v2_dataset_hf.py        # 本机 CPU 打包 + HF Xet 推送
 │   ├── (训练)     train_pretrain.py / train_sft.py / train_dpo.py / run_all.py
 │   ├── (v2 托管)  colab_hub_train_ctl.py                                    # 无浏览器 Colab 抢卡/续训/同步
 │   └── (推理评测) serve_web.py / infer_cli.py / eval_evalscope.py
 │
-├── web/                       # 本地极简 Web 对话页（零 CDN，支持独立思考开关 & 3 档循环深度）
-├── tests/                     # 50 项单元与集成测试（v1 + v2 + Web API 全绿）
-├── doc/                       # 设计文档（本文件、v2 规格书、科研消融方案）
+├── web/                       # 本地极简 Web 对话页（零 CDN，独立思考开关、循环深度 & 底座续写防复读）
+├── tests/                     # 全套单元与集成测试（v1 + v2 + 采样防复读 + Web API）
+├── doc/                       # 文档中心：PROJECT_MAP, V2_LOCAL_PREP_WORKFLOW, ROOT_CAUSE_STAGE1_CONTINUATION,
+│                              #   loopmind_v2_2b_plan, research_plan_and_ablations
 ├── paper/                     # 论文草稿与实验图表（独立于代码）
-├── data/                      # 本地数据集（Git 忽略；详见下节总表）
-└── checkpoints/               # 本地模型权重（Git 忽略；stage1/final 为 v1 1.5B 底座）
+├── data/ & data_v2/           # 本地数据集（均被 Git 忽略）
+└── checkpoints/ & checkpoints_v2*/ # 本地与同步的模型权重（均被 Git 忽略）
 ```
 
 ---
@@ -92,23 +95,33 @@ MyLLM/
 | `specialty/raw/humor_quirky_sft.jsonl` | `21.4 MB` | **已由本机上传**：12,062 条幽默/弱智吧/知乎 9-10 分/《S.H.I.T.》/搞笑诺贝尔/事实防线 | 词表无关（文本） |
 | `specialty/raw/specialty_dpo.jsonl` | `0.3 MB` | **已由本机上传**：审美与去官腔正反偏好 DPO 种子对 | 词表无关（文本） |
 | `v2_pretrain_recipe.json` | `< 10 KB` | **已由本机上传**：20B 预训练开源免审配方清单（52% 中 / 26% 英 / 12% 代码 / 10% 数学） | 元数据 |
-| `tokenizer/` | `~4 MB` | **由 Colab 服务端直建直传**：`49,152` v2 新词表（零本机流量） | v2 (49K) |
-| `buckets/bucket_000 .. bucket_009/` | 每桶 `~8 GB` | **由 Colab 服务端流式打包并缓存上云**：每桶 `2.0B` tokens，Colab 12 小时换卡直接高速秒拉复用，永不重复清洗 | v2 (49K) |
+| `tokenizer/` | `~4 MB` | **推荐本机 CPU 构建并推送**（亦支持 Colab 兜底）：`49,152` v2 新词表（`0..7` 核心 + `49088..49151` 预留） | v2 (49K) |
+| `buckets/bucket_000 .. bucket_009/` | 每桶 **`~4.08 GB`** | **推荐本机 CPU 清洗打包 → HF Xet 推送（`~3.0 MB/s`，约 22 分钟/桶）**：默认紧凑 `runs_u32` 格式，每桶 `2.0B` tokens，Colab 12 小时换卡零 CPU 等待直接秒拉复用 | v2 (49K) |
 
 ---
 
-## 4. 常用命令速查
+## 4. 文档索引与常用命令速查
+
+- **脚本分类索引**：[scripts/README.md](../scripts/README.md)
+- **v2 本机预处理 → HF Xet 推送 → Colab 训练手册**：[doc/V2_LOCAL_PREP_WORKFLOW.md](V2_LOCAL_PREP_WORKFLOW.md)
+- **v1 `stage1/final` 底座续写根因调查报告**：[doc/ROOT_CAUSE_STAGE1_CONTINUATION.md](ROOT_CAUSE_STAGE1_CONTINUATION.md)
+- **v2 2.62B 架构规格书**：[doc/loopmind_v2_2b_plan.md](loopmind_v2_2b_plan.md)
+- **科研消融方案**：[doc/research_plan_and_ablations.md](research_plan_and_ablations.md)
 
 ```powershell
 # 启动本地 Web UI（体验 v1 底座 / SFT / DPO）
 python scripts/serve_web.py
 
-# 运行全套离线单元测试（不占本地 5070 显存）
-$env:CUDA_VISIBLE_DEVICES=""; python -m pytest -q
+# 运行全套离线单元测试（严格隔离本地 RTX 5070 显存）
+$env:CUDA_VISIBLE_DEVICES="-1"; python -m pytest -q -ra
+
+# 本机 CPU 打包 v2 Stage 1A（buckets 0..4）并经 HF Xet 推送
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_v2_rolling_data.py --train-tokenizer --buckets 0-4 --out-root data_v2
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_v2_dataset_hf.py --data-root data_v2 --push-tokenizer --buckets 0-4 --verify-remote
 
 # 查询 Colab 剩余 CU 与显卡池状态（需先设置 H3_HUB_* 环境变量）
-python scripts/colab_hub_train_ctl.py status
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py status
 
-# 启动 v2 服务端自动抢卡 + 49K 词表 + 流式分桶 + Stage 1A 预训练 + 自动 HF 同步
-python scripts/colab_hub_train_ctl.py launch --accel G4 --fallback H100 --config configs/loopmind_2b_v2_stage1a.yaml
+# 启动 v2 Colab 抢卡 + 拉取预打包桶（--require-prepacked）+ Stage 1A 预训练 + 自动 HF 同步
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch --accel G4 --fallback H100 --config configs/loopmind_2b_v2_stage1a.yaml --buckets 0-4 --require-prepacked
 ```

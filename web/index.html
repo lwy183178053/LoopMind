@@ -118,8 +118,10 @@
                 <circle cx="18" cy="18" r="2.8" fill="#4d6bfe" />
               </svg>
             </span>
-            <h1 class="welcome-heading">嗨！今天想聊些什么？</h1>
+            <h1 id="welcome-heading" class="welcome-heading">嗨！今天想聊些什么？</h1>
           </div>
+          <p id="welcome-subtitle" class="welcome-subtitle hidden"></p>
+          <div id="welcome-examples" class="welcome-examples hidden" aria-label="底座续写示例前缀"></div>
         </div>
 
         <!-- Floating DeepSeek-style Composer Card -->
@@ -168,6 +170,14 @@
               <label class="popover-num-field">
                 <span>Rep Penalty</span>
                 <input id="param-rep-penalty" type="number" min="1" max="2" step="0.05" value="1.1" />
+              </label>
+              <label class="popover-num-field">
+                <span>Top-K</span>
+                <input id="param-top-k" type="number" min="0" max="500" step="1" value="50" />
+              </label>
+              <label class="popover-num-field">
+                <span>No-Repeat N-Gram</span>
+                <input id="param-no-repeat-ngram" type="number" min="0" max="16" step="1" value="0" />
               </label>
             </div>
 

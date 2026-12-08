@@ -46,6 +46,9 @@ class ChatCompletionsRequest(BaseModel):
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    top_k: Optional[int] = Field(default=None, ge=0)
+    no_repeat_ngram_size: Optional[int] = Field(default=None, ge=0)
+    frequency_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     reasoning_effort: Optional[str] = None
     enable_thinking: Optional[bool] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
@@ -63,6 +66,9 @@ class CompletionsRequest(BaseModel):
     stop: Optional[Union[str, List[str]]] = None
     seed: Optional[int] = None
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    top_k: Optional[int] = Field(default=None, ge=0)
+    no_repeat_ngram_size: Optional[int] = Field(default=None, ge=0)
+    frequency_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     reasoning_effort: Optional[str] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
 
@@ -82,6 +88,9 @@ class ResponsesRequest(BaseModel):
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    top_k: Optional[int] = Field(default=None, ge=0)
+    no_repeat_ngram_size: Optional[int] = Field(default=None, ge=0)
+    frequency_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     reasoning: Optional[Dict[str, Any]] = None
     reasoning_effort: Optional[str] = None
     enable_thinking: Optional[bool] = None
@@ -465,16 +474,19 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             try:
                 res = await asyncio.to_thread(
                     mm.chat,
-                    msgs,
-                    None,
-                    thr,
-                    max_new,
-                    req.temperature,
-                    req.top_p,
-                    req.repetition_penalty,
-                    stop_seqs,
-                    req.seed,
-                    req.enable_thinking,
+                    messages=msgs,
+                    system_prompt=None,
+                    early_exit_threshold=thr,
+                    max_new_tokens=max_new,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    repetition_penalty=req.repetition_penalty,
+                    stop=stop_seqs,
+                    seed=req.seed,
+                    enable_thinking=req.enable_thinking,
+                    top_k=req.top_k,
+                    no_repeat_ngram_size=req.no_repeat_ngram_size,
+                    frequency_penalty=req.frequency_penalty,
                 )
             except (RuntimeError, ValueError) as exc:
                 return _openai_error(str(exc), status_code=400)
@@ -534,6 +546,11 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             return _openai_error(str(exc), status_code=400)
 
         include_usage = bool((req.stream_options or {}).get("include_usage", False))
+        chat_ngram = (
+            req.no_repeat_ngram_size
+            if req.no_repeat_ngram_size is not None
+            else cfg.serve.default_no_repeat_ngram_size
+        )
         gen_kwargs = {
             "early_exit_threshold": thr,
             "max_new_tokens": max_new,
@@ -542,6 +559,9 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             "repetition_penalty": req.repetition_penalty,
             "stop": stop_seqs,
             "seed": req.seed,
+            "top_k": req.top_k,
+            "no_repeat_ngram_size": chat_ngram,
+            "frequency_penalty": req.frequency_penalty,
         }
 
         async def _sse_chat() -> AsyncIterator[str]:
@@ -642,14 +662,17 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             try:
                 res = await asyncio.to_thread(
                     mm.generate,
-                    prompt_text,
-                    thr,
-                    req.max_tokens,
-                    req.temperature,
-                    req.top_p,
-                    req.repetition_penalty,
-                    stop_seqs,
-                    req.seed,
+                    prompt=prompt_text,
+                    early_exit_threshold=thr,
+                    max_new_tokens=req.max_tokens,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    repetition_penalty=req.repetition_penalty,
+                    stop=stop_seqs,
+                    seed=req.seed,
+                    top_k=req.top_k,
+                    no_repeat_ngram_size=req.no_repeat_ngram_size,
+                    frequency_penalty=req.frequency_penalty,
                 )
             except (RuntimeError, ValueError) as exc:
                 return _openai_error(str(exc), status_code=400)
@@ -692,6 +715,9 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             "repetition_penalty": req.repetition_penalty,
             "stop": stop_seqs,
             "seed": req.seed,
+            "top_k": req.top_k,
+            "no_repeat_ngram_size": req.no_repeat_ngram_size,
+            "frequency_penalty": req.frequency_penalty,
         }
 
         async def _sse_cmpl() -> AsyncIterator[str]:
@@ -756,16 +782,19 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             try:
                 res = await asyncio.to_thread(
                     mm.chat,
-                    msgs,
-                    None,
-                    thr,
-                    req.max_output_tokens,
-                    req.temperature,
-                    req.top_p,
-                    req.repetition_penalty,
-                    stop_seqs,
-                    req.seed,
-                    req.enable_thinking,
+                    messages=msgs,
+                    system_prompt=None,
+                    early_exit_threshold=thr,
+                    max_new_tokens=req.max_output_tokens,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    repetition_penalty=req.repetition_penalty,
+                    stop=stop_seqs,
+                    seed=req.seed,
+                    enable_thinking=req.enable_thinking,
+                    top_k=req.top_k,
+                    no_repeat_ngram_size=req.no_repeat_ngram_size,
+                    frequency_penalty=req.frequency_penalty,
                 )
             except (RuntimeError, ValueError) as exc:
                 return _openai_error(str(exc), status_code=400)
@@ -844,6 +873,11 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
         except (RuntimeError, ValueError) as exc:
             return _openai_error(str(exc), status_code=400)
 
+        resp_ngram = (
+            req.no_repeat_ngram_size
+            if req.no_repeat_ngram_size is not None
+            else cfg.serve.default_no_repeat_ngram_size
+        )
         gen_kwargs = {
             "early_exit_threshold": thr,
             "max_new_tokens": req.max_output_tokens,
@@ -852,6 +886,9 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             "repetition_penalty": req.repetition_penalty,
             "stop": stop_seqs,
             "seed": req.seed,
+            "top_k": req.top_k,
+            "no_repeat_ngram_size": resp_ngram,
+            "frequency_penalty": req.frequency_penalty,
         }
 
         async def _sse_responses() -> AsyncIterator[str]:

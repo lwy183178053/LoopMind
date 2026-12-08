@@ -644,7 +644,10 @@ class ModelManager:
         temperature: Optional[float],
         top_p: Optional[float],
         repetition_penalty: Optional[float],
-    ) -> Tuple[List[int], float, int, float, float, float]:
+        top_k: Optional[int] = None,
+        no_repeat_ngram_size: Optional[int] = None,
+        frequency_penalty: Optional[float] = None,
+    ) -> Tuple[List[int], float, int, float, float, float, int, int, float, int]:
         assert self.tokenizer is not None
         thr = (
             float(early_exit_threshold)
@@ -670,6 +673,28 @@ class ModelManager:
             if repetition_penalty is not None
             else float(self.config.serve.default_repetition_penalty)
         )
+        if top_k is not None:
+            tk = int(top_k)
+            if tk < 0:
+                raise ValueError("top_k must be >= 0")
+        else:
+            tk = max(0, int(getattr(self.config.serve, "default_top_k", 50)))
+
+        if no_repeat_ngram_size is not None:
+            ngram = int(no_repeat_ngram_size)
+            if ngram < 0:
+                raise ValueError("no_repeat_ngram_size must be >= 0")
+        else:
+            ngram = max(0, int(getattr(self.config.serve, "default_raw_no_repeat_ngram_size", 4)))
+
+        if frequency_penalty is not None:
+            freq_pen = float(frequency_penalty)
+            if not (0.0 <= freq_pen <= 2.0):
+                raise ValueError("frequency_penalty must be in [0.0, 2.0]")
+        else:
+            freq_pen = float(getattr(self.config.serve, "default_frequency_penalty", 0.0))
+
+        rep_win = max(0, int(getattr(self.config.serve, "default_repetition_window", 128)))
 
         ids = self.tokenizer.encode(prompt, add_bos=False, add_eos=False)
         if not ids:
@@ -678,7 +703,7 @@ class ModelManager:
             ids = ids[-(max_seq_len - 1) :]
         available_budget = max(1, max_seq_len - len(ids))
         max_new = min(max_new, available_budget)
-        return ids, thr, max_new, temp, tp, rep
+        return ids, thr, max_new, temp, tp, rep, tk, ngram, freq_pen, rep_win
 
     def build_chat_prompt(
         self,
@@ -720,6 +745,9 @@ class ModelManager:
         repetition_penalty: Optional[float] = None,
         stop: Optional[Sequence[str]] = None,
         seed: Optional[int] = None,
+        top_k: Optional[int] = None,
+        no_repeat_ngram_size: Optional[int] = None,
+        frequency_penalty: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             if self.model is None or self.tokenizer is None or self.device is None:
@@ -730,13 +758,16 @@ class ModelManager:
                 if self.device.type == "cuda":
                     torch.cuda.manual_seed_all(int(seed))
 
-            ids, thr, max_new, temp, tp, rep = self._prepare_prompt_and_params(
+            ids, thr, max_new, temp, tp, rep, tk, ngram, freq_pen, rep_win = self._prepare_prompt_and_params(
                 prompt,
                 early_exit_threshold,
                 max_new_tokens,
                 temperature,
                 top_p,
                 repetition_penalty,
+                top_k=top_k,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+                frequency_penalty=frequency_penalty,
             )
             input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
             stop_seqs = [s for s in (stop or []) if s]
@@ -763,6 +794,10 @@ class ModelManager:
                     self.tokenizer.eos_token_id,
                     self.tokenizer.im_end_token_id,
                 ),
+                top_k=tk,
+                no_repeat_ngram_size=ngram,
+                frequency_penalty=freq_pen,
+                repetition_window=rep_win,
             ):
                 token_ids.append(int(tid))
                 exit_steps.append(int(estep))
@@ -826,6 +861,9 @@ class ModelManager:
         stop: Optional[Sequence[str]] = None,
         seed: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None,
+        top_k: Optional[int] = None,
+        no_repeat_ngram_size: Optional[int] = None,
+        frequency_penalty: Optional[float] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Yield incremental delta events `{"type": "delta", "delta": ..., "exit_step": ...}` and a final `done` event."""
         if cancel_event is not None and cancel_event.is_set():
@@ -841,13 +879,16 @@ class ModelManager:
                 if self.device.type == "cuda":
                     torch.cuda.manual_seed_all(int(seed))
 
-            ids, thr, max_new, temp, tp, rep = self._prepare_prompt_and_params(
+            ids, thr, max_new, temp, tp, rep, tk, ngram, freq_pen, rep_win = self._prepare_prompt_and_params(
                 prompt,
                 early_exit_threshold,
                 max_new_tokens,
                 temperature,
                 top_p,
                 repetition_penalty,
+                top_k=top_k,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+                frequency_penalty=frequency_penalty,
             )
             input_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
             stop_seqs = [s for s in (stop or []) if s]
@@ -878,6 +919,10 @@ class ModelManager:
                     self.tokenizer.eos_token_id,
                     self.tokenizer.im_end_token_id,
                 ),
+                top_k=tk,
+                no_repeat_ngram_size=ngram,
+                frequency_penalty=freq_pen,
+                repetition_window=rep_win,
             ):
                 if cancel_event is not None and cancel_event.is_set():
                     break
@@ -968,12 +1013,20 @@ class ModelManager:
         stop: Optional[Sequence[str]] = None,
         seed: Optional[int] = None,
         enable_thinking: Optional[bool] = None,
+        top_k: Optional[int] = None,
+        no_repeat_ngram_size: Optional[int] = None,
+        frequency_penalty: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             prompt = self.build_chat_prompt(
                 messages,
                 system_prompt=system_prompt,
                 enable_thinking=enable_thinking,
+            )
+            effective_ngram = (
+                no_repeat_ngram_size
+                if no_repeat_ngram_size is not None
+                else int(getattr(self.config.serve, "default_no_repeat_ngram_size", 0))
             )
             res = self.generate(
                 prompt=prompt,
@@ -984,6 +1037,9 @@ class ModelManager:
                 repetition_penalty=repetition_penalty,
                 stop=stop,
                 seed=seed,
+                top_k=top_k,
+                no_repeat_ngram_size=effective_ngram,
+                frequency_penalty=frequency_penalty,
             )
             if enable_thinking is True:
                 raw = res.get("raw_text", res.get("text", ""))

@@ -15,6 +15,7 @@ from myllm.data.cleaners import (
     is_clean_conversation,
     is_val_split,
     normalize_and_filter_pretrain_doc,
+    prefilter_pretrain_doc_stateless,
 )
 from myllm.data.download import (
     DatasetFileSpec,
@@ -33,8 +34,11 @@ from myllm.data.identity import (
     build_loopmind_identity_dpo_pairs,
 )
 from myllm.data.pretrain_pack import (
+    CompactDocRunsWriter,
     PretrainDataset,
     build_causal_doc_mask,
+    encode_doc_runs,
+    open_pretrain_dataset,
     pack_pretrain_corpus,
     pretrain_collate_fn,
 )
@@ -56,6 +60,7 @@ __all__ = [
     "RESERVED_SPECIAL_TOKENS",
     "SPECIAL_TOKENS",
     "BilingualTokenizer",
+    "CompactDocRunsWriter",
     "DPODataset",
     "DatasetFileSpec",
     "Deduplicator",
@@ -79,11 +84,14 @@ __all__ = [
     "download_all_datasets",
     "download_file",
     "dpo_collate_fn",
+    "encode_doc_runs",
     "extend_tokenizer_with_reserved_tokens",
     "is_clean_conversation",
     "is_val_split",
     "normalize_and_filter_pretrain_doc",
+    "open_pretrain_dataset",
     "pack_pretrain_corpus",
+    "prefilter_pretrain_doc_stateless",
     "prepare_dpo_corpus",
     "prepare_sft_corpus",
     "pretrain_collate_fn",

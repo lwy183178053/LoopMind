@@ -5,18 +5,19 @@ Runs completely without modifying live `h3-hub` or interfering with `MiniMax-H3`
   2. Uploads a slim MyLLM v2 code archive (~120 KB) directly to the Colab VM (`/content/MyLLM`)
      over the Colab Jupyter Contents API (zero local data traffic).
   3. Syncs `tokenizer/` & `buckets/bucket_XXX/` directly between Colab VM and `HF_DATASET_REPO`
-     (e.g. `applewen/loopmind-2.6B-v2-dataset`) so 49K tokenizer & 2B buckets are built once on Colab
-     and reused across 12-hour session handoffs.
-  4. Launches `scripts/train_pretrain.py` with a background checkpoint sync loop pushing the latest
-     saved checkpoint + logs to `HF_CKPT_REPO` (e.g. `applewen/loopmind-2b-v2-ckpts`) every 60 minutes
-     and on exit.
+     (e.g. `applewen/loopmind-2.6B-v2-dataset`) — preferring locally pre-packed compact buckets
+     (`--require-prepacked` fails fast instead of wasting GPU hours on CPU tokenization), with
+     transparent `.zlib` decompression and multi-bucket `buckets_manifest.json` runtime config override.
+  4. Launches `scripts/train_pretrain.py` with a disk-safe, deduplicated background checkpoint sync
+     loop pushing `latest.json`, the latest `step_*` dir, `stable_end`, `final`, and `logs_v2`
+     to `HF_CKPT_REPO` (e.g. `applewen/loopmind-2b-v2-ckpts`).
 
 Environment variables (NEVER hardcode secrets in code):
   H3_HUB_SSH_HOST     SSH host running Docker container `h3-hub`
   H3_HUB_SSH_USER     SSH username (default: root)
   H3_HUB_SSH_PASS     SSH password (or use SSH key)
   H3_HUB_ADMIN_TOKEN  `X-Admin-Token` for `h3-hub`
-  HF_TOKEN            HuggingFace Write token (speeds up downloads 5x+ & enables dataset/ckpt sync)
+  HF_TOKEN            HuggingFace Write token (reads HF_TOKEN / HUGGING_FACE_HUB_TOKEN)
   HF_DATASET_REPO     Private HF dataset repo (default: applewen/loopmind-2.6B-v2-dataset)
   HF_CKPT_REPO        Private HF model repo   (default: applewen/loopmind-2b-v2-ckpts)
 """
@@ -30,10 +31,210 @@ import json
 import os
 from pathlib import Path
 import tarfile
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import zlib
 
 import paramiko
+import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def parse_buckets_spec(spec: str | int) -> List[int]:
+    """Parse `'0'`, `'0-4'`, `'0,2,4'`, or integer `0` into ordered unique bucket indices."""
+    if isinstance(spec, int):
+        if spec < 0:
+            raise ValueError(f"Bucket index must be >= 0, got {spec}")
+        return [spec]
+    indices: List[int] = []
+    seen: set[int] = set()
+    for raw_part in str(spec).split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            start = int(bounds[0].strip())
+            end = int(bounds[1].strip())
+            if end < start:
+                raise ValueError(f"Invalid bucket range {part!r}: end < start")
+            for idx in range(start, end + 1):
+                if idx < 0:
+                    raise ValueError(f"Bucket index must be >= 0, got {idx}")
+                if idx not in seen:
+                    seen.add(idx)
+                    indices.append(idx)
+        else:
+            idx = int(part)
+            if idx < 0:
+                raise ValueError(f"Bucket index must be >= 0, got {idx}")
+            if idx not in seen:
+                seen.add(idx)
+                indices.append(idx)
+    if not indices:
+        raise ValueError(f"Empty bucket specification: {spec!r}")
+    return indices
+
+
+def build_bucket_names(buckets_spec: str | int, prefix: str = "bucket") -> List[str]:
+    """Build ordered bucket directory names (`<prefix>_000`, ...) from a bucket spec and prefix."""
+    clean_prefix = str(prefix or "bucket").strip() or "bucket"
+    return [f"{clean_prefix}_{idx:03d}" for idx in parse_buckets_spec(buckets_spec)]
+
+
+def normalize_ckpt_root_name(checkpoints_dir: str) -> str:
+    """Normalize `train.checkpoints_dir` (stripping trailing `/` or `\\`) so HF patterns never contain `//`."""
+    cleaned = str(checkpoints_dir or "").strip().rstrip("/\\")
+    if not cleaned:
+        return "checkpoints_v2_stage1a"
+    return Path(cleaned.replace("\\", "/")).name or "checkpoints_v2_stage1a"
+
+
+def build_bucket_pull_lines(
+    bucket_indices: Sequence[int],
+    bucket_names: Sequence[str],
+    bucket_tokens: int,
+    seq_len: int,
+    prefix: str = "bucket",
+    require_prepacked: bool = False,
+) -> List[str]:
+    """Generate Colab VM bash lines for pulling pre-packed buckets or falling back to streaming prep."""
+    clean_prefix = str(prefix or "bucket").strip() or "bucket"
+    lines: List[str] = []
+    for b_idx, b_name in zip(bucket_indices, bucket_names):
+        lines.append(f'python3 hf_sync_v2.py pull_bucket "{b_name}"')
+        if require_prepacked:
+            lines.append(
+                f'if [ ! -f "data_v2/{b_name}/BUCKET_READY.json" ]; then '
+                f'echo "ERROR: --require-prepacked set and data_v2/{b_name}/BUCKET_READY.json missing on HF!"; exit 2; fi'
+            )
+        else:
+            lines.append(
+                f'if [ ! -f "data_v2/{b_name}/BUCKET_READY.json" ]; then '
+                f'python3 scripts/prepare_v2_rolling_data.py --bucket-idx {b_idx} '
+                f'--bucket-tokens {bucket_tokens} --seq-len {seq_len} --prefix {clean_prefix} '
+                f'--out-root data_v2 --compact-doc-ids --cleanup-prev-offset 2 && '
+                f'python3 hf_sync_v2.py push_bucket "{b_name}"; fi'
+            )
+    return lines
+
+
+def resolve_latest_ckpt_name(meta: Dict[str, Any]) -> str:
+    """Resolve checkpoint step folder name from `latest.json` (`rel_path` -> `path` -> legacy `latest`)."""
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("rel_path", "path", "latest"):
+        val = str(meta.get(key) or "").strip()
+        if val:
+            name = Path(val.replace("\\", "/")).name
+            if name:
+                return name
+    return ""
+
+
+def build_runtime_config_data(
+    base_config_path: Path,
+    bucket_names: Sequence[str],
+    data_root_rel: str = "data_v2",
+    manifest_rel: str = "data_v2/buckets_manifest.json",
+    checkpoints_dir_override: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """
+    Build runtime YAML dict overriding `data.processed_dir` for 1 or N buckets
+    (plus optional `train.checkpoints_dir`), and optional `buckets_manifest.json` payload.
+    """
+    if not bucket_names:
+        raise ValueError("bucket_names must not be empty")
+    cfg_data: Dict[str, Any] = yaml.safe_load(base_config_path.read_text(encoding="utf-8")) or {}
+    cfg_data.setdefault("data", {})
+    cfg_data.setdefault("train", {})
+
+    manifest_payload: Optional[Dict[str, Any]] = None
+    if len(bucket_names) == 1:
+        cfg_data["data"]["processed_dir"] = f"{data_root_rel}/{bucket_names[0]}"
+    else:
+        cfg_data["data"]["processed_dir"] = manifest_rel
+        manifest_parent = Path(manifest_rel.replace("\\", "/")).parent.as_posix()
+        if manifest_parent == data_root_rel.rstrip("/"):
+            entries = list(bucket_names)
+        else:
+            entries = [f"{data_root_rel}/{b}" for b in bucket_names]
+        manifest_payload = {"buckets": entries}
+
+    if checkpoints_dir_override and str(checkpoints_dir_override).strip():
+        cfg_data["train"]["checkpoints_dir"] = str(checkpoints_dir_override).strip().rstrip("/\\")
+
+    return cfg_data, manifest_payload
+
+
+def write_runtime_config(
+    work_dir: Path,
+    base_config_rel: str,
+    bucket_names: Sequence[str],
+    runtime_config_rel: str = "logs_v2/runtime_config.yaml",
+    data_root_rel: str = "data_v2",
+    manifest_rel: str = "data_v2/buckets_manifest.json",
+    checkpoints_dir_override: Optional[str] = None,
+) -> Tuple[Path, Optional[Path]]:
+    """Write `logs_v2/runtime_config.yaml` and (if multi-bucket) `data_v2/buckets_manifest.json`."""
+    base_path = work_dir / base_config_rel
+    cfg_data, manifest_payload = build_runtime_config_data(
+        base_config_path=base_path,
+        bucket_names=bucket_names,
+        data_root_rel=data_root_rel,
+        manifest_rel=manifest_rel,
+        checkpoints_dir_override=checkpoints_dir_override,
+    )
+
+    runtime_path = work_dir / runtime_config_rel
+    runtime_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_cfg = runtime_path.with_name(f"{runtime_path.name}.tmp")
+    tmp_cfg.write_text(
+        yaml.safe_dump(cfg_data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    os.replace(tmp_cfg, runtime_path)
+
+    manifest_path: Optional[Path] = None
+    if manifest_payload is not None:
+        manifest_path = work_dir / manifest_rel
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_man = manifest_path.with_name(f"{manifest_path.name}.tmp")
+        tmp_man.write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
+        os.replace(tmp_man, manifest_path)
+
+    return runtime_path, manifest_path
+
+
+def decompress_zlib_file(
+    src: Path,
+    dst: Optional[Path] = None,
+    remove_src: bool = True,
+    chunk_size: int = 4 * 1024 * 1024,
+) -> Path:
+    """Transparently stream-decompress a `.zlib` transport file to its `.bin` destination."""
+    if dst is None:
+        if not src.name.endswith(".zlib"):
+            raise ValueError(f"Expected .zlib suffix on {src}")
+        dst = src.with_name(src.name[:-5])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.tmp")
+    dec = zlib.decompressobj()
+    with src.open("rb") as fin, tmp.open("wb") as fout:
+        while True:
+            buf = fin.read(chunk_size)
+            if not buf:
+                break
+            out = dec.decompress(buf)
+            if out:
+                fout.write(out)
+        tail = dec.flush()
+        if tail:
+            fout.write(tail)
+    os.replace(tmp, dst)
+    if remove_src and src.exists():
+        src.unlink()
+    return dst
 
 
 def build_repo_tarball_b64() -> str:
@@ -224,31 +425,72 @@ def cmd_launch(
     hf_dataset_repo: str,
     hf_ckpt_repo: str,
     sync_interval_min: int,
+    buckets_spec: Optional[str] = None,
+    prefix: str = "bucket",
+    require_prepacked: bool = False,
+    resume_from: str = "auto",
+    reset_cursor: bool = False,
+    checkpoints_dir_override: Optional[str] = None,
 ) -> None:
     tar_b64 = build_repo_tarball_b64()
-    bucket_name = f"bucket_{bucket_idx:03d}"
+    clean_prefix = str(prefix or "bucket").strip() or "bucket"
+    spec_or_idx = buckets_spec if buckets_spec is not None else bucket_idx
+    bucket_indices = parse_buckets_spec(spec_or_idx)
+    bucket_names = build_bucket_names(spec_or_idx, prefix=clean_prefix)
 
     hf_sync_helper = r'''
-import json, os, shutil, sys, time
+import json, os, shutil, sys, time, zlib
 from pathlib import Path
 from huggingface_hub import HfApi, snapshot_download
 
-TOKEN = os.environ.get("HF_TOKEN", "").strip()
+TOKEN = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
 DS_REPO = os.environ.get("HF_DATASET_REPO", "").strip()
 CKPT_REPO = os.environ.get("HF_CKPT_REPO", "").strip()
 WORK = Path("/content/MyLLM")
+STATE_PATH = WORK / "logs_v2" / "hf_sync_state.json"
 
 def api():
-    return HfApi(token=TOKEN)
+    return HfApi(token=TOKEN or None)
+
+def resolve_latest_ckpt_name(meta):
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("rel_path", "path", "latest"):
+        val = str(meta.get(key) or "").strip()
+        if val:
+            name = Path(val.replace("\\", "/")).name
+            if name:
+                return name
+    return ""
+
+def decompress_zlib_dir(bucket_dir: Path):
+    for zpath in sorted(bucket_dir.glob("*.zlib")):
+        dst = zpath.with_name(zpath.name[:-5])
+        tmp = dst.with_name(f"{dst.name}.tmp")
+        dec = zlib.decompressobj()
+        with zpath.open("rb") as fin, tmp.open("wb") as fout:
+            while True:
+                buf = fin.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                out = dec.decompress(buf)
+                if out:
+                    fout.write(out)
+            tail = dec.flush()
+            if tail:
+                fout.write(tail)
+        os.replace(tmp, dst)
+        zpath.unlink()
+        print(f"[hf-sync] decompressed {zpath.name} -> {dst.name}", flush=True)
 
 def pull_tokenizer():
-    if not (TOKEN and DS_REPO):
+    if not DS_REPO:
         return
     dst = WORK / "data_v2" / "tokenizer"
     if (dst / "tokenizer.json").exists():
         return
     try:
-        snapshot_download(repo_id=DS_REPO, repo_type="dataset", allow_patterns=["tokenizer/*"], local_dir=str(WORK / "data_v2"), token=TOKEN)
+        snapshot_download(repo_id=DS_REPO, repo_type="dataset", allow_patterns=["tokenizer/*"], local_dir=str(WORK / "data_v2"), token=TOKEN or None)
         if (dst / "tokenizer.json").exists():
             print("[hf-sync] pulled v2 49K tokenizer from HF dataset repo", flush=True)
     except Exception as e:
@@ -263,16 +505,18 @@ def push_tokenizer():
         print("[hf-sync] pushed v2 49K tokenizer to HF dataset repo", flush=True)
 
 def pull_bucket(bucket_name: str):
-    if not (TOKEN and DS_REPO):
+    if not DS_REPO:
         return
     dst = WORK / "data_v2" / bucket_name
     if (dst / "BUCKET_READY.json").exists():
+        decompress_zlib_dir(dst)
         return
     try:
         tmp = WORK / "data_v2" / "_hf_dl"
-        snapshot_download(repo_id=DS_REPO, repo_type="dataset", allow_patterns=[f"buckets/{bucket_name}/*"], local_dir=str(tmp), token=TOKEN)
+        snapshot_download(repo_id=DS_REPO, repo_type="dataset", allow_patterns=[f"buckets/{bucket_name}/*"], local_dir=str(tmp), token=TOKEN or None)
         pulled = tmp / "buckets" / bucket_name
         if (pulled / "BUCKET_READY.json").exists():
+            decompress_zlib_dir(pulled)
             if dst.exists():
                 shutil.rmtree(dst)
             shutil.move(str(pulled), str(dst))
@@ -288,33 +532,139 @@ def push_bucket(bucket_name: str):
         api().upload_folder(repo_id=DS_REPO, repo_type="dataset", folder_path=str(src), path_in_repo=f"buckets/{bucket_name}", commit_message=f"cache packed v2 {bucket_name}")
         print(f"[hf-sync] cached {bucket_name} to {DS_REPO}", flush=True)
 
-def pull_ckpts(ckpt_root_name: str):
-    if not (TOKEN and CKPT_REPO):
+def pull_ckpts(ckpt_root_name: str, explicit_resume: str = ""):
+    if not CKPT_REPO:
         return
+    ckpt_root_name = ckpt_root_name.strip().rstrip("/\\")
     try:
-        snapshot_download(repo_id=CKPT_REPO, repo_type="model", allow_patterns=[f"{ckpt_root_name}/*", "logs_v2/*"], local_dir=str(WORK), token=TOKEN)
-        print(f"[hf-sync] restored checkpoints ({ckpt_root_name}) from {CKPT_REPO}", flush=True)
+        # Disk-safe pull: only fetch latest.json, stable_end, final, logs_v2 first, then the single latest step dir
+        snapshot_download(
+            repo_id=CKPT_REPO,
+            repo_type="model",
+            allow_patterns=[
+                f"{ckpt_root_name}/stage1/latest.json",
+                f"{ckpt_root_name}/stage1/stable_end/*",
+                f"{ckpt_root_name}/stage1/final/*",
+                "logs_v2/*",
+            ],
+            local_dir=str(WORK),
+            token=TOKEN or None,
+        )
+        latest_json = WORK / ckpt_root_name / "stage1" / "latest.json"
+        if latest_json.exists():
+            meta = json.loads(latest_json.read_text(encoding="utf-8"))
+            latest_name = resolve_latest_ckpt_name(meta)
+            if latest_name:
+                snapshot_download(
+                    repo_id=CKPT_REPO,
+                    repo_type="model",
+                    allow_patterns=[f"{ckpt_root_name}/stage1/{latest_name}/*"],
+                    local_dir=str(WORK),
+                    token=TOKEN or None,
+                )
+                print(f"[hf-sync] restored {ckpt_root_name}/stage1/{latest_name} from {CKPT_REPO}", flush=True)
     except Exception as e:
-        print(f"[hf-sync] fresh start (no remote ckpt yet): {e}", flush=True)
+        print(f"[hf-sync] fresh start (no remote ckpt yet for {ckpt_root_name}): {e}", flush=True)
 
-def push_latest_ckpt(ckpt_root_name: str):
+    # Cross-stage explicit resume (e.g. checkpoints_v2_stage1a/stage1/stable_end)
+    if explicit_resume and explicit_resume.lower() not in ("auto", "none"):
+        rel_p = explicit_resume.replace("\\", "/").lstrip("/")
+        if not (WORK / rel_p).is_dir():
+            try:
+                snapshot_download(
+                    repo_id=CKPT_REPO,
+                    repo_type="model",
+                    allow_patterns=[f"{rel_p}/*"],
+                    local_dir=str(WORK),
+                    token=TOKEN or None,
+                )
+                print(f"[hf-sync] pulled cross-stage resume source {rel_p} from {CKPT_REPO}", flush=True)
+            except Exception as e:
+                print(f"[hf-sync] warn pulling cross-stage resume {rel_p}: {e}", flush=True)
+
+def _load_sync_state():
+    if STATE_PATH.is_file():
+        try:
+            return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"last_pushed_step": "", "pushed_snapshots": []}
+
+def _save_sync_state(state):
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_name(f"{STATE_PATH.name}.tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, STATE_PATH)
+
+def push_latest_ckpt(ckpt_root_name: str, state: dict | None = None):
     if not (TOKEN and CKPT_REPO):
-        return
+        return state
+    ckpt_root_name = ckpt_root_name.strip().rstrip("/\\")
+    if state is None:
+        state = _load_sync_state()
     s1_dir = WORK / ckpt_root_name / "stage1"
     latest_json = s1_dir / "latest.json"
     if not latest_json.exists():
-        return
+        return state
     try:
         meta = json.loads(latest_json.read_text(encoding="utf-8"))
-        latest_name = Path(meta.get("latest", "")).name
-        if latest_name and (s1_dir / latest_name).is_dir():
-            api().upload_file(path_or_fileobj=str(latest_json), path_in_repo=f"{ckpt_root_name}/stage1/latest.json", repo_id=CKPT_REPO, repo_type="model", commit_message=f"sync latest.json ({latest_name})")
-            api().upload_folder(repo_id=CKPT_REPO, repo_type="model", folder_path=str(s1_dir / latest_name), path_in_repo=f"{ckpt_root_name}/stage1/{latest_name}", commit_message=f"sync checkpoint {latest_name}")
-            if (WORK / "logs_v2").is_dir():
-                api().upload_folder(repo_id=CKPT_REPO, repo_type="model", folder_path=str(WORK / "logs_v2"), path_in_repo="logs_v2", commit_message=f"sync logs ({latest_name})")
-            print(f"[hf-sync] synced {ckpt_root_name}/stage1/{latest_name} -> {CKPT_REPO}", flush=True)
+        latest_name = resolve_latest_ckpt_name(meta)
+        last_step = str(state.get("last_pushed_step") or "")
+        pushed_snaps = set(state.get("pushed_snapshots") or [])
+
+        pending_snaps = []
+        for snap_name in ("stable_end", "final"):
+            snap_dir = s1_dir / snap_name
+            snap_key = f"{ckpt_root_name}/stage1/{snap_name}:{latest_name}"
+            if snap_dir.is_dir() and snap_key not in pushed_snaps:
+                pending_snaps.append((snap_name, snap_dir, snap_key))
+
+        need_step_push = bool(latest_name and (s1_dir / latest_name).is_dir() and latest_name != last_step)
+        if not need_step_push and not pending_snaps:
+            print(f"[hf-sync] {latest_name} already synced, skipping redundant upload", flush=True)
+            return state
+
+        if need_step_push:
+            api().upload_file(
+                path_or_fileobj=str(latest_json),
+                path_in_repo=f"{ckpt_root_name}/stage1/latest.json",
+                repo_id=CKPT_REPO,
+                repo_type="model",
+                commit_message=f"sync latest.json ({latest_name})",
+            )
+            api().upload_folder(
+                repo_id=CKPT_REPO,
+                repo_type="model",
+                folder_path=str(s1_dir / latest_name),
+                path_in_repo=f"{ckpt_root_name}/stage1/{latest_name}",
+                commit_message=f"sync checkpoint {latest_name}",
+            )
+            state["last_pushed_step"] = latest_name
+
+        for snap_name, snap_dir, snap_key in pending_snaps:
+            api().upload_folder(
+                repo_id=CKPT_REPO,
+                repo_type="model",
+                folder_path=str(snap_dir),
+                path_in_repo=f"{ckpt_root_name}/stage1/{snap_name}",
+                commit_message=f"sync {snap_name} snapshot ({latest_name})",
+            )
+            pushed_snaps.add(snap_key)
+        state["pushed_snapshots"] = sorted(pushed_snaps)
+
+        if (WORK / "logs_v2").is_dir():
+            api().upload_folder(
+                repo_id=CKPT_REPO,
+                repo_type="model",
+                folder_path=str(WORK / "logs_v2"),
+                path_in_repo="logs_v2",
+                commit_message=f"sync logs ({latest_name})",
+            )
+        _save_sync_state(state)
+        print(f"[hf-sync] synced {ckpt_root_name}/stage1/{latest_name} -> {CKPT_REPO}", flush=True)
     except Exception as e:
         print(f"[hf-sync] warn pushing ckpt: {e}", flush=True)
+    return state
 
 if __name__ == "__main__":
     cmd = sys.argv[1]
@@ -322,20 +672,20 @@ if __name__ == "__main__":
     elif cmd == "push_tokenizer": push_tokenizer()
     elif cmd == "pull_bucket": pull_bucket(sys.argv[2])
     elif cmd == "push_bucket": push_bucket(sys.argv[2])
-    elif cmd == "pull_ckpts": pull_ckpts(sys.argv[2])
+    elif cmd == "pull_ckpts": pull_ckpts(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
     elif cmd == "push_ckpt": push_latest_ckpt(sys.argv[2])
     elif cmd == "daemon":
         ckpt_root = sys.argv[2]
         interval_s = int(sys.argv[3])
+        sync_state = _load_sync_state()
         while True:
             time.sleep(interval_s)
-            push_latest_ckpt(ckpt_root)
+            sync_state = push_latest_ckpt(ckpt_root, sync_state)
 '''
 
     vm_bootstrap = f"""
-import os, subprocess, sys, tarfile
+import json, os, subprocess, sys, tarfile
 from pathlib import Path
-import yaml
 
 work = Path("/content/MyLLM")
 work.mkdir(parents=True, exist_ok=True)
@@ -351,8 +701,26 @@ for mod, pkg in [("yaml", "pyyaml"), ("safetensors", "safetensors"), ("tokenizer
 if missing:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=False)
 
-cfg_data = yaml.safe_load((work / {json.dumps(config_rel)}).read_text(encoding="utf-8"))
-ckpt_root_name = cfg_data.get("train", {{}}).get("checkpoints_dir", "checkpoints_v2_stage1a")
+sys.path.insert(0, str(work / "scripts"))
+from colab_hub_train_ctl import build_bucket_pull_lines, normalize_ckpt_root_name, write_runtime_config
+import yaml
+
+bucket_indices = {json.dumps(bucket_indices)}
+bucket_names = {json.dumps(bucket_names)}
+bucket_prefix = {json.dumps(clean_prefix)}
+require_prepacked = {repr(bool(require_prepacked))}
+resume_from = {json.dumps(resume_from)}
+reset_cursor = {repr(bool(reset_cursor))}
+ckpt_override = {json.dumps(checkpoints_dir_override)}
+
+runtime_cfg_path, manifest_path = write_runtime_config(
+    work_dir=work,
+    base_config_rel={json.dumps(config_rel)},
+    bucket_names=bucket_names,
+    checkpoints_dir_override=ckpt_override,
+)
+cfg_data = yaml.safe_load(runtime_cfg_path.read_text(encoding="utf-8"))
+ckpt_root_name = normalize_ckpt_root_name(cfg_data.get("train", {{}}).get("checkpoints_dir", "checkpoints_v2_stage1a"))
 
 (work / "hf_sync_v2.py").write_text({json.dumps(hf_sync_helper)}, encoding="utf-8")
 
@@ -368,36 +736,59 @@ if {json.dumps(hf_dataset_repo)}:
 if {json.dumps(hf_ckpt_repo)}:
     env["HF_CKPT_REPO"] = {json.dumps(hf_ckpt_repo)}
 
+bucket_pull_lines = build_bucket_pull_lines(
+    bucket_indices=bucket_indices,
+    bucket_names=bucket_names,
+    bucket_tokens={bucket_tokens},
+    seq_len={seq_len},
+    prefix=bucket_prefix,
+    require_prepacked=require_prepacked,
+)
+
+tok_missing_block = (
+    'echo "ERROR: --require-prepacked set and data_v2/tokenizer/tokenizer.json missing on HF!"; exit 2'
+    if require_prepacked
+    else "python3 scripts/prepare_v2_rolling_data.py --train-tokenizer --out-root data_v2 && python3 hf_sync_v2.py push_tokenizer"
+)
+
+buckets_script = "\\n".join(bucket_pull_lines)
+
 runner_sh = work / "run_colab_v2.sh"
 runner_sh.write_text(f'''#!/usr/bin/env bash
 set -euo pipefail
 cd /content/MyLLM
 mkdir -p logs_v2 data_v2
 
-# 1. Pull cached 49K tokenizer & checkpoints from HF (if resuming a 12h session)
+# 1. Pull cached 49K tokenizer & checkpoints from HF (disk-safe: only latest step + snapshots)
 python3 hf_sync_v2.py pull_tokenizer
-python3 hf_sync_v2.py pull_ckpts "{{ckpt_root_name}}"
+python3 hf_sync_v2.py pull_ckpts "{{ckpt_root_name}}" {json.dumps(resume_from)}
 
-# 2. Train 49K tokenizer on Colab if not yet cached, then push to HF dataset repo
+# 2. Validate or build 49K tokenizer
 if [ ! -f data_v2/tokenizer/tokenizer.json ]; then
-  python3 scripts/prepare_v2_rolling_data.py --train-tokenizer --out-root data_v2
-  python3 hf_sync_v2.py push_tokenizer
+  {{tok_missing_block}}
 fi
 
-# 3. Pull pre-packed rolling bucket from HF, or stream-pack on Colab & cache to HF
-python3 hf_sync_v2.py pull_bucket "{bucket_name}"
-if [ ! -f "data_v2/{bucket_name}/BUCKET_READY.json" ]; then
-  python3 scripts/prepare_v2_rolling_data.py --bucket-idx {bucket_idx} --bucket-tokens {bucket_tokens} --seq-len {seq_len} --out-root data_v2 --cleanup-prev-offset 2
-  python3 hf_sync_v2.py push_bucket "{bucket_name}"
-fi
+# 3. Pull locally-prepared compact buckets from HF (or fail fast if --require-prepacked)
+{{buckets_script}}
 
 # 4. Start periodic checkpoint sync daemon (every {sync_interval_min} min) + final push on exit
 python3 hf_sync_v2.py daemon "{{ckpt_root_name}}" {sync_interval_min * 60} >> logs_v2/hf_sync.log 2>&1 &
 SYNC_PID=$!
 trap 'kill $SYNC_PID 2>/dev/null || true; python3 hf_sync_v2.py push_ckpt "{{ckpt_root_name}}" || true' EXIT
 
-# 5. Launch LoopMind-2.6B v2 Pretraining
-python3 scripts/train_pretrain.py --config {config_rel} --resume auto
+# 5. Resolve resume flags (if current stage already has latest.json, resume it directly without resetting cursor)
+RESUME_ARGS=""
+if [ -f "{{ckpt_root_name}}/stage1/latest.json" ]; then
+  RESUME_ARGS="--resume auto"
+elif [ "{resume_from}" != "none" ] && [ -n "{resume_from}" ]; then
+  RESUME_ARGS="--resume {resume_from}"
+  if [ "{'1' if reset_cursor else '0'}" = "1" ]; then
+    RESUME_ARGS="$RESUME_ARGS --reset-cursor"
+  fi
+fi
+
+# 6. Launch LoopMind-2.6B v2 Pretraining with generated runtime config
+python3 scripts/train_pretrain.py --config logs_v2/runtime_config.yaml $RESUME_ARGS
 ''', encoding="utf-8")
 os.chmod(runner_sh, 0o755)
 
@@ -414,7 +805,7 @@ proc = subprocess.Popen(
     close_fds=True,
 )
 logf.close()
-print(f"LAUNCHED_PID={{proc.pid}} CKPT_ROOT={{ckpt_root_name}} LOG=/content/MyLLM/logs_v2/colab_run.log", flush=True)
+print(f"LAUNCHED_PID={{proc.pid}} CKPT_ROOT={{ckpt_root_name}} BUCKETS={{bucket_names}} LOG=/content/MyLLM/logs_v2/colab_run.log", flush=True)
 """
 
     hub_code = f"""
@@ -547,8 +938,32 @@ def main() -> None:
     p_launch.add_argument("--min-vram", type=int, default=70)
     p_launch.add_argument("--config", default="configs/loopmind_2b_v2_stage1a.yaml")
     p_launch.add_argument("--bucket-idx", type=int, default=0)
+    p_launch.add_argument("--buckets", type=str, default=None, help="Bucket list/range e.g. '0' or '0-4'")
+    p_launch.add_argument("--prefix", type=str, default="bucket", help="Bucket directory prefix (e.g. 'bucket' or 'bucket_32k')")
     p_launch.add_argument("--bucket-tokens", type=int, default=2_000_000_000)
     p_launch.add_argument("--seq-len", type=int, default=4096)
+    p_launch.add_argument(
+        "--require-prepacked",
+        action="store_true",
+        help="Fail fast if tokenizer or requested buckets are not already pre-packed on HF",
+    )
+    p_launch.add_argument(
+        "--resume-from",
+        type=str,
+        default="auto",
+        help="'auto', 'none', or cross-stage ckpt path (e.g. checkpoints_v2_stage1a/stage1/stable_end)",
+    )
+    p_launch.add_argument(
+        "--reset-cursor",
+        action="store_true",
+        help="Pass --reset-cursor to train_pretrain.py when starting a new stage/bucket set",
+    )
+    p_launch.add_argument(
+        "--checkpoints-dir",
+        type=str,
+        default=None,
+        help="Optional override for train.checkpoints_dir in logs_v2/runtime_config.yaml",
+    )
     p_launch.add_argument("--sync-interval-min", type=int, default=60)
     p_launch.add_argument("--wait-retry-sec", type=int, default=300)
     p_launch.add_argument("--max-retries", type=int, default=12)
@@ -565,6 +980,7 @@ def main() -> None:
     elif args.cmd == "stop":
         cmd_stop(admin_token, args.node_id, delete=not args.keep_record)
     elif args.cmd == "launch":
+        hf_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
         cmd_launch(
             admin_token=admin_token,
             accel=args.accel,
@@ -576,10 +992,16 @@ def main() -> None:
             seq_len=args.seq_len,
             wait_retry_sec=args.wait_retry_sec,
             max_retries=args.max_retries,
-            hf_token=os.environ.get("HF_TOKEN", "").strip(),
+            hf_token=hf_tok,
             hf_dataset_repo=os.environ.get("HF_DATASET_REPO", "applewen/loopmind-2.6B-v2-dataset").strip(),
             hf_ckpt_repo=os.environ.get("HF_CKPT_REPO", "applewen/loopmind-2b-v2-ckpts").strip(),
             sync_interval_min=args.sync_interval_min,
+            buckets_spec=args.buckets,
+            prefix=args.prefix,
+            require_prepacked=args.require_prepacked,
+            resume_from=args.resume_from,
+            reset_cursor=args.reset_cursor,
+            checkpoints_dir_override=args.checkpoints_dir,
         )
 
 

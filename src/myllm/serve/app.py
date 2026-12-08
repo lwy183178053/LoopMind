@@ -35,6 +35,9 @@ class GenerateRequest(BaseModel):
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    top_k: Optional[int] = Field(default=None, ge=0)
+    no_repeat_ngram_size: Optional[int] = Field(default=None, ge=0)
+    frequency_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
 
 
 class ChatMessage(BaseModel):
@@ -52,6 +55,9 @@ class ChatRequest(BaseModel):
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    top_k: Optional[int] = Field(default=None, ge=0)
+    no_repeat_ngram_size: Optional[int] = Field(default=None, ge=0)
+    frequency_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
 
 
 def create_app(
@@ -161,12 +167,15 @@ def create_app(
         try:
             return await asyncio.to_thread(
                 mm.generate,
-                req.prompt,
-                thr,
-                req.max_new_tokens,
-                req.temperature,
-                req.top_p,
-                req.repetition_penalty,
+                prompt=req.prompt,
+                early_exit_threshold=thr,
+                max_new_tokens=req.max_new_tokens,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                repetition_penalty=req.repetition_penalty,
+                top_k=req.top_k,
+                no_repeat_ngram_size=req.no_repeat_ngram_size,
+                frequency_penalty=req.frequency_penalty,
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -180,16 +189,17 @@ def create_app(
         try:
             return await asyncio.to_thread(
                 mm.chat,
-                msgs,
-                req.system_prompt,
-                thr,
-                req.max_new_tokens,
-                req.temperature,
-                req.top_p,
-                req.repetition_penalty,
-                None,
-                None,
-                req.enable_thinking,
+                messages=msgs,
+                system_prompt=req.system_prompt,
+                early_exit_threshold=thr,
+                max_new_tokens=req.max_new_tokens,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                repetition_penalty=req.repetition_penalty,
+                enable_thinking=req.enable_thinking,
+                top_k=req.top_k,
+                no_repeat_ngram_size=req.no_repeat_ngram_size,
+                frequency_penalty=req.frequency_penalty,
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -233,6 +243,9 @@ def create_app(
             "temperature": req.temperature,
             "top_p": req.top_p,
             "repetition_penalty": req.repetition_penalty,
+            "top_k": req.top_k,
+            "no_repeat_ngram_size": req.no_repeat_ngram_size,
+            "frequency_penalty": req.frequency_penalty,
         }
         return _sse_stream_response(req.prompt, kwargs, prefill_think=False)
 
@@ -247,12 +260,20 @@ def create_app(
             system_prompt=req.system_prompt,
             enable_thinking=req.enable_thinking,
         )
+        chat_ngram = (
+            req.no_repeat_ngram_size
+            if req.no_repeat_ngram_size is not None
+            else cfg.serve.default_no_repeat_ngram_size
+        )
         kwargs = {
             "early_exit_threshold": thr,
             "max_new_tokens": req.max_new_tokens,
             "temperature": req.temperature,
             "top_p": req.top_p,
             "repetition_penalty": req.repetition_penalty,
+            "top_k": req.top_k,
+            "no_repeat_ngram_size": chat_ngram,
+            "frequency_penalty": req.frequency_penalty,
         }
         return _sse_stream_response(
             prompt,

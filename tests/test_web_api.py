@@ -168,12 +168,19 @@ def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path) -> None:
         assert not re.search(r"https?://", content, re.IGNORECASE), (
             f"External URL found in {fname}"
         )
+        assert not re.search(r"wss?://", content, re.IGNORECASE), (
+            f"External WebSocket URL found in {fname}"
+        )
 
     app = create_app(config=cfg)
     with TestClient(app) as client:
         r_html = client.get("/")
         assert r_html.status_code == 200
         assert "LoopMind" in r_html.text
+        assert 'id="param-top-k"' in r_html.text
+        assert 'id="param-no-repeat-ngram"' in r_html.text
+        assert 'id="welcome-subtitle"' in r_html.text
+        assert 'id="welcome-examples"' in r_html.text
         assert '<link rel="icon" href="data:,"' in r_html.text
         assert not re.search(r"https?://", r_html.text, re.IGNORECASE)
 
@@ -631,5 +638,93 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
             assert f_status.result(timeout=10) == 200
             assert f1.result(timeout=20) >= 2
             assert f2.result(timeout=20) >= 2
+
+        assert client.post("/api/model/unload").status_code == 200
+
+
+def test_web_and_openai_sampling_params_wiring_and_validation(tmp_path: Path) -> None:
+    """Verify /api/infer/* and /v1/* accept & validate top_k, no_repeat_ngram_size, frequency_penalty."""
+    cfg = _make_tiny_config(tmp_path)
+    _create_tiny_tokenizer(Path(cfg.data.tokenizer_dir))
+    paths = _create_stage1_and_stage2_checkpoints(cfg)
+
+    app = create_app(config=cfg)
+    with TestClient(app) as client:
+        assert client.post("/api/model/load", json={"checkpoint_path": str(paths["stage1"])}).status_code == 200
+
+        # Valid new sampling params on /api/infer/generate & /api/infer/chat
+        r_gen = client.post(
+            "/api/infer/generate",
+            json={
+                "prompt": "Hello world",
+                "max_new_tokens": 4,
+                "temperature": 0.7,
+                "top_k": 10,
+                "no_repeat_ngram_size": 3,
+                "frequency_penalty": 0.4,
+            },
+        )
+        assert r_gen.status_code == 200, r_gen.text
+
+        r_chat = client.post(
+            "/api/infer/chat",
+            json={
+                "messages": [{"role": "user", "content": "你好"}],
+                "max_new_tokens": 4,
+                "temperature": 0.7,
+                "top_k": 20,
+                "no_repeat_ngram_size": 0,
+                "frequency_penalty": 0.2,
+            },
+        )
+        assert r_chat.status_code == 200, r_chat.text
+
+        # Validation errors (422) on out-of-range inputs
+        assert client.post(
+            "/api/infer/generate",
+            json={"prompt": "Hello", "top_k": -1},
+        ).status_code == 422
+        assert client.post(
+            "/api/infer/generate",
+            json={"prompt": "Hello", "no_repeat_ngram_size": -1},
+        ).status_code == 422
+        assert client.post(
+            "/api/infer/chat",
+            json={"messages": [{"role": "user", "content": "hi"}], "frequency_penalty": 2.5},
+        ).status_code == 422
+
+        # OpenAI endpoints accept new sampling params
+        r_oai_chat = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "LoopMind-325M",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 4,
+                "top_k": 15,
+                "no_repeat_ngram_size": 3,
+                "frequency_penalty": 0.5,
+            },
+        )
+        assert r_oai_chat.status_code == 200, r_oai_chat.text
+
+        r_oai_cmpl = client.post(
+            "/v1/completions",
+            json={
+                "model": "LoopMind-325M",
+                "prompt": "Hello world",
+                "max_tokens": 4,
+                "top_k": 15,
+                "no_repeat_ngram_size": 4,
+                "frequency_penalty": 0.3,
+            },
+        )
+        assert r_oai_cmpl.status_code == 200, r_oai_cmpl.text
+
+        # Positional backward compatibility on ModelManager.generate / chat
+        mm: ModelManager = app.state.model_manager
+        res_pos_gen = mm.generate("Hello", 0.8, 3, 0.0, 0.9, 1.1, None, 42)
+        assert res_pos_gen["completion_tokens"] <= 3
+        res_pos_chat = mm.chat([{"role": "user", "content": "Hi"}], None, 0.8, 3, 0.0, 0.9, 1.1, None, 42, False)
+        assert res_pos_chat["completion_tokens"] <= 3
 
         assert client.post("/api/model/unload").status_code == 200

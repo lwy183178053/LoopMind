@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, fields
 import math
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -943,12 +944,23 @@ class MyLLMLoopMoE(nn.Module):
         temperature: float,
         top_p: float,
         repetition_penalty: float,
+        top_k: int = 0,
+        no_repeat_ngram_size: int = 0,
+        frequency_penalty: float = 0.0,
+        repetition_window: int = 0,
     ) -> int:
         next_logits = logits[0].float().clone()
 
-        if repetition_penalty != 1.0 and len(generated_history) > 0:
+        rep_win = int(repetition_window)
+        window_history = (
+            generated_history[-rep_win:]
+            if rep_win > 0 and len(generated_history) > rep_win
+            else generated_history
+        )
+
+        if repetition_penalty != 1.0 and len(window_history) > 0:
             unique_ids = torch.tensor(
-                list(set(generated_history)),
+                list(set(window_history)),
                 device=next_logits.device,
                 dtype=torch.long,
             )
@@ -960,10 +972,51 @@ class MyLLMLoopMoE(nn.Module):
             )
             next_logits[unique_ids] = scores
 
+        if frequency_penalty != 0.0 and len(window_history) > 0:
+            counts = Counter(window_history)
+            freq_ids = torch.tensor(
+                list(counts.keys()),
+                device=next_logits.device,
+                dtype=torch.long,
+            )
+            freq_vals = torch.tensor(
+                list(counts.values()),
+                device=next_logits.device,
+                dtype=next_logits.dtype,
+            )
+            next_logits[freq_ids] = next_logits[freq_ids] - float(frequency_penalty) * freq_vals
+
+        ngram_n = int(no_repeat_ngram_size)
+        if ngram_n >= 2 and len(generated_history) >= ngram_n - 1:
+            prefix_len = ngram_n - 1
+            suffix = tuple(generated_history[-prefix_len:])
+            banned_tokens = {
+                generated_history[i + prefix_len]
+                for i in range(len(generated_history) - prefix_len)
+                if tuple(generated_history[i : i + prefix_len]) == suffix
+            }
+            vocab_limit = next_logits.numel()
+            valid_banned = [tid for tid in banned_tokens if 0 <= tid < vocab_limit]
+            if valid_banned:
+                banned_idx = torch.tensor(valid_banned, device=next_logits.device, dtype=torch.long)
+                candidate_logits = next_logits.clone()
+                candidate_logits[banned_idx] = float("-inf")
+                if torch.isfinite(candidate_logits).any():
+                    next_logits = candidate_logits
+
         if temperature <= 0.0:
             return int(torch.argmax(next_logits, dim=-1).item())
 
-        next_logits = (next_logits - next_logits.max()) / float(temperature)
+        finite_mask = torch.isfinite(next_logits)
+        max_logit = next_logits[finite_mask].max() if finite_mask.any() else next_logits.max()
+        next_logits = (next_logits - max_logit) / float(temperature)
+
+        k = int(top_k)
+        if 0 < k < next_logits.numel():
+            kth_val = torch.topk(next_logits, k).values[-1]
+            if torch.isfinite(kth_val):
+                next_logits = next_logits.masked_fill(next_logits < kth_val, float("-inf"))
+
         if 0.0 < top_p < 1.0:
             sorted_logits, sorted_indices = torch.sort(next_logits, descending=True)
             sorted_probs = F.softmax(sorted_logits, dim=-1)
@@ -975,6 +1028,8 @@ class MyLLMLoopMoE(nn.Module):
             next_logits[indices_to_remove] = float("-inf")
 
         probs = F.softmax(next_logits, dim=-1)
+        if (not torch.isfinite(probs).all()) or float(probs.sum().item()) <= 0.0:
+            return int(torch.argmax(next_logits, dim=-1).item())
         next_tok = torch.multinomial(probs, num_samples=1)
         return int(next_tok.item())
 
@@ -988,6 +1043,10 @@ class MyLLMLoopMoE(nn.Module):
         repetition_penalty: float = 1.1,
         early_exit_threshold: Optional[float] = None,
         eos_token_ids: Optional[Sequence[int]] = None,
+        top_k: int = 0,
+        no_repeat_ngram_size: int = 0,
+        frequency_penalty: float = 0.0,
+        repetition_window: int = 0,
     ) -> Iterator[Tuple[int, int]]:
         """Yield `(token_id, exit_step)` incrementally one token at a time (batch_size=1)."""
         if input_ids.ndim == 1:
@@ -1013,20 +1072,24 @@ class MyLLMLoopMoE(nn.Module):
             kv_cache = out["kv_cache"]
             last_logits = out["logits"][:, -1, :]
             last_exit_step = int(out["exit_steps"][0, -1].item())
-            history_ids = input_ids[0].tolist()
+            generated_tokens: List[int] = []
 
             for step_idx in range(max_new_tokens):
                 next_id = self._sample_next_token(
                     last_logits,
-                    generated_history=history_ids,
+                    generated_history=generated_tokens,
                     temperature=temperature,
                     top_p=top_p,
                     repetition_penalty=repetition_penalty,
+                    top_k=top_k,
+                    no_repeat_ngram_size=no_repeat_ngram_size,
+                    frequency_penalty=frequency_penalty,
+                    repetition_window=repetition_window,
                 )
                 if next_id in stop_ids:
                     break
 
-                history_ids.append(next_id)
+                generated_tokens.append(next_id)
                 yield next_id, last_exit_step
 
                 if step_idx + 1 >= max_new_tokens:
@@ -1057,6 +1120,10 @@ class MyLLMLoopMoE(nn.Module):
         early_exit_threshold: Optional[float] = None,
         eos_token_ids: Optional[Sequence[int]] = None,
         tokenizer: Optional[Any] = None,
+        top_k: int = 0,
+        no_repeat_ngram_size: int = 0,
+        frequency_penalty: float = 0.0,
+        repetition_window: int = 0,
     ) -> Dict[str, Any]:
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
@@ -1090,10 +1157,14 @@ class MyLLMLoopMoE(nn.Module):
         for step_idx in range(max_new_tokens):
             next_id = self._sample_next_token(
                 last_logits,
-                generated_history=history_ids,
+                generated_history=generated_tokens,
                 temperature=temperature,
                 top_p=top_p,
                 repetition_penalty=repetition_penalty,
+                top_k=top_k,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+                frequency_penalty=frequency_penalty,
+                repetition_window=repetition_window,
             )
             if next_id in stop_ids:
                 break

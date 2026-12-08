@@ -8,7 +8,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from ..config import AppConfig
-from ..data.pretrain_pack import PretrainDataset, pretrain_collate_fn
+from ..data.pretrain_pack import open_pretrain_dataset, pretrain_collate_fn
 from ..data.tokenizer import BilingualTokenizer
 from ..model import MyLLMLoopMoE
 from .checkpoint import CheckpointManager, CursorDataLoader
@@ -154,11 +154,9 @@ class PretrainTrainer:
         )
 
         if train_dataset is None:
-            train_dataset = PretrainDataset(self.dcfg.processed_dir, split="train")
+            train_dataset = open_pretrain_dataset(self.dcfg.processed_dir, split="train")
         if val_dataset is None:
-            val_meta = Path(self.dcfg.processed_dir) / "pretrain_val_meta.json"
-            if val_meta.exists():
-                val_dataset = PretrainDataset(self.dcfg.processed_dir, split="val")
+            val_dataset = open_pretrain_dataset(self.dcfg.processed_dir, split="val")
 
         self.train_dataset = train_dataset
         self.val_dataset = val_dataset

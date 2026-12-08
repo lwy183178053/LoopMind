@@ -16,6 +16,30 @@ _WS_RE = re.compile(r"\s+")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\ufeff\ud800-\udfff]")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
 
+# Pretrain web-crawl markup patterns (applied ONLY when strip_web_markup=True)
+_BARE_LAYOUT_TAG_RE = re.compile(r"<br\s*/?>|</?p>", re.IGNORECASE)
+_HTML_ENTITY_RE = re.compile(
+    r"&(?:#(?P<dec>\d+)|#[xX](?P<hex>[0-9a-fA-F]+)|(?P<named>nbsp|lt|gt|amp|quot|apos));",
+    re.IGNORECASE,
+)
+_NAMED_HTML_ENTITIES = {
+    "nbsp": " ",
+    "lt": "<",
+    "gt": ">",
+    "amp": "&",
+    "quot": '"',
+    "apos": "'",
+}
+_IMG_PLACEHOLDER_RE = re.compile(r"\(I_M_G\)")
+_BBCODE_TAG_RE = re.compile(
+    r"\[/?(?:IMG|URL|COLOR|SIZE|FONT|ALIGN|CENTER|LEFT|RIGHT|QUOTE|FLASH|EMAIL)(?:=[^\]]*)?\]",
+    re.IGNORECASE,
+)
+# Compound/repeated $P$ crawl paragraph markers ($P$$P$, $P$P$$P$$P$, $P$ P$) and line-only $P$.
+# Isolated $P$ inside math prose (e.g. "已知点$P$的坐标为...") is intentionally preserved.
+_COMPOUND_P_MARKER_RE = re.compile(r"\$P\$(?:[ \t]*\$?P\$)+")
+_LINE_P_MARKER_RE = re.compile(r"^[ \t]*\$P\$[ \t]*$", re.MULTILINE)
+
 # Third-party model/vendor identity leaks & generic AI self-disclaimer patterns
 _IDENTITY_CONTAMINATION_RE = re.compile(
     r"(?:"
@@ -69,12 +93,47 @@ class FilterStats:
         return asdict(self)
 
 
-def clean_text(text: str) -> str:
-    """Normalize text: Unicode NFKC, strip control chars (keep \\n, \\t), collapse >3 blank lines."""
+def _replace_html_entity(match: re.Match[str]) -> str:
+    named = match.group("named")
+    if named is not None:
+        return _NAMED_HTML_ENTITIES.get(named.lower(), match.group(0))
+    dec = match.group("dec")
+    hex_val = match.group("hex")
+    try:
+        cp = int(dec, 10) if dec is not None else int(hex_val, 16)
+    except ValueError:
+        return ""
+    if cp == 0xA0:
+        return " "
+    if cp in (0x09, 0x0A):
+        return chr(cp)
+    if (
+        cp < 0x20
+        or (0x7F <= cp <= 0x9F)
+        or (0xD800 <= cp <= 0xDFFF)
+        or cp > 0x10FFFF
+        or cp in (0xFFFE, 0xFFFF)
+    ):
+        return ""
+    return chr(cp)
+
+
+def clean_text(text: str, strip_web_markup: bool = False) -> str:
+    """
+    Normalize text: Unicode NFKC, optional web-crawl markup stripping (when `strip_web_markup=True`),
+    strip control chars (keep \\n, \\t), and collapse >3 blank lines.
+    """
     if not text:
         return ""
     text = unicodedata.normalize("NFKC", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if strip_web_markup:
+        text = _BARE_LAYOUT_TAG_RE.sub("\n", text)
+        text = _HTML_ENTITY_RE.sub(_replace_html_entity, text)
+        text = _IMG_PLACEHOLDER_RE.sub("", text)
+        text = _BBCODE_TAG_RE.sub("", text)
+        text = _COMPOUND_P_MARKER_RE.sub("\n", text)
+        text = _LINE_P_MARKER_RE.sub("", text)
     cleaned = _CONTROL_CHAR_RE.sub("", text)
     cleaned = _TRAILING_SPACE_RE.sub("\n", cleaned)
     cleaned = _MULTI_NEWLINE_RE.sub("\n\n\n", cleaned)
@@ -258,12 +317,13 @@ def prefilter_pretrain_doc_stateless(
     filter_identity_and_refusals: bool = False,
     max_repetition_ratio: float = 0.0,
     compute_simhash: bool = False,
+    strip_web_markup: bool = True,
 ) -> Tuple[str, Optional[Tuple[str, str, bytes, int]]]:
     """
     Stateless per-document cleaning & hashing suitable for parallel worker pools.
     Returns `(status, payload)` where status is 'ok' or a drop reason code.
     """
-    cleaned = clean_text(text)
+    cleaned = clean_text(text, strip_web_markup=strip_web_markup)
     if len(cleaned) < min_chars:
         return "short", None
     if filter_identity_and_refusals:
@@ -288,6 +348,7 @@ def normalize_and_filter_pretrain_doc(
     filter_identity_and_refusals: bool = False,
     max_repetition_ratio: float = 0.0,
     stats: Optional[FilterStats] = None,
+    strip_web_markup: bool = True,
 ) -> Optional[Tuple[str, str, bytes]]:
     """Clean, quality-filter, deduplicate, and language-tag a pretraining document."""
     if stats is not None:
@@ -300,6 +361,7 @@ def normalize_and_filter_pretrain_doc(
         filter_identity_and_refusals=filter_identity_and_refusals,
         max_repetition_ratio=max_repetition_ratio,
         compute_simhash=(near_dedup is not None),
+        strip_web_markup=strip_web_markup,
     )
     if status != "ok" or payload is None:
         if stats is not None:

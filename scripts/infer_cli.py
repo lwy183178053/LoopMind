@@ -85,6 +85,24 @@ def _parse_args() -> argparse.Namespace:
         help="Repetition penalty (>= 1.0)",
     )
     parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Top-K sampling cutoff (>= 0; 0 to disable)",
+    )
+    parser.add_argument(
+        "--no-repeat-ngram",
+        type=int,
+        default=None,
+        help="Ban repeating n-grams of size >= 2 (0 to disable; raw mode defaults to 4)",
+    )
+    parser.add_argument(
+        "--frequency-penalty",
+        type=float,
+        default=None,
+        help="Frequency penalty in [0.0, 2.0]",
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default=None,
@@ -106,6 +124,12 @@ def _print_result(res: Dict[str, object]) -> None:
 
 def main() -> None:
     args = _parse_args()
+    if args.top_k is not None and args.top_k < 0:
+        raise ValueError("--top-k must be >= 0")
+    if args.no_repeat_ngram is not None and args.no_repeat_ngram < 0:
+        raise ValueError("--no-repeat-ngram must be >= 0")
+    if args.frequency_penalty is not None and not (0.0 <= args.frequency_penalty <= 2.0):
+        raise ValueError("--frequency-penalty must be in [0.0, 2.0]")
     cfg_path: Optional[Path] = Path(args.config) if args.config else None
     if cfg_path is not None and not cfg_path.exists():
         repo_cand = _REPO_ROOT / args.config
@@ -137,6 +161,9 @@ def main() -> None:
                 temperature=args.temperature,
                 top_p=args.top_p,
                 repetition_penalty=args.repetition_penalty,
+                top_k=args.top_k,
+                no_repeat_ngram_size=args.no_repeat_ngram,
+                frequency_penalty=args.frequency_penalty,
             )
             _print_result(res)
             return
@@ -150,6 +177,9 @@ def main() -> None:
                 temperature=args.temperature,
                 top_p=args.top_p,
                 repetition_penalty=args.repetition_penalty,
+                top_k=args.top_k,
+                no_repeat_ngram_size=args.no_repeat_ngram,
+                frequency_penalty=args.frequency_penalty,
             )
             _print_result(res)
             return
@@ -180,6 +210,9 @@ def main() -> None:
                 temperature=args.temperature,
                 top_p=args.top_p,
                 repetition_penalty=args.repetition_penalty,
+                top_k=args.top_k,
+                no_repeat_ngram_size=args.no_repeat_ngram,
+                frequency_penalty=args.frequency_penalty,
             )
             history.append({"role": "assistant", "content": str(res["text"])})
             print("Assistant> ", end="")

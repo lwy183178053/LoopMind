@@ -229,6 +229,11 @@ class ServeConfig:
     default_temperature: float = 0.7
     default_top_p: float = 0.9
     default_repetition_penalty: float = 1.1
+    default_top_k: int = 50
+    default_no_repeat_ngram_size: int = 0
+    default_raw_no_repeat_ngram_size: int = 4
+    default_frequency_penalty: float = 0.0
+    default_repetition_window: int = 128
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

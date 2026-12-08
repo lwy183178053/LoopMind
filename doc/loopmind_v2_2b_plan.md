@@ -3,7 +3,7 @@
 > **定位**：基于 LoopMind-325M 全流程验证经验与最新 Loop Transformer（如 GLM-5.4、Ouro）工程教训升级的下一代主力端侧/本地大模型。  
 > **目标硬件**：单张免费 NVIDIA A100（80GB 优先；兼容 40GB）或 **G4 Blackwell（96 GB，约 9~11 天吃满 20B）** 完成预训练与长上下文退火 + 本地 RTX 5070（12 GB）全速推理与 LoRA 后训练。  
 > **选定方案**：方案 A — **`d_model = 2048`，`4 : 10 : 4 × 3 轮`，细粒度 MoE `1 共享 + 24 路由 (Top-4)` + 纯 `Gated Attention` + DeepSeek 21% 配比 Engram (`524K × 384`)**（精确总参 **`2.62B` (`2,622,304,833`)** / 单字唯一激活 **`0.95B`**）。  
-> **状态**：✅ 全部架构改进、三阶段 YAML 配置、服务端流式打包脚本与单测已落地并验证通过；详见 [PROJECT_MAP.md](file:///e:/AllProject/python项目/MyLLM/doc/PROJECT_MAP.md)。
+> **状态**：✅ 全部架构改进、三阶段 YAML 配置（`configs/loopmind_2b_v2_stage1{a,b,c_32k}.yaml`）、本机紧凑打包与 HF Xet 同步流水线及单测已落地并验证通过；详见 [PROJECT_MAP.md](PROJECT_MAP.md) 与 [V2_LOCAL_PREP_WORKFLOW.md](V2_LOCAL_PREP_WORKFLOW.md)。
 
 ---
 
@@ -20,15 +20,20 @@
 | **Core 细粒度 MoE** | `n_shared / n_routed / top_k` | **`1 共享 + 24 路由 (Top-4)`** | `d_ff_shared = 1024`，`d_ff_expert = 1024`，细粒度专家专精分工强于粗粒度 Top-2 |
 | **Mini-Engram 记忆** | `engram_buckets / engram_dim` | **`524,288 × 384`**（2g + 3g） | **`403M`** 参数，精准命中 DeepSeek Engram 论文 **`20% ~ 25%`** 稀疏配比谷底（占 `1.51B + 0.40B` 稀疏预算的 **`21.1%`**）；20B 语料每桶平均命中 ~3.8 万次；独立优化器组 `4× AdamW LR, WD=0.0`；`conv.weight` 零初始化；未来支持 CPU 内存异步预取进一步扩容 |
 | **词表** | `vocab_size` | **`49,152`**（64 的倍数） | 落在 `uint16`（0..65535）省存储，中文压缩率较 32K 提升约 15% |
-| **特殊 Token 预留** | 控制 / 思考 / 工具 / 多模态 | 完整预留（见下节） | 预留 `<think>`、`<tool_call>` 及 4 个 `<\|image_*\|>` 槽位，未来零痛外挂 SigLIP |
+| **特殊 Token 预留** | 控制 / 思考 / 工具 / 多模态 | 完整预留（见下节） | `0..7` 核心槽 + 词表末尾 64 个原子槽位（含 `<tool_call>`、`<\|vision_start\|>`、`<\|image_pad\|>` 等），未来零痛外挂 SigLIP |
 | **循环增强机制** | 门控 / 残差 / 早停 / KV | **GLM 逐 Token 门控 + Kimi AttnRes + MGAH 记忆引导早停 + `reuse_loop0` 完整历史 KV（+256 滑窗增量 KV）** | 保持 100% 全注意力 FlashAttention-2（不做 SWA 滑窗、不做稀疏索引复用，保证超长文多跳检索与工具定义不丢失） |
 | **初始化** | 参数初始化策略 | **μP + 残差输出深度缩放** | 输入矩阵 `std = 1 / sqrt(d_in)`，残差输出 `o_proj / down_proj` 额外除以 `sqrt(2 × 38)`；控制门保持零步恒等保护 |
 | **上下文扩展** | `max_seq_len` / `rope_theta` / `YaRN` | **实训 `4K → 16K → 32K (→ 可选 64K)`，推理 YaRN 免训外推 `128K`** | `rope_theta`: `100,000 → 1,000,000`；推理启 YaRN (`2×~4×` + 注意力温度补偿)，原生对接 128K Agent 生态 |
 
-### 1.1 特殊 Token 词表槽位规划（训练新 BPE 分词器时固化）
-- `0..7`：`<pad>`, `<bos>`, `<eos>`, `<|im_start|>`, `<|im_end|>`, `<unk>`, `<think>`, `</think>`
-- `8..15`：`<|tool_list_start|>`, `<|tool_list_end|>`, `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`, `<|reserved_0|>`, `<|reserved_1|>`
-- `16..19`：`<|image_start|>`, `<|image_pad|>`, `<|image_end|>`, `<|vision_sep|>`（纯文本训练阶段零开销，未来接 SigLIP 视觉编码器直接启用）
+### 1.1 特殊 Token 词表槽位规划（与 `src/myllm/data/tokenizer.py` 严格对齐）
+`train_bilingual_tokenizer(..., include_reserved_specials=True)` 将 `SPECIAL_TOKENS` 固定在 `0..7`，并将 64 个 `RESERVED_SPECIAL_TOKENS` 严格追加在词表末尾（**v2 `49,152` 词表位于 `49088..49151`**；**v1 `32,832` 词表位于 `32768..32831`**）：
+- **`0..7` 核心控制槽位（`SPECIAL_TOKENS`）**：`<|pad|>` (`0`), `<|bos|>` (`1`), `<|eos|>` (`2`), `<|im_start|>` (`3`), `<|im_end|>` (`4`), `<|unk|>` (`5`), `<think>` (`6`), `</think>` (`7`)
+- **末尾 64 个预留原子槽位（`RESERVED_SPECIAL_TOKENS`，`49088..49151` / `32768..32831`）**：
+  - **Tool / Agent (8)**：`<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`, `<|tool_list_start|>`, `<|tool_list_end|>`, `<|agent_plan|>`, `<|/agent_plan|>`
+  - **多模态视觉/音频 (10)**：`<|vision_start|>`, `<|vision_end|>`, `<|image_pad|>`, `<|video_pad|>`, `<|object_ref_start|>`, `<|object_ref_end|>`, `<|box_start|>`, `<|box_end|>`, `<|audio_start|>`, `<|audio_end|>`（纯文本训练阶段零开销，未来外挂 SigLIP 视觉编码器直接启用）
+  - **搜索 / 代码 FIM (10)**：`<|audio_pad|>`, `<|search_start|>`, `<|search_end|>`, `<|search_result|>`, `<|/search_result|>`, `<|code_start|>`, `<|code_end|>`, `<|fim_prefix|>`, `<|fim_middle|>`, `<|fim_suffix|>`
+  - **文档/引用分隔 (4)**：`<|file_sep|>`, `<|doc_sep|>`, `<|cite_start|>`, `<|cite_end|>`
+  - **通用预留槽 (32)**：`<|reserved_0|> .. <|reserved_31|>`
 
 ### 1.2 精确参数量与显存预算
 
@@ -109,17 +114,18 @@
 | **数学与逻辑专项** | ~10% | `2.3B` | `HuggingFaceTB/finemath`（`finemath-4plus`）、`open-web-math` |
 | **长文/代码仓库退火** | ~3% | `0.8B+` | 长篇维基/学术论文/同仓库多文件拼接（8K~32K 原生连续块） |
 
-### 4.2 滚动分桶喂料器（Rolling Shard Pipeline）
-- 按 `2B tokens / 桶` 切片（每桶 `tokens.bin` 仅 `4 GB`，优化边界索引后总计 `~4.2 GB/桶`）。
-- 若 A100 磁盘 `< 150 GB`：后台 CPU 边下载清洗下一桶 → GPU 吃完当前桶立刻自动清理旧桶 → `--reset-cursor` 无缝衔接下一桶；**50 GB 硬盘即可吃满 25B~50B tokens，GPU 零空等**。
+### 4.2 紧凑 `doc_runs` 分桶与本机预处理流水线
+- 按 `2B tokens / 桶` 切片：默认采用 **紧凑 `runs_u32` 文档边界格式**（`pretrain_{split}_doc_runs.bin` + `pretrain_{split}_doc_idx.bin` 替代 `4.0 GB` 稠密 `doc_ids.bin`），每桶总体积从 `8.0 GB` 降至 **`~4.08 GB/桶`**，与 `doc_ids.bin` 逐比特严格等价，无需解压即可直接被 `PretrainDataset` 内存映射读取。
+- **推荐团队工作流（本机 CPU 打包 → HF Xet 推送 → Colab GPU 直训）**：实测家用宽带 HF Xet 持续上行 `~3.0 MB/s`，单桶 `~4.08 GB` 约 **22 分钟**完成上传，Colab 抢到 `G4 / H100` 后直接秒拉预打包分桶与 `49K` 分词器开训（配合 `--require-prepacked` 严防 GPU 空等 CPU 分词）；详细命令见 [V2_LOCAL_PREP_WORKFLOW.md](V2_LOCAL_PREP_WORKFLOW.md)。
+- 若服务端磁盘 `< 150 GB`：也可在远程启用 `--cleanup-prev-offset` 滚动打包并用 `--reset-cursor` 衔接。
 
 ### 4.3 特色品味与人格数据包（`data/specialty/`，已在本机整理落盘，词表无关可直接复用）
-为避免模型陷入千篇一律的“AI 味前端模板”和“AI 客服官腔”，单独构建了词表无关的特色后训练库（脚本见 [prepare_specialty_data.py](file:///e:/AllProject/python项目/MyLLM/scripts/prepare_specialty_data.py)、种子库见 [specialty_seeds.py](file:///e:/AllProject/python项目/MyLLM/src/myllm/data/specialty_seeds.py)）：
+为避免模型陷入千篇一律的“AI 味前端模板”和“AI 客服官腔”，单独构建了词表无关的特色后训练库（脚本见 [prepare_specialty_data.py](../scripts/prepare_specialty_data.py)、种子库见 [specialty_seeds.py](../src/myllm/data/specialty_seeds.py)）：
 1. **高审美前端 UI 与设计思考包（Juice-1 反 AI Slop 思路，`data/specialty/raw/design_ui_sft.jsonl`）**：
    - `2,535` 条精选生产级 Tailwind / HTML / CSS / React 与 `<think>` 设计思考链（源自 `UIGEN-T1.1-TAILWIND`、`html-css-js-cot`、`frontend-html-tailwind-js`、`CCORE-Web-Designs` + 自编中英文杂志感/瑞士平面风反 AI 味种子），配套正反审美 DPO 对比对。
 2. **幽默脑洞 / 《S.H.I.T.》构石风格 / 去官腔中文精华包（`data/specialty/raw/humor_quirky_sft.jsonl`）**：
    - `12,062` 条干净高网感样本（源自哈工大 `ruozhiba_gpt4`、`COIG-CQIA` 知乎 9~10 分高赞/弱智吧/豆瓣影书评/去广告小红书/十万个为什么、`CFunSet` 幽默段子与笑点解析 + 自编《S.H.I.T.》严谨格式荒诞论文、搞笑诺贝尔真实科普、机智去官腔及严肃医疗事实防线种子），**严格情境触发、绝不污染预训练事实准确性**。
-3. **API 特色数据合成引擎（[synthesize_specialty_data.py](file:///e:/AllProject/python项目/MyLLM/scripts/synthesize_specialty_data.py)）**：
+3. **API 特色数据合成引擎（[synthesize_specialty_data.py](../scripts/synthesize_specialty_data.py)）**：
    - 可直接对接任何 OpenAI 兼容接口（含朋友的免费 `Colab LLM Hub`），24/7 持续扩充中文 Juice 审美页、《S.H.I.T.》构石论文与去官腔幽默 DPO 偏好对。
 
 ---
@@ -129,13 +135,13 @@
 1. **可选提分大杀器 — On-Policy / Logit 知识蒸馏**：
    - 若希望在 `20B` 预算内直接摸到 `100B+` 语料的效果，可在 Stage 1C 退火或 Stage 2 阶段引入强教师模型（如 Qwen3-32B / DeepSeek）的 Top-K Logits 软标签蒸馏，同等 token 效率可再翻 `2× ~ 3×`。
 2. **可选后期外挂视觉多模态（纯文本收官后再做）**：
-   - 冻结开源 **`SigLIP-SO400M`** + 轻量 2 层 MLP 投影器（~6M），利用预留的 `<|image_*|>` token，1 天即可完成视觉对齐与图文/OCR/截图代码问答微调，完全不伤纯文本底座。
+   - 冻结开源 **`SigLIP-SO400M`** + 轻量 2 层 MLP 投影器（~6M），利用末尾预留的 `<|vision_start|>` / `<|image_pad|>` / `<|vision_end|>` 等原子槽位，1 天即可完成视觉对齐与图文/OCR/截图代码问答微调，完全不伤纯文本底座。
 
 ---
 
 ## 6. 客观评测体系（EvalScope）与跑分预期
 
-统一使用项目已集成的 [eval_evalscope.py](file:///e:/AllProject/python项目/MyLLM/scripts/eval_evalscope.py) 在 8 个维度做客观打分：
+统一使用项目已集成的 [eval_evalscope.py](../scripts/eval_evalscope.py) 在 8 个维度做客观打分：
 - **中文综合知识**：`C-Eval`、`CMMLU`
 - **数学与逻辑推理**：`GSM8K`、`MATH-500`
 - **代码能力**：`HumanEval`、`MBPP`
@@ -150,7 +156,7 @@
 
 ---
 
-## 7. v2 配置文件草案（待拿到 A100 后生成 `configs/loopmind_2b_v2.yaml`）
+## 7. v2 配置文件（已落地 `configs/loopmind_2b_v2_stage1{a,b,c_32k}.yaml`）
 
 ```yaml
 model:

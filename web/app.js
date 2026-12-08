@@ -12,12 +12,20 @@
     high: 0.92,
   };
 
+  const BASE_EXAMPLE_PROMPTS = [
+    "太阳系有八大行星，分别是",
+    "机器学习中的注意力机制是指",
+    "def is_prime(n: int) -> bool:",
+    "问：太阳系有哪些行星？\n答：",
+  ];
+
   const state = {
     sessions: [],
     activeSessionId: null,
     searchQuery: "",
     sidebarCollapsed: false,
     mode: "chat", // "chat" | "raw"
+    ngramManuallyEdited: false,
     enableThinking: false,
     reasoningEffort: "medium", // "low" | "medium" | "high" | "custom"
     showLoopBadges: false,
@@ -66,6 +74,9 @@
 
     chatScroll: $("chat-scroll"),
     chatMessages: $("chat-messages"),
+    welcomeHeading: $("welcome-heading"),
+    welcomeSubtitle: $("welcome-subtitle"),
+    welcomeExamples: $("welcome-examples"),
     chatInput: $("chat-input"),
     btnSend: $("btn-send"),
     btnDeepThink: $("btn-deep-think"),
@@ -86,6 +97,8 @@
     paramTemp: $("param-temp"),
     paramTopP: $("param-top-p"),
     paramRepPenalty: $("param-rep-penalty"),
+    paramTopK: $("param-top-k"),
+    paramNoRepeatNgram: $("param-no-repeat-ngram"),
     paramSystemPrompt: $("param-system-prompt"),
 
     modelModal: $("model-modal"),
@@ -955,6 +968,11 @@
     const temperature = Math.min(2.0, Math.max(0.0, parseFloat(el.paramTemp.value)));
     const topP = Math.min(1.0, Math.max(0.05, parseFloat(el.paramTopP.value) || 0.9));
     const repPen = Math.min(2.0, Math.max(1.0, parseFloat(el.paramRepPenalty.value) || 1.1));
+    const parsedTopK = el.paramTopK ? parseInt(el.paramTopK.value, 10) : 50;
+    const topK = Number.isFinite(parsedTopK) ? Math.max(0, parsedTopK) : 50;
+    const defaultNgram = state.mode === "raw" ? 4 : 0;
+    const parsedNgram = el.paramNoRepeatNgram ? parseInt(el.paramNoRepeatNgram.value, 10) : defaultNgram;
+    const noRepeatNgram = Number.isFinite(parsedNgram) ? Math.max(0, parsedNgram) : defaultNgram;
     const sysPrompt = (el.paramSystemPrompt.value || "").trim() || null;
 
     return {
@@ -963,6 +981,8 @@
       temperature: Number.isFinite(temperature) ? temperature : 0.7,
       top_p: topP,
       repetition_penalty: repPen,
+      top_k: topK,
+      no_repeat_ngram_size: noRepeatNgram,
       system_prompt: sysPrompt,
     };
   }
@@ -1010,13 +1030,52 @@
     el.btnDeepThink.classList.toggle("is-muted", isRaw);
   }
 
+  function renderWelcomeHero() {
+    const isRaw = state.mode === "raw";
+    if (el.welcomeHeading) {
+      el.welcomeHeading.textContent = isRaw ? "底座续写模式 · Base Continuation" : "嗨！今天想聊些什么？";
+    }
+    if (el.welcomeSubtitle) {
+      el.welcomeSubtitle.classList.toggle("hidden", !isRaw);
+      if (isRaw) {
+        el.welcomeSubtitle.textContent =
+          "Stage 1 为预训练纯底座模型（Pre-SFT，未经过指令微调，不适合直接问答），适合输入文章或代码前缀进行续写；已默认开启 4-gram 防复读。";
+      }
+    }
+    if (el.welcomeExamples) {
+      el.welcomeExamples.classList.toggle("hidden", !isRaw);
+      el.welcomeExamples.innerHTML = "";
+      if (isRaw) {
+        for (let i = 0; i < BASE_EXAMPLE_PROMPTS.length; i++) {
+          const promptText = BASE_EXAMPLE_PROMPTS[i];
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "example-chip";
+          chip.textContent = promptText.replace(/\n/g, " ↵ ");
+          chip.title = "点击填入续写前缀";
+          chip.addEventListener("click", () => {
+            el.chatInput.value = promptText;
+            autoResizeInput();
+            updateSendButtonState();
+            el.chatInput.focus();
+          });
+          el.welcomeExamples.appendChild(chip);
+        }
+      }
+    }
+  }
+
   function setChatMode(mode) {
     state.mode = mode === "raw" ? "raw" : "chat";
     el.modeChatBtn.classList.toggle("active", state.mode === "chat");
     el.modeRawBtn.classList.toggle("active", state.mode === "raw");
     el.modeIndicator.classList.toggle("hidden", state.mode !== "raw");
-    el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀..." : "给 LoopMind 发送消息";
+    el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀（如文段开头、代码片段或「问：...\\n答：」）..." : "给 LoopMind 发送消息";
+    if (!state.ngramManuallyEdited && el.paramNoRepeatNgram) {
+      el.paramNoRepeatNgram.value = state.mode === "raw" ? "4" : "0";
+    }
     renderDeepThinkButton();
+    renderWelcomeHero();
   }
 
   function updateStreamingMessageDOM(sess, msg) {
@@ -1075,6 +1134,8 @@
         temperature: params.temperature,
         top_p: params.top_p,
         repetition_penalty: params.repetition_penalty,
+        top_k: params.top_k,
+        no_repeat_ngram_size: params.no_repeat_ngram_size,
       };
       if (useCustomThr) {
         payload.early_exit_threshold = params.early_exit_threshold;
@@ -1093,6 +1154,8 @@
         temperature: params.temperature,
         top_p: params.top_p,
         repetition_penalty: params.repetition_penalty,
+        top_k: params.top_k,
+        no_repeat_ngram_size: params.no_repeat_ngram_size,
       };
       if (useCustomThr) {
         payload.early_exit_threshold = params.early_exit_threshold;
@@ -1410,6 +1473,14 @@
     el.paramThreshold.addEventListener("input", () => {
       syncThresholdUI(el.paramThreshold.value);
     });
+
+    if (el.paramNoRepeatNgram) {
+      const markNgramEdited = () => {
+        state.ngramManuallyEdited = true;
+      };
+      el.paramNoRepeatNgram.addEventListener("input", markNgramEdited);
+      el.paramNoRepeatNgram.addEventListener("change", markNgramEdited);
+    }
 
     document.addEventListener("click", (e) => {
       if (

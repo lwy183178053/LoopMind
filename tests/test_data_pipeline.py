@@ -8,13 +8,20 @@ from pathlib import Path
 import socketserver
 import threading
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 
-from myllm.config import DataConfig, load_config, save_config
+from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig, load_config, save_config
+from myllm.data import (
+    CompactDocRunsWriter,
+    encode_doc_runs,
+    open_pretrain_dataset,
+    prefilter_pretrain_doc_stateless,
+)
 from myllm.data.cleaners import (
     Deduplicator,
     FilterStats,
@@ -648,3 +655,243 @@ def test_prepare_data_cli_pipeline_local_fixtures(tmp_path: Path) -> None:
     assert len(sft_ds) > 0
     dpo_ds = DPODataset(tmp_path / "processed/dpo_train.jsonl", max_seq_len=128)
     assert len(dpo_ds) > 0
+
+
+def test_clean_text_web_markup_stripping_and_preservation() -> None:
+    # 1) Default strip_web_markup=False MUST preserve SFT/DPO HTML, BBCode, and crawl markers untouched
+    sft_html = "<div>Hello &amp; welcome</div><br><p>Line 2</p> [IMG]a.png[/IMG] $P$$P$"
+    assert clean_text(sft_html) == sft_html
+    assert clean_text(sft_html, strip_web_markup=False) == sft_html
+
+    # 2) strip_web_markup=True strips compound/line-only $P$, (I_M_G), BBCode allowlist, layout tags,
+    #    and unescapes HTML entities while stripping control-range numeric entities
+    dirty = (
+        "太阳系行星系统$P$$P$太阳系是围绕银河系中心。$P$P$$P$$P$第二段内容$P$ P$第三段\n"
+        "  $P$  \n"
+        "插图说明(I_M_G)[IMG]https://img.example/a.jpg[/IMG][COLOR=red]重点[/COLOR]<br/>"
+        "<p>HTML实体：a&nbsp;b &lt;tag&gt; &amp; &quot;ok&quot; &#65;&#x42;&#0;&#x07;</p>"
+    )
+    cleaned = clean_text(dirty, strip_web_markup=True)
+    assert "$P$" not in cleaned
+    assert "P$" not in cleaned
+    assert "(I_M_G)" not in cleaned
+    assert "[IMG]" not in cleaned and "[/IMG]" not in cleaned
+    assert "[COLOR=red]" not in cleaned and "[/COLOR]" not in cleaned
+    assert "<br" not in cleaned and "<p>" not in cleaned and "</p>" not in cleaned
+    assert "太阳系行星系统\n太阳系是围绕银河系中心。\n第二段内容\n第三段" in cleaned
+    assert "重点" in cleaned
+    assert 'HTML实体:a b <tag> & "ok" AB' in cleaned
+
+    # 3) MUST preserve isolated Chinese math $P$, LaTeX math, and technical/log/ML bracket tokens
+    math_and_logs = (
+        "已知点$P$的坐标为(3, 4)，设动点 $P$ 满足 $x^2 + y^2 = z^2$。\n"
+        "[INFO] training started [ERROR] none [TODO] check [CLS] hello [SEP] [INST] hi [/INST]"
+    )
+    preserved = clean_text(math_and_logs, strip_web_markup=True)
+    assert "已知点$P$的坐标为(3, 4)" in preserved
+    assert "动点 $P$ 满足 $x^2 + y^2 = z^2$" in preserved
+    for token in ("[INFO]", "[ERROR]", "[TODO]", "[CLS]", "[SEP]", "[INST]", "[/INST]"):
+        assert token in preserved
+
+    # 4) Pretrain doc filters default strip_web_markup=True and allow explicit override
+    long_dirty = "促进我国其他产业发展$P$$P$汽车作为我国现阶段的主导产业，技术与产业链不断升级完善。" * 3
+    status, payload = prefilter_pretrain_doc_stateless(long_dirty, min_chars=20)
+    assert status == "ok" and payload is not None
+    assert "$P$" not in payload[0]
+    kept = normalize_and_filter_pretrain_doc(long_dirty, min_chars=20)
+    assert kept is not None and "$P$" not in kept[0]
+
+    kept_raw = normalize_and_filter_pretrain_doc(long_dirty, min_chars=20, strip_web_markup=False)
+    assert kept_raw is not None and "$P$$P$" in kept_raw[0]
+
+
+def test_compact_doc_runs_bit_exact_parity_and_empty_guard(tmp_path: Path) -> None:
+    # 1) Direct encode_doc_runs + CompactDocRunsWriter roundtrip
+    sample_block = np.array([0, 0, 0, 1, 1, 2, 3, 3, 3, 3], dtype=np.uint16)
+    runs = encode_doc_runs(sample_block)
+    assert runs.dtype == np.uint32
+    assert runs.tolist() == [[0, 3], [1, 2], [2, 1], [3, 4]]
+    assert np.array_equal(np.repeat(runs[:, 0], runs[:, 1]), sample_block)
+    assert encode_doc_runs([]).shape == (0, 2)
+
+    runs_file = tmp_path / "manual_runs.bin"
+    idx_file = tmp_path / "manual_idx.bin"
+    with CompactDocRunsWriter(runs_file, idx_file) as w:
+        w.write_block(sample_block)
+        w.write_block([5, 5, 6])
+    idx_arr = np.fromfile(idx_file, dtype=np.uint64)
+    runs_arr = np.fromfile(runs_file, dtype=np.uint32).reshape(-1, 2)
+    assert idx_arr.tolist() == [0, 4, 6]
+    assert np.repeat(runs_arr[idx_arr[0] : idx_arr[1], 0], runs_arr[idx_arr[0] : idx_arr[1], 1]).tolist() == sample_block.tolist()
+    assert np.repeat(runs_arr[idx_arr[1] : idx_arr[2], 0], runs_arr[idx_arr[1] : idx_arr[2], 1]).tolist() == [5, 5, 6]
+
+    # 2) Bit-exact parity between compact_doc_ids=False and compact_doc_ids=True
+    tok = _train_small_test_tokenizer()
+    docs = [
+        "First English document about deep learning and compact packing.",
+        "第二个中文文档介绍循环混合专家网络架构与注意力机制。",
+        "Third short doc.",
+        "第四篇文档介绍分布式优化器与学习率调度器以及多桶数据加载。",
+        "Fifth document testing padding and exact boundary masking.",
+    ]
+    dense_dir = tmp_path / "dense"
+    compact_dir = tmp_path / "compact"
+
+    meta_dense = pack_pretrain_corpus(
+        docs, tokenizer=tok, out_dir=dense_dir, split="train", seq_len=32, drop_remainder=False, compact_doc_ids=False
+    )
+    meta_compact = pack_pretrain_corpus(
+        docs, tokenizer=tok, out_dir=compact_dir, split="train", seq_len=32, drop_remainder=False, compact_doc_ids=True
+    )
+
+    assert meta_dense["num_blocks"] == meta_compact["num_blocks"]
+    assert meta_dense["total_tokens"] == meta_compact["total_tokens"]
+    assert meta_dense["doc_ids_format"] == "uint16_dense"
+    assert meta_compact["doc_ids_format"] == "runs_u32"
+    assert not (compact_dir / "pretrain_train_doc_ids.bin").exists()
+    assert (compact_dir / "pretrain_train_doc_runs.bin").exists()
+    assert (compact_dir / "pretrain_train_doc_idx.bin").exists()
+
+    ds_dense = PretrainDataset(dense_dir, split="train")
+    ds_compact = PretrainDataset(compact_dir, split="train")
+    assert len(ds_dense) == len(ds_compact)
+
+    for idx in range(len(ds_dense)):
+        a = ds_dense[idx]
+        b = ds_compact[idx]
+        for key in ("input_ids", "labels", "doc_ids", "attention_mask"):
+            assert torch.equal(a[key], b[key]), f"Mismatch at block {idx} key {key}"
+        assert torch.equal(
+            build_causal_doc_mask(a["doc_ids"].unsqueeze(0), a["attention_mask"].unsqueeze(0)),
+            build_causal_doc_mask(b["doc_ids"].unsqueeze(0), b["attention_mask"].unsqueeze(0)),
+        )
+
+    # 3) num_blocks == 0 empty-file guard for compact mode
+    empty_dir = tmp_path / "empty_compact"
+    empty_meta = pack_pretrain_corpus(
+        [], tokenizer=tok, out_dir=empty_dir, split="train", seq_len=32, drop_remainder=True, compact_doc_ids=True
+    )
+    assert empty_meta["num_blocks"] == 0
+    ds_empty = PretrainDataset(empty_dir, split="train")
+    assert len(ds_empty) == 0
+    with pytest.raises(IndexError):
+        _ = ds_empty[0]
+
+
+def test_open_pretrain_dataset_single_multi_manifest_and_trainer(tmp_path: Path) -> None:
+    from myllm.train import PretrainTrainer
+
+    tok = _train_small_test_tokenizer()
+    root = tmp_path / "buckets"
+    b0 = root / "bucket_000"
+    b1 = root / "bucket_001"
+
+    m0_tr = pack_pretrain_corpus(
+        ["Bucket zero train doc alpha. " * 4, "桶零训练文本一。" * 4],
+        tokenizer=tok, out_dir=b0, split="train", seq_len=16, drop_remainder=False, compact_doc_ids=True,
+    )
+    m0_va = pack_pretrain_corpus(
+        ["Bucket zero val doc. " * 3],
+        tokenizer=tok, out_dir=b0, split="val", seq_len=16, drop_remainder=False, compact_doc_ids=True,
+    )
+    m1_tr = pack_pretrain_corpus(
+        ["Bucket one train doc beta. " * 5, "桶一训练文本二。" * 5],
+        tokenizer=tok, out_dir=b1, split="train", seq_len=16, drop_remainder=False, compact_doc_ids=True,
+    )
+    m1_va = pack_pretrain_corpus(
+        ["Bucket one val doc. " * 3],
+        tokenizer=tok, out_dir=b1, split="val", seq_len=16, drop_remainder=False, compact_doc_ids=True,
+    )
+    expected_tr_len = m0_tr["num_blocks"] + m1_tr["num_blocks"]
+    expected_va_len = m0_va["num_blocks"] + m1_va["num_blocks"]
+
+    # (a) Single dir
+    ds_single = open_pretrain_dataset(b0, split="train")
+    assert isinstance(ds_single, PretrainDataset)
+    assert len(ds_single) == m0_tr["num_blocks"]
+
+    # (b) Comma- and semicolon-separated dirs
+    ds_comma = open_pretrain_dataset(f"{b0}, {b1}", split="train")
+    assert isinstance(ds_comma, ConcatDataset)
+    assert len(ds_comma) == expected_tr_len
+    ds_semi_val = open_pretrain_dataset(f"{b0};{b1}", split="val")
+    assert isinstance(ds_semi_val, ConcatDataset)
+    assert len(ds_semi_val) == expected_va_len
+
+    # (c) JSON manifest (manifest-relative bucket names)
+    manifest_path = root / "buckets_manifest.json"
+    manifest_path.write_text(json.dumps({"buckets": ["bucket_000", "bucket_001"]}), encoding="utf-8")
+    ds_manifest_tr = open_pretrain_dataset(manifest_path, split="train")
+    ds_manifest_va = open_pretrain_dataset(manifest_path, split="val")
+    assert isinstance(ds_manifest_tr, ConcatDataset) and len(ds_manifest_tr) == expected_tr_len
+    assert isinstance(ds_manifest_va, ConcatDataset) and len(ds_manifest_va) == expected_va_len
+
+    # (d) Root dir containing bucket_*/pretrain_{split}_meta.json
+    ds_root_tr = open_pretrain_dataset(root, split="train")
+    ds_root_va = open_pretrain_dataset(root, split="val")
+    assert isinstance(ds_root_tr, ConcatDataset) and len(ds_root_tr) == expected_tr_len
+    assert isinstance(ds_root_va, ConcatDataset) and len(ds_root_va) == expected_va_len
+
+    # Missing train dir/manifest raises FileNotFoundError; missing val split returns None
+    with pytest.raises(FileNotFoundError):
+        open_pretrain_dataset(tmp_path / "does_not_exist", split="train")
+    with pytest.raises(FileNotFoundError):
+        open_pretrain_dataset(tmp_path / "missing_manifest.json", split="train")
+
+    no_val_dir = tmp_path / "no_val"
+    pack_pretrain_corpus(
+        ["Only train split doc. " * 3],
+        tokenizer=tok, out_dir=no_val_dir, split="train", seq_len=16, drop_remainder=False, compact_doc_ids=True,
+    )
+    assert open_pretrain_dataset(no_val_dir, split="val") is None
+
+    # PretrainTrainer end-to-end integration with multi-bucket root & manifest on CPU
+    cfg = AppConfig(
+        model=ModelConfig(
+            vocab_size=tok.vocab_size,
+            d_model=64,
+            max_seq_len=16,
+            n_q_heads=4,
+            n_kv_heads=2,
+            head_dim=16,
+            n_prelude=1,
+            n_coda=1,
+            n_core_layers=1,
+            n_loops=2,
+            d_ff_dense=128,
+            n_shared_experts=1,
+            n_routed_experts=4,
+            top_k=2,
+            d_ff_expert=64,
+            engram_buckets=64,
+            engram_dim=16,
+            engram_conv_kernel=4,
+            grad_checkpoint=False,
+        ),
+        data=DataConfig(
+            processed_dir=str(manifest_path),
+            tokenizer_dir=str(tmp_path / "no_tok"),
+            vocab_size=tok.vocab_size,
+            max_seq_len=16,
+        ),
+        train=TrainConfig(
+            device="cpu",
+            dtype="float32",
+            checkpoints_dir=str(tmp_path / "ckpts"),
+            logs_dir=str(tmp_path / "logs"),
+            pretrain_micro_batch_size=1,
+            pretrain_grad_accum_steps=1,
+            pretrain_total_steps=1,
+            pretrain_warmup_steps=1,
+            pretrain_eval_interval=1,
+            pretrain_save_interval=1,
+            pretrain_probe_interval=100,
+        ),
+        serve=ServeConfig(),
+    )
+    trainer = PretrainTrainer(cfg)
+    assert len(trainer.train_dataset) == expected_tr_len
+    assert trainer.val_dataset is not None and len(trainer.val_dataset) == expected_va_len
+    summary = trainer.train()
+    assert summary["global_step"] == 1
+    assert trainer.metrics_history[-1]["val_loss"] >= 0.0
