@@ -1,0 +1,151 @@
+# LoopMind-325M V1 (灵环) — Cloud RTX 5090 (32 GB) 4K Super-SFT (Stage 2) + 4K DPO (Stage 3)
+# Chains directly onto Stage 1C 4K base (`checkpoints_4k/stage1/final`, 3.15B tokens, rope_theta=200000).
+# Produces final V1 weights under `checkpoints_4k/stage2/final` and `checkpoints_4k/stage3/final`.
+
+model:
+  model_name: LoopMind-325M
+  vocab_size: 32832
+  d_model: 1024
+  max_seq_len: 4096
+  n_q_heads: 16
+  n_kv_heads: 4
+  head_dim: 64
+  rope_theta: 200000.0
+  yarn_factor: 1.0
+  yarn_original_max_position_embeddings: 4096
+  n_prelude: 2
+  n_coda: 2
+  n_core_layers: 6
+  n_loops: 4
+  early_exit_threshold: 0.8
+  loop_kv_mode: reuse_loop0
+  d_ff_dense: 2816
+  n_shared_experts: 1
+  n_routed_experts: 8
+  top_k: 2
+  d_ff_expert: 1280
+  engram_buckets: 65536
+  engram_dim: 128
+  engram_conv_kernel: 4
+  rms_norm_eps: 1.0e-06
+  tie_word_embeddings: true
+  use_engram: true
+  use_moe: true
+  use_early_exit: true
+  early_exit_beta: 0.10
+  phase_a_aux_exit_weight: 0.15
+  phase_a_kl_scale: 0.10
+  use_memory_guided_halting: true
+  mgah_fast_prior:
+    - 0.65
+    - 0.23
+    - 0.08
+    - 0.04
+  mgah_deep_prior:
+    - 0.15
+    - 0.20
+    - 0.30
+    - 0.35
+  mgah_ema_momentum: 0.02
+  loop_independent_norm: true
+  loop_independent_router: true
+  loop_gated_update: true
+  residual_mode: attnres
+  use_mtp: false
+  use_flash_causal_only: false
+  grad_checkpoint: true
+  coda_grad_checkpoint: true
+  moe_bias_gamma: 0.001
+  moe_aux_loss_weight: 0.0001
+  moe_z_loss_weight: 0.0001
+  pad_token_id: 0
+  bos_token_id: 1
+  eos_token_id: 2
+  im_start_token_id: 3
+  im_end_token_id: 4
+  unk_token_id: 5
+  think_start_token_id: 6
+  think_end_token_id: 7
+
+data:
+  raw_dir: data/raw
+  cleaned_dir: data/cleaned
+  tokenizer_dir: data/tokenizer
+  processed_dir: data/v1_posttrain_4k
+  vocab_size: 32832
+  max_seq_len: 4096
+  sft_max_seq_len: 4096
+  dpo_max_seq_len: 4096
+  replay_ratio: 0.10
+  seed: 42
+
+train:
+  seed: 42
+  dtype: bfloat16
+  device: cuda
+  use_compile: false
+  checkpoints_dir: checkpoints_4k
+  logs_dir: logs/v1_posttrain_4k
+  keep_last_checkpoints: 1
+
+  # Stage 2: 4K Super-SFT (General + 4K CoT + 4K Tools + Search-Agent + Built-in 3-Tools + Specialty + 10% 4K Replay)
+  # Eff batch = 2 * 16 = 32 samples/step; 5000 steps = 160,000 seqs (~1.00 full epoch over 144k SFT + 16k 4K replay)
+  sft_micro_batch_size: 2
+  sft_grad_accum_steps: 16
+  sft_total_steps: 5000
+  sft_warmup_steps: 200
+  sft_lr: 0.0002
+  sft_weight_decay: 0.01
+  sft_min_lr_ratio: 0.05
+  sft_grad_clip: 1.0
+  sft_replay_ratio: 0.10
+  sft_eval_interval: 500
+  sft_save_interval: 1000
+  sft_log_interval: 20
+
+  # Stage 3: 4K DPO (General + Anti-Hallucination Search-Agent + Specialty DPO)
+  # Eff batch = 1 * 16 = 16 pairs/step; 700 steps = 11,200 pairs (~1.23 epochs over ~9.1k curated DPO pairs)
+  dpo_micro_batch_size: 1
+  dpo_grad_accum_steps: 16
+  dpo_total_steps: 700
+  dpo_warmup_steps: 50
+  dpo_lr: 0.00002
+  dpo_weight_decay: 0.01
+  dpo_min_lr_ratio: 0.10
+  dpo_grad_clip: 1.0
+  dpo_beta: 0.1
+  use_simpo: false
+  simpo_gamma: 0.5
+  dpo_eval_interval: 100
+  dpo_save_interval: 250
+  dpo_log_interval: 10
+
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  lora_target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+  lora_exclude_modules: ".*routed_experts.*"
+
+  probe_prompts:
+    - 请解释什么是机器学习中的注意力机制。
+    - 写一个Python函数判断一个正整数是否为质数。
+    - 太阳系有哪些行星？请按离太阳由近到远的顺序列出。
+    - Explain why the sky appears blue in simple terms.
+
+serve:
+  host: 0.0.0.0
+  port: 8000
+  web_dir: web
+  default_device: cuda
+  default_early_exit_threshold: 0.8
+  default_max_new_tokens: 512
+  default_temperature: 0.7
+  default_top_p: 0.9
+  default_repetition_penalty: 1.1
