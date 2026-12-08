@@ -130,12 +130,16 @@ def create_app(
     @app.get("/api/health")
     async def health() -> Dict[str, Any]:
         model_status = mm.get_status()
+        bundle = mm.get_active_preset_bundle()
         return {
             "status": "ok",
             "model_name": cfg.model.model_name,
             "cuda_available": model_status["vram"]["cuda_available"],
             "model_loaded": model_status["loaded"],
-            "reasoning_effort_presets": dict(REASONING_EFFORT_THRESHOLDS),
+            "preset_profile_key": bundle["profile_key"],
+            "reasoning_effort_presets": {
+                k: float(v["early_exit_threshold"]) for k, v in bundle["presets"].items()
+            },
         }
 
     @app.get("/api/system/vram")
@@ -175,19 +179,22 @@ def create_app(
     async def infer_generate(req: GenerateRequest) -> Dict[str, Any]:
         if not mm.get_status().get("loaded"):
             raise HTTPException(status_code=400, detail="No model is currently loaded.")
-        thr, _ = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
+        resolved, _ = mm.resolve_inference_params(
+            reasoning_effort=req.reasoning_effort,
+            early_exit_threshold=req.early_exit_threshold,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+            top_p=req.top_p,
+            repetition_penalty=req.repetition_penalty,
+            top_k=req.top_k,
+            no_repeat_ngram_size=req.no_repeat_ngram_size,
+            frequency_penalty=req.frequency_penalty,
+        )
         try:
             return await asyncio.to_thread(
                 mm.generate,
                 prompt=req.prompt,
-                early_exit_threshold=thr,
-                max_new_tokens=req.max_new_tokens,
-                temperature=req.temperature,
-                top_p=req.top_p,
-                repetition_penalty=req.repetition_penalty,
-                top_k=req.top_k,
-                no_repeat_ngram_size=req.no_repeat_ngram_size,
-                frequency_penalty=req.frequency_penalty,
+                **resolved,
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -197,21 +204,24 @@ def create_app(
         if not mm.get_status().get("loaded"):
             raise HTTPException(status_code=400, detail="No model is currently loaded.")
         msgs = [{"role": m.role, "content": m.content} for m in req.messages]
-        thr, _ = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
+        resolved, _ = mm.resolve_inference_params(
+            reasoning_effort=req.reasoning_effort,
+            early_exit_threshold=req.early_exit_threshold,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+            top_p=req.top_p,
+            repetition_penalty=req.repetition_penalty,
+            top_k=req.top_k,
+            no_repeat_ngram_size=req.no_repeat_ngram_size,
+            frequency_penalty=req.frequency_penalty,
+        )
         try:
             return await asyncio.to_thread(
                 mm.chat,
                 messages=msgs,
                 system_prompt=req.system_prompt,
-                early_exit_threshold=thr,
-                max_new_tokens=req.max_new_tokens,
-                temperature=req.temperature,
-                top_p=req.top_p,
-                repetition_penalty=req.repetition_penalty,
                 enable_thinking=req.enable_thinking,
-                top_k=req.top_k,
-                no_repeat_ngram_size=req.no_repeat_ngram_size,
-                frequency_penalty=req.frequency_penalty,
+                **resolved,
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -248,49 +258,46 @@ def create_app(
     async def infer_generate_stream(req: GenerateRequest) -> StreamingResponse:
         if not mm.get_status().get("loaded"):
             raise HTTPException(status_code=400, detail="No model is currently loaded.")
-        thr, _ = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
-        kwargs = {
-            "early_exit_threshold": thr,
-            "max_new_tokens": req.max_new_tokens,
-            "temperature": req.temperature,
-            "top_p": req.top_p,
-            "repetition_penalty": req.repetition_penalty,
-            "top_k": req.top_k,
-            "no_repeat_ngram_size": req.no_repeat_ngram_size,
-            "frequency_penalty": req.frequency_penalty,
-        }
-        return _sse_stream_response(req.prompt, kwargs, prefill_think=False)
+        resolved, _ = mm.resolve_inference_params(
+            reasoning_effort=req.reasoning_effort,
+            early_exit_threshold=req.early_exit_threshold,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+            top_p=req.top_p,
+            repetition_penalty=req.repetition_penalty,
+            top_k=req.top_k,
+            no_repeat_ngram_size=req.no_repeat_ngram_size,
+            frequency_penalty=req.frequency_penalty,
+        )
+        return _sse_stream_response(req.prompt, resolved, prefill_think=False)
 
     @app.post("/api/infer/chat/stream")
     async def infer_chat_stream(req: ChatRequest) -> StreamingResponse:
         if not mm.get_status().get("loaded"):
             raise HTTPException(status_code=400, detail="No model is currently loaded.")
         msgs = [{"role": m.role, "content": m.content} for m in req.messages]
-        thr, _ = resolve_early_exit_threshold(req.reasoning_effort, req.early_exit_threshold)
+        resolved, _ = mm.resolve_inference_params(
+            reasoning_effort=req.reasoning_effort,
+            early_exit_threshold=req.early_exit_threshold,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+            top_p=req.top_p,
+            repetition_penalty=req.repetition_penalty,
+            top_k=req.top_k,
+            no_repeat_ngram_size=req.no_repeat_ngram_size,
+            frequency_penalty=req.frequency_penalty,
+        )
         prompt = mm.build_chat_prompt(
             msgs,
             system_prompt=req.system_prompt,
             enable_thinking=req.enable_thinking,
         )
-        chat_ngram = (
-            req.no_repeat_ngram_size
-            if req.no_repeat_ngram_size is not None
-            else cfg.serve.default_no_repeat_ngram_size
-        )
-        kwargs = {
-            "early_exit_threshold": thr,
-            "max_new_tokens": req.max_new_tokens,
-            "temperature": req.temperature,
-            "top_p": req.top_p,
-            "repetition_penalty": req.repetition_penalty,
-            "top_k": req.top_k,
-            "no_repeat_ngram_size": chat_ngram,
-            "frequency_penalty": req.frequency_penalty,
-            "context_penalty_tokens": mm.extract_prior_assistant_tokens(msgs) or None,
-        }
+        if resolved.get("no_repeat_ngram_size") is None:
+            resolved["no_repeat_ngram_size"] = cfg.serve.default_no_repeat_ngram_size
+        resolved["context_penalty_tokens"] = mm.extract_prior_assistant_tokens(msgs) or None
         return _sse_stream_response(
             prompt,
-            kwargs,
+            resolved,
             prefill_think=(req.enable_thinking is True),
         )
 

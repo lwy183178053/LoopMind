@@ -86,10 +86,11 @@ def test_real_artifacts_stage0_and_checkpoints_integrity() -> None:
     s1_final = ckpt_root / "stage1" / "final" / "model.safetensors"
     s1_latest_json = ckpt_root / "stage1" / "latest.json"
     if s1_latest_json.is_file():
-        s1_latest_rel = json.loads(s1_latest_json.read_text(encoding="utf-8")).get("rel_path", "step_001500")
+        s1_latest_rel = json.loads(s1_latest_json.read_text(encoding="utf-8")).get("rel_path", "final")
         s1_step = ckpt_root / "stage1" / s1_latest_rel / "model.safetensors"
     else:
-        s1_step = ckpt_root / "stage1" / "step_001500" / "model.safetensors"
+        # Slim cloud-pulled Stage 1 base only stores `stage1/final`
+        s1_step = s1_final
     s2_adapter = ckpt_root / "stage2" / "final" / "adapter" / "adapter_model.safetensors"
     s3_merged = ckpt_root / "stage3" / "merged_sft_base" / "model.safetensors"
     s3_adapter = ckpt_root / "stage3" / "final" / "adapter" / "adapter_model.safetensors"
@@ -349,14 +350,12 @@ def test_live_uvicorn_playwright_ui_e2e() -> None:
                 )
                 page.wait_for_selector("#model-modal", state="hidden", timeout=10000)
 
-                # Adjust generation parameters via popover
-                page.locator("#btn-params-popover").click()
-                page.wait_for_selector("#params-popover:not(.hidden)")
-                page.locator("#param-threshold").fill("0.55")
-                page.locator("#param-threshold").dispatch_event("input")
-                assert page.locator("#val-threshold").inner_text() == "0.55"
-                page.locator("#param-max-tokens").fill("24")
-                page.locator("#btn-close-params").click()
+                # Verify custom parameter popover is removed and 3-tier calibrated presets work cleanly
+                assert page.locator("#btn-params-popover").count() == 0
+                assert page.locator("#params-popover").count() == 0
+                assert page.locator("#effort-segmented [data-effort='custom']").count() == 0
+                page.locator("#effort-segmented [data-effort='low']").click()
+                assert "active" in (page.locator("#effort-segmented [data-effort='low']").get_attribute("class") or "")
 
                 # Enable per-token loop depth badges and send a prompt
                 page.locator("#btn-loop-badges").click()

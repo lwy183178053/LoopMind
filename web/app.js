@@ -4,27 +4,13 @@
 
   const STORAGE_KEY_SESSIONS = "myllm_chat_sessions_v1";
   const STORAGE_KEY_SIDEBAR = "myllm_sidebar_collapsed_v1";
-  const STORAGE_KEY_PARAMS = "myllm_infer_params_v2";
+  const STORAGE_KEY_PREFS = "myllm_ui_prefs_v3";
   const MAX_SAVED_SESSIONS = 50;
 
-  const EFFORT_PRESETS = {
-    low: 0.55,
-    medium: 0.78,
-    high: 0.92,
-  };
-
-  const DEFAULT_INFER_PARAMS = {
-    reasoningEffort: "medium",
-    threshold: 0.78,
-    maxTokens: 256,
-    temperature: 0.7,
-    topP: 0.9,
-    repPenalty: 1.15,
-    freqPenalty: 0.15,
-    topK: 50,
-    noRepeatNgram: 4,
-    enableThinking: false,
-    showLoopBadges: false,
+  const DEFAULT_EFFORT_META = {
+    low: { label: "快速", summary: "优先响应速度，简单词尽早退出循环" },
+    medium: { label: "均衡", summary: "速度与质量平衡（默认推荐）" },
+    high: { label: "深度", summary: "优先质量与深层循环思考" },
   };
 
   const BASE_EXAMPLE_PROMPTS = [
@@ -39,10 +25,9 @@
     activeSessionId: null,
     searchQuery: "",
     sidebarCollapsed: false,
-    mode: "chat", // "chat" | "raw"
-    ngramManuallyEdited: false,
+    mode: "chat", // "chat" | "raw" (auto-synced to loaded checkpoint stage)
     enableThinking: false,
-    reasoningEffort: "medium", // "low" | "medium" | "high" | "custom"
+    reasoningEffort: "medium", // "low" | "medium" | "high"
     showLoopBadges: false,
     activeStreams: new Map(), // sessionId -> { abortController, msg }
     isComposing: false,
@@ -97,26 +82,9 @@
     btnDeepThink: $("btn-deep-think"),
     effortSegmented: $("effort-segmented"),
     btnLoopBadges: $("btn-loop-badges"),
-    btnParamsPopover: $("btn-params-popover"),
     modeIndicator: $("mode-indicator"),
     btnWelcomePickModel: $("btn-welcome-pick-model"),
     footnoteHint: $("footnote-hint"),
-
-    paramsPopover: $("params-popover"),
-    btnResetParams: $("btn-reset-params"),
-    btnCloseParams: $("btn-close-params"),
-    modeChatBtn: $("mode-chat-btn"),
-    modeRawBtn: $("mode-raw-btn"),
-    paramThreshold: $("param-threshold"),
-    valThreshold: $("val-threshold"),
-    paramMaxTokens: $("param-max-tokens"),
-    paramTemp: $("param-temp"),
-    paramTopP: $("param-top-p"),
-    paramRepPenalty: $("param-rep-penalty"),
-    paramFreqPenalty: $("param-freq-penalty"),
-    paramTopK: $("param-top-k"),
-    paramNoRepeatNgram: $("param-no-repeat-ngram"),
-    paramSystemPrompt: $("param-system-prompt"),
 
     modelModal: $("model-modal"),
     btnCloseModal: $("btn-close-modal"),
@@ -821,6 +789,7 @@
       el.modalVramText.textContent = "当前未检测到可用 CUDA GPU（可使用 CPU 推理）";
       el.modalVramBar.style.width = "0%";
     }
+    renderEffortButtons();
   }
 
   function renderCheckpointList() {
@@ -1026,142 +995,57 @@
     }
   }
 
-  function saveParamsToStorage() {
+  function savePrefsToStorage() {
     try {
-      const p = getInferenceParams();
       localStorage.setItem(
-        STORAGE_KEY_PARAMS,
+        STORAGE_KEY_PREFS,
         JSON.stringify({
           reasoningEffort: state.reasoningEffort,
-          threshold: p.early_exit_threshold,
-          maxTokens: p.max_new_tokens,
-          temperature: p.temperature,
-          topP: p.top_p,
-          repPenalty: p.repetition_penalty,
-          freqPenalty: p.frequency_penalty,
-          topK: p.top_k,
-          noRepeatNgram: p.no_repeat_ngram_size,
           enableThinking: state.enableThinking,
           showLoopBadges: state.showLoopBadges,
-          ngramManuallyEdited: state.ngramManuallyEdited,
         })
       );
     } catch (_) {}
   }
 
-  function applyParamsToUI(cfg) {
-    const d = Object.assign({}, DEFAULT_INFER_PARAMS, cfg || {});
-    el.paramMaxTokens.value = String(d.maxTokens);
-    el.paramTemp.value = String(d.temperature);
-    el.paramTopP.value = String(d.topP);
-    el.paramRepPenalty.value = String(d.repPenalty);
-    if (el.paramFreqPenalty) {
-      el.paramFreqPenalty.value = String(d.freqPenalty);
-    }
-    if (el.paramTopK) {
-      el.paramTopK.value = String(d.topK);
-    }
-    if (el.paramNoRepeatNgram) {
-      el.paramNoRepeatNgram.value = String(d.noRepeatNgram);
-    }
-    state.enableThinking = Boolean(d.enableThinking);
-    state.showLoopBadges = Boolean(d.showLoopBadges);
-    state.ngramManuallyEdited = Boolean(d.ngramManuallyEdited);
-    if (el.btnLoopBadges) {
-      el.btnLoopBadges.classList.toggle("active", state.showLoopBadges);
-    }
-    if (d.reasoningEffort === "custom") {
-      state.reasoningEffort = "custom";
-      syncThresholdUI(d.threshold, true);
-      renderEffortButtons();
-    } else {
-      setReasoningEffort(d.reasoningEffort || "medium", false);
-    }
-    renderDeepThinkButton();
-  }
-
-  function loadParamsFromStorage() {
+  function loadPrefsFromStorage() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_PARAMS);
+      const raw = localStorage.getItem(STORAGE_KEY_PREFS);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
-          applyParamsToUI(parsed);
-          return;
+          const eff = String(parsed.reasoningEffort || "medium").toLowerCase();
+          state.reasoningEffort = eff === "low" || eff === "medium" || eff === "high" ? eff : "medium";
+          state.enableThinking = Boolean(parsed.enableThinking);
+          state.showLoopBadges = Boolean(parsed.showLoopBadges);
         }
       }
     } catch (_) {}
-    applyParamsToUI(DEFAULT_INFER_PARAMS);
-  }
-
-  function getInferenceParams() {
-    const parsedThr = parseFloat(el.paramThreshold.value);
-    const threshold = Math.min(0.99, Math.max(0.15, Number.isFinite(parsedThr) ? parsedThr : DEFAULT_INFER_PARAMS.threshold));
-    const maxNew = Math.min(2048, Math.max(8, parseInt(el.paramMaxTokens.value, 10) || DEFAULT_INFER_PARAMS.maxTokens));
-    const parsedTemp = parseFloat(el.paramTemp.value);
-    const temperature = Number.isFinite(parsedTemp) ? Math.min(2.0, Math.max(0.0, parsedTemp)) : DEFAULT_INFER_PARAMS.temperature;
-    const parsedTopP = parseFloat(el.paramTopP.value);
-    const topP = Number.isFinite(parsedTopP) ? Math.min(1.0, Math.max(0.05, parsedTopP)) : DEFAULT_INFER_PARAMS.topP;
-    const parsedRep = parseFloat(el.paramRepPenalty.value);
-    const repPen = Number.isFinite(parsedRep) ? Math.min(2.0, Math.max(1.0, parsedRep)) : DEFAULT_INFER_PARAMS.repPenalty;
-    const parsedFreq = el.paramFreqPenalty ? parseFloat(el.paramFreqPenalty.value) : DEFAULT_INFER_PARAMS.freqPenalty;
-    const freqPen = Number.isFinite(parsedFreq) ? Math.min(2.0, Math.max(0.0, parsedFreq)) : DEFAULT_INFER_PARAMS.freqPenalty;
-    const parsedTopK = el.paramTopK ? parseInt(el.paramTopK.value, 10) : DEFAULT_INFER_PARAMS.topK;
-    const topK = Number.isFinite(parsedTopK) ? Math.max(0, parsedTopK) : DEFAULT_INFER_PARAMS.topK;
-    const defaultNgram = DEFAULT_INFER_PARAMS.noRepeatNgram;
-    const parsedNgram = el.paramNoRepeatNgram ? parseInt(el.paramNoRepeatNgram.value, 10) : defaultNgram;
-    const noRepeatNgram = Number.isFinite(parsedNgram) ? Math.max(0, parsedNgram) : defaultNgram;
-    const sysPrompt = (el.paramSystemPrompt.value || "").trim() || null;
-
-    return {
-      early_exit_threshold: threshold,
-      max_new_tokens: maxNew,
-      temperature: temperature,
-      top_p: topP,
-      repetition_penalty: repPen,
-      frequency_penalty: freqPen,
-      top_k: topK,
-      no_repeat_ngram_size: noRepeatNgram,
-      system_prompt: sysPrompt,
-    };
-  }
-
-  function syncThresholdUI(val, keepEffortMode) {
-    const parsed = Number(val);
-    const clamped = Math.min(0.99, Math.max(0.15, Number.isFinite(parsed) ? parsed : 0.78));
-    el.paramThreshold.value = clamped.toFixed(2);
-    el.valThreshold.textContent = clamped.toFixed(2);
-    if (!keepEffortMode) {
-      let matched = "custom";
-      const keys = Object.keys(EFFORT_PRESETS);
-      for (let i = 0; i < keys.length; i++) {
-        if (Math.abs(EFFORT_PRESETS[keys[i]] - clamped) < 0.005) {
-          matched = keys[i];
-          break;
-        }
-      }
-      state.reasoningEffort = matched;
-      renderEffortButtons();
+    if (el.btnLoopBadges) {
+      el.btnLoopBadges.classList.toggle("active", state.showLoopBadges);
     }
+    renderEffortButtons();
+    renderDeepThinkButton();
   }
 
   function renderEffortButtons() {
     if (!el.effortSegmented) return;
+    const loadedPresets = (state.modelStatus && state.modelStatus.inference_presets) || {};
     el.effortSegmented.querySelectorAll(".effort-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.effort === state.reasoningEffort);
+      const key = btn.dataset.effort;
+      const meta = loadedPresets[key] || DEFAULT_EFFORT_META[key] || {};
+      const label = meta.label || btn.textContent;
+      const summary = meta.summary || "";
+      btn.textContent = label;
+      btn.title = summary ? (label + "：" + summary) : label;
+      btn.classList.toggle("active", key === state.reasoningEffort);
     });
   }
 
-  function setReasoningEffort(effort, openPopoverOnCustom) {
+  function setReasoningEffort(effort) {
     const norm = String(effort || "medium").toLowerCase();
-    state.reasoningEffort = norm === "low" || norm === "medium" || norm === "high" ? norm : "custom";
-    if (EFFORT_PRESETS[state.reasoningEffort] != null) {
-      syncThresholdUI(EFFORT_PRESETS[state.reasoningEffort], true);
-    }
+    state.reasoningEffort = norm === "low" || norm === "medium" || norm === "high" ? norm : "medium";
     renderEffortButtons();
-    if (state.reasoningEffort === "custom" && openPopoverOnCustom) {
-      toggleParamsPopover(true);
-    }
   }
 
   function renderDeepThinkButton() {
@@ -1207,13 +1091,8 @@
 
   function setChatMode(mode) {
     state.mode = mode === "raw" ? "raw" : "chat";
-    el.modeChatBtn.classList.toggle("active", state.mode === "chat");
-    el.modeRawBtn.classList.toggle("active", state.mode === "raw");
     el.modeIndicator.classList.toggle("hidden", state.mode !== "raw");
     el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀（如文段开头、代码片段或「问：...\\n答：」）..." : "给 LoopMind 发送消息";
-    if (!state.ngramManuallyEdited && el.paramNoRepeatNgram) {
-      el.paramNoRepeatNgram.value = String(DEFAULT_INFER_PARAMS.noRepeatNgram);
-    }
     renderDeepThinkButton();
     renderWelcomeHero();
   }
@@ -1260,8 +1139,6 @@
     }
     updateSendButtonState();
 
-    const params = getInferenceParams();
-    const useCustomThr = state.reasoningEffort === "custom";
     let endpoint;
     let payload;
     if (state.mode === "raw") {
@@ -1270,17 +1147,7 @@
       payload = {
         prompt: lastUser ? lastUser.content : "",
         reasoning_effort: state.reasoningEffort,
-        max_new_tokens: params.max_new_tokens,
-        temperature: params.temperature,
-        top_p: params.top_p,
-        repetition_penalty: params.repetition_penalty,
-        frequency_penalty: params.frequency_penalty,
-        top_k: params.top_k,
-        no_repeat_ngram_size: params.no_repeat_ngram_size,
       };
-      if (useCustomThr) {
-        payload.early_exit_threshold = params.early_exit_threshold;
-      }
     } else {
       const apiMessages = [];
       for (let i = 0; i < sess.messages.length; i++) {
@@ -1298,20 +1165,9 @@
       endpoint = "/api/infer/chat/stream";
       payload = {
         messages: apiMessages,
-        system_prompt: params.system_prompt,
         reasoning_effort: state.reasoningEffort,
         enable_thinking: state.enableThinking,
-        max_new_tokens: params.max_new_tokens,
-        temperature: params.temperature,
-        top_p: params.top_p,
-        repetition_penalty: params.repetition_penalty,
-        frequency_penalty: params.frequency_penalty,
-        top_k: params.top_k,
-        no_repeat_ngram_size: params.no_repeat_ngram_size,
       };
-      if (useCustomThr) {
-        payload.early_exit_threshold = params.early_exit_threshold;
-      }
     }
 
     let finalMeta = null;
@@ -1519,13 +1375,6 @@
     el.modelModal.classList.add("hidden");
   }
 
-  function toggleParamsPopover(forceOpen) {
-    const isHidden = el.paramsPopover.classList.contains("hidden");
-    const shouldOpen = typeof forceOpen === "boolean" ? forceOpen : isHidden;
-    el.paramsPopover.classList.toggle("hidden", !shouldOpen);
-    el.btnParamsPopover.classList.toggle("active", shouldOpen);
-  }
-
   // ==================== Event Bindings ====================
 
   function bindEvents() {
@@ -1588,7 +1437,7 @@
       renderCheckpointList();
     });
 
-    // Composer toggles & params
+    // Composer toggles (3-tier calibrated presets + Deep Think + Loop Depth)
     el.btnDeepThink.addEventListener("click", () => {
       if (state.mode === "raw") {
         showToast("深度思考开关仅在「多轮对话」模式下生效（纯底座续写无思考标签）");
@@ -1596,79 +1445,29 @@
       }
       state.enableThinking = !state.enableThinking;
       renderDeepThinkButton();
-      saveParamsToStorage();
+      savePrefsToStorage();
     });
 
     if (el.effortSegmented) {
       el.effortSegmented.addEventListener("click", (e) => {
         const btn = e.target.closest(".effort-btn");
         if (!btn) return;
-        setReasoningEffort(btn.dataset.effort, true);
-        saveParamsToStorage();
+        setReasoningEffort(btn.dataset.effort);
+        savePrefsToStorage();
       });
     }
 
     el.btnLoopBadges.addEventListener("click", () => {
       state.showLoopBadges = !state.showLoopBadges;
       el.btnLoopBadges.classList.toggle("active", state.showLoopBadges);
-      saveParamsToStorage();
+      savePrefsToStorage();
       renderChatView(true);
-    });
-
-    el.btnParamsPopover.addEventListener("click", (e) => {
-      e.stopPropagation();
-      toggleParamsPopover();
-    });
-
-    if (el.btnResetParams) {
-      el.btnResetParams.addEventListener("click", () => {
-        applyParamsToUI(DEFAULT_INFER_PARAMS);
-        el.paramSystemPrompt.value = "";
-        saveParamsToStorage();
-        showToast("已恢复默认推理参数");
-      });
-    }
-
-    el.btnCloseParams.addEventListener("click", () => toggleParamsPopover(false));
-
-    el.modeChatBtn.addEventListener("click", () => setChatMode("chat"));
-    el.modeRawBtn.addEventListener("click", () => setChatMode("raw"));
-
-    el.paramThreshold.addEventListener("input", () => {
-      syncThresholdUI(el.paramThreshold.value);
-      saveParamsToStorage();
-    });
-
-    [el.paramMaxTokens, el.paramTemp, el.paramTopP, el.paramRepPenalty, el.paramFreqPenalty, el.paramTopK].forEach((inp) => {
-      if (!inp) return;
-      inp.addEventListener("change", saveParamsToStorage);
-    });
-
-    if (el.paramNoRepeatNgram) {
-      const markNgramEdited = () => {
-        state.ngramManuallyEdited = true;
-        saveParamsToStorage();
-      };
-      el.paramNoRepeatNgram.addEventListener("input", markNgramEdited);
-      el.paramNoRepeatNgram.addEventListener("change", markNgramEdited);
-    }
-
-    document.addEventListener("click", (e) => {
-      if (
-        !el.paramsPopover.classList.contains("hidden") &&
-        !el.paramsPopover.contains(e.target) &&
-        !el.btnParamsPopover.contains(e.target)
-      ) {
-        toggleParamsPopover(false);
-      }
     });
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         if (!el.modelModal.classList.contains("hidden")) {
           closeModal();
-        } else if (!el.paramsPopover.classList.contains("hidden")) {
-          toggleParamsPopover(false);
         }
       }
     });
@@ -1711,7 +1510,7 @@
     loadSessionsFromStorage();
     applySidebarState();
     setChatMode("chat");
-    loadParamsFromStorage();
+    loadPrefsFromStorage();
     bindEvents();
     renderHistorySidebar();
     renderChatView();

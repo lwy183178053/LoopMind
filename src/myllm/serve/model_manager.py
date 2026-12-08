@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
+import yaml
 from peft import PeftModel
 from safetensors import safe_open
 from safetensors.torch import load_file as safetensors_load_file
@@ -26,7 +27,115 @@ REASONING_EFFORT_THRESHOLDS: Dict[str, float] = {
     "high": 0.92,
 }
 
+_BUILTIN_DEFAULT_PRESETS: Dict[str, Dict[str, Any]] = {
+    "low": {
+        "label": "快速",
+        "summary": "优先响应速度，简单词尽早退出循环",
+        "early_exit_threshold": 0.55,
+        "temperature": 0.55,
+        "top_p": 0.88,
+        "top_k": 40,
+        "repetition_penalty": 1.15,
+        "frequency_penalty": 0.15,
+        "no_repeat_ngram_size": 4,
+        "max_new_tokens": 256,
+    },
+    "medium": {
+        "label": "均衡",
+        "summary": "速度与质量平衡（默认推荐）",
+        "early_exit_threshold": 0.78,
+        "temperature": 0.65,
+        "top_p": 0.90,
+        "top_k": 50,
+        "repetition_penalty": 1.15,
+        "frequency_penalty": 0.15,
+        "no_repeat_ngram_size": 4,
+        "max_new_tokens": 512,
+    },
+    "high": {
+        "label": "深度",
+        "summary": "优先质量与深层循环思考",
+        "early_exit_threshold": 0.92,
+        "temperature": 0.55,
+        "top_p": 0.92,
+        "top_k": 50,
+        "repetition_penalty": 1.15,
+        "frequency_penalty": 0.15,
+        "no_repeat_ngram_size": 4,
+        "max_new_tokens": 1024,
+    },
+}
+
 _THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def load_inference_presets_file(presets_path: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Load unified per-model inference presets from `configs/inference_presets.yaml`."""
+    candidates: List[Path] = []
+    if presets_path is not None:
+        candidates.append(Path(presets_path))
+    candidates.append(Path("configs/inference_presets.yaml"))
+    candidates.append(Path(__file__).resolve().parents[3] / "configs" / "inference_presets.yaml")
+    for p in candidates:
+        if p.is_file():
+            try:
+                raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+            except Exception:
+                pass
+    return {"default": {"presets": _BUILTIN_DEFAULT_PRESETS}, "models": {}}
+
+
+def match_model_inference_presets(
+    model_cfg: Optional[ModelConfig],
+    presets_doc: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve the active model's 3-tier (`low`/`medium`/`high`) inference preset bundle."""
+    doc = presets_doc if isinstance(presets_doc, dict) else load_inference_presets_file()
+    default_presets = (
+        (doc.get("default") or {}).get("presets")
+        if isinstance(doc.get("default"), dict)
+        else None
+    ) or _BUILTIN_DEFAULT_PRESETS
+
+    if model_cfg is not None and isinstance(doc.get("models"), dict):
+        m_name = str(getattr(model_cfg, "model_name", ""))
+        m_dim = int(getattr(model_cfg, "d_model", 0))
+        m_seq = int(getattr(model_cfg, "max_seq_len", 0))
+        for profile_key, entry in doc["models"].items():
+            if not isinstance(entry, dict):
+                continue
+            rule = entry.get("match") or {}
+            if not isinstance(rule, dict):
+                continue
+            if "model_name" in rule and str(rule["model_name"]) != m_name:
+                continue
+            if "d_model" in rule and int(rule["d_model"]) != m_dim:
+                continue
+            if "max_seq_len_lte" in rule and not (m_seq <= int(rule["max_seq_len_lte"])):
+                continue
+            if "max_seq_len_gt" in rule and not (m_seq > int(rule["max_seq_len_gt"])):
+                continue
+            presets = entry.get("presets")
+            if isinstance(presets, dict) and all(k in presets for k in ("low", "medium", "high")):
+                return {
+                    "profile_key": str(profile_key),
+                    "calibrated_on": str(entry.get("calibrated_on", "")),
+                    "presets": {
+                        k: {**_BUILTIN_DEFAULT_PRESETS[k], **dict(presets[k])}
+                        for k in ("low", "medium", "high")
+                    },
+                }
+
+    return {
+        "profile_key": "default",
+        "calibrated_on": "default",
+        "presets": {
+            k: {**_BUILTIN_DEFAULT_PRESETS[k], **dict(default_presets.get(k, {}))}
+            for k in ("low", "medium", "high")
+        },
+    }
 
 
 def strip_thinking_for_history(text: str) -> str:
@@ -129,7 +238,7 @@ def _resolve_existing_path(
 class ModelManager:
     """Thread-safe checkpoint browser, model/LoRA loader, VRAM unloader, and inference engine."""
 
-    def __init__(self, config: Optional[AppConfig] = None) -> None:
+    def __init__(self, config: Optional[AppConfig] = None, presets_path: Optional[str | Path] = None) -> None:
         self.config = config or AppConfig()
         self._lock = threading.RLock()
         self._meta_lock = threading.RLock()
@@ -138,6 +247,68 @@ class ModelManager:
         self.device: Optional[torch.device] = None
         self.dtype: Optional[torch.dtype] = None
         self._loaded_info: Optional[Dict[str, Any]] = None
+        self._presets_path = presets_path
+        self._active_preset_bundle: Dict[str, Any] = match_model_inference_presets(
+            None, load_inference_presets_file(presets_path)
+        )
+
+    def get_active_preset_bundle(self) -> Dict[str, Any]:
+        with self._meta_lock:
+            return {
+                "profile_key": self._active_preset_bundle["profile_key"],
+                "calibrated_on": self._active_preset_bundle["calibrated_on"],
+                "presets": {k: dict(v) for k, v in self._active_preset_bundle["presets"].items()},
+            }
+
+    def resolve_inference_params(
+        self,
+        reasoning_effort: Optional[str] = None,
+        early_exit_threshold: Optional[float] = None,
+        max_new_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        top_k: Optional[int] = None,
+        no_repeat_ngram_size: Optional[int] = None,
+        frequency_penalty: Optional[float] = None,
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """
+        Resolve effective sampling + early-exit parameters from the active model's
+        `configs/inference_presets.yaml` tier (`low`/`medium`/`high`), while letting any
+        explicitly provided API argument override the preset.
+        """
+        effort_norm = str(reasoning_effort).strip().lower() if reasoning_effort else None
+        bundle = self.get_active_preset_bundle()
+        presets = bundle["presets"]
+
+        preset: Optional[Dict[str, Any]] = presets.get(effort_norm) if effort_norm in presets else None
+        if early_exit_threshold is not None:
+            eff_thr: Optional[float] = float(early_exit_threshold)
+            eff_label = effort_norm or "custom"
+        elif preset is not None:
+            eff_thr = float(preset["early_exit_threshold"])
+            eff_label = effort_norm
+        else:
+            eff_thr, eff_label = resolve_early_exit_threshold(effort_norm, None)
+
+        def _pick(explicit: Any, key: str) -> Any:
+            if explicit is not None:
+                return explicit
+            if preset is not None and key in preset:
+                return preset[key]
+            return None
+
+        resolved = {
+            "early_exit_threshold": eff_thr,
+            "max_new_tokens": _pick(max_new_tokens, "max_new_tokens"),
+            "temperature": _pick(temperature, "temperature"),
+            "top_p": _pick(top_p, "top_p"),
+            "repetition_penalty": _pick(repetition_penalty, "repetition_penalty"),
+            "top_k": _pick(top_k, "top_k"),
+            "no_repeat_ngram_size": _pick(no_repeat_ngram_size, "no_repeat_ngram_size"),
+            "frequency_penalty": _pick(frequency_penalty, "frequency_penalty"),
+        }
+        return resolved, eff_label
 
     @staticmethod
     def get_vram_stats() -> Dict[str, Any]:
@@ -535,13 +706,18 @@ class ModelManager:
             else:
                 stage_label = ckpt.parent.name
 
+            preset_bundle = match_model_inference_presets(
+                model_cfg, load_inference_presets_file(self._presets_path)
+            )
             with self._meta_lock:
                 self.model = model
                 self.tokenizer = tokenizer
                 self.device = target_device
                 self.dtype = target_dtype
+                self._active_preset_bundle = preset_bundle
                 self._loaded_info = {
                     "loaded": True,
+                    "model_name": model_cfg.model_name,
                     "checkpoint_path": str(ckpt.resolve()),
                     "base_path": str(base_dir.resolve()),
                     "lora_path": str(adapter_dir.resolve()) if adapter_dir is not None else None,
@@ -554,6 +730,16 @@ class ModelManager:
                     "max_seq_len": model_cfg.max_seq_len,
                     "n_loops": model_cfg.n_loops,
                     "param_count": sum(p.numel() for p in model.parameters()),
+                    "preset_profile_key": preset_bundle["profile_key"],
+                    "calibrated_on": preset_bundle["calibrated_on"],
+                    "inference_presets": {
+                        k: {
+                            "label": v.get("label", k),
+                            "summary": v.get("summary", ""),
+                            "early_exit_threshold": v.get("early_exit_threshold"),
+                        }
+                        for k, v in preset_bundle["presets"].items()
+                    },
                 }
                 loaded_snapshot = dict(self._loaded_info)
             return {
@@ -573,6 +759,9 @@ class ModelManager:
                 self.device = None
                 self.dtype = None
                 self._loaded_info = None
+                self._active_preset_bundle = match_model_inference_presets(
+                    None, load_inference_presets_file(self._presets_path)
+                )
             if old_model is not None:
                 try:
                     del old_model

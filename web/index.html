@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LoopMind · 灵环极简对话</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/styles.css?v=3" />
+  <link rel="stylesheet" href="/styles.css?v=4" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -126,76 +126,6 @@
 
         <!-- Floating DeepSeek-style Composer Card -->
         <div class="composer-outer">
-          <!-- Floating Generation Parameters Popover -->
-          <div id="params-popover" class="params-popover hidden" role="dialog" aria-label="生成参数设置">
-            <div class="popover-head">
-              <span class="popover-title">推理与循环参数</span>
-              <div class="popover-head-actions">
-                <button id="btn-reset-params" class="popover-reset-btn" type="button" title="恢复默认采样与早停参数">重置默认</button>
-                <button id="btn-close-params" class="icon-btn small" type="button" aria-label="关闭参数面板">×</button>
-              </div>
-            </div>
-
-            <div class="popover-mode-row">
-              <span class="popover-label">输入模式</span>
-              <div class="segmented" role="tablist">
-                <button id="mode-chat-btn" class="seg-btn active" type="button" data-mode="chat">多轮对话</button>
-                <button id="mode-raw-btn" class="seg-btn" type="button" data-mode="raw">底座续写</button>
-              </div>
-            </div>
-
-            <div class="popover-field">
-              <div class="popover-field-head">
-                <label for="param-threshold" class="popover-label">循环早停阈值（Custom 调试）</label>
-                <span id="val-threshold" class="popover-val">0.78</span>
-              </div>
-              <input id="param-threshold" class="range-input" type="range" min="0.15" max="0.99" step="0.01" value="0.78" />
-              <div class="popover-scale">
-                <span>0.15 极速</span>
-                <span>Low 0.55</span>
-                <span>Med 0.78</span>
-                <span>High 0.92</span>
-              </div>
-            </div>
-
-            <div class="popover-grid">
-              <label class="popover-num-field">
-                <span>Max Tokens</span>
-                <input id="param-max-tokens" type="number" min="8" max="2048" step="8" value="256" />
-              </label>
-              <label class="popover-num-field">
-                <span>Temperature</span>
-                <input id="param-temp" type="number" min="0" max="2" step="0.05" value="0.7" />
-              </label>
-              <label class="popover-num-field">
-                <span>Top-P</span>
-                <input id="param-top-p" type="number" min="0.05" max="1" step="0.05" value="0.9" />
-              </label>
-              <label class="popover-num-field">
-                <span>Rep Penalty</span>
-                <input id="param-rep-penalty" type="number" min="1" max="2" step="0.05" value="1.15" />
-              </label>
-              <label class="popover-num-field">
-                <span>Freq Penalty</span>
-                <input id="param-freq-penalty" type="number" min="0" max="2" step="0.05" value="0.15" />
-              </label>
-              <label class="popover-num-field">
-                <span>Top-K</span>
-                <input id="param-top-k" type="number" min="0" max="500" step="1" value="50" />
-              </label>
-            </div>
-
-            <div class="popover-ngram-row">
-              <label for="param-no-repeat-ngram" class="popover-label">No-Repeat N-Gram <span class="popover-subhint">（防复读/跨轮抄袭，0 关闭）</span></label>
-              <input id="param-no-repeat-ngram" class="popover-inline-num" type="number" min="0" max="16" step="1" value="4" />
-            </div>
-
-            <div class="popover-field">
-              <label for="param-system-prompt" class="popover-label">System Prompt（可选）</label>
-              <textarea id="param-system-prompt" class="popover-textarea" rows="1" placeholder="留空则使用默认对话格式"></textarea>
-            </div>
-          </div>
-
           <div id="composer-card" class="composer-card">
             <textarea
               id="chat-input"
@@ -207,20 +137,19 @@
 
             <div class="composer-toolbar">
               <div class="composer-pills">
-                <button id="btn-deep-think" class="toggle-pill" type="button" title="独立开关：控制是否输出显式思考过程（仅多轮对话生效）">
+                <button id="btn-deep-think" class="toggle-pill" type="button" title="控制是否输出显式思考过程（仅多轮对话生效）">
                   <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="9" cy="9" r="6.5" />
                     <path d="M9 5.5V9L11.5 10.5" />
                   </svg>
                   <span>深度思考</span>
                 </button>
-                <div id="effort-segmented" class="effort-pill-group" role="group" aria-label="循环思考强度档位">
-                  <button class="effort-btn" type="button" data-effort="low" title="低循环强度 · 早停阈值 0.55（更快）">Low</button>
-                  <button class="effort-btn active" type="button" data-effort="medium" title="标准循环强度 · 早停阈值 0.78（均衡）">Medium</button>
-                  <button class="effort-btn" type="button" data-effort="high" title="高循环强度 · 早停阈值 0.92（更深思考）">High</button>
-                  <button class="effort-btn" type="button" data-effort="custom" title="自定义循环阈值与采样参数（内部测试）">Custom</button>
+                <div id="effort-segmented" class="effort-pill-group" role="group" aria-label="思考程度档位">
+                  <button class="effort-btn" type="button" data-effort="low" title="快速：优先响应速度，简单词尽早退出循环">快速</button>
+                  <button class="effort-btn active" type="button" data-effort="medium" title="均衡：速度与质量平衡（默认推荐）">均衡</button>
+                  <button class="effort-btn" type="button" data-effort="high" title="深度：优先质量与深层循环思考">深度</button>
                 </div>
-                <button id="btn-loop-badges" class="toggle-pill" type="button" title="按 Token 显示 1~4 轮循环早停深度">
+                <button id="btn-loop-badges" class="toggle-pill" type="button" title="按 Token 显示循环早停深度">
                   <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M13.5 6.5A5 5 0 0 0 4.8 5.2" />
                     <path d="M4.5 11.5A5 5 0 0 0 13.2 12.8" />
@@ -228,14 +157,6 @@
                     <path d="M4.5 14.2V11.3H7.4" />
                   </svg>
                   <span>循环深度</span>
-                </button>
-                <button id="btn-params-popover" class="toggle-pill" type="button" title="展开内部测试参数与续写模式">
-                  <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M3 5.5H15M3 12.5H15" />
-                    <circle cx="6.5" cy="5.5" r="1.8" fill="currentColor" />
-                    <circle cx="11.5" cy="12.5" r="1.8" fill="currentColor" />
-                  </svg>
-                  <span>参数</span>
                 </button>
               </div>
 
@@ -319,6 +240,6 @@
   <!-- Subtle Floating Toast -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/app.js?v=3"></script>
+  <script src="/app.js?v=4"></script>
 </body>
 </html>
