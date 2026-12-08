@@ -966,8 +966,12 @@ class MyLLMLoopMoE(nn.Module):
         no_repeat_ngram_size: int = 0,
         frequency_penalty: float = 0.0,
         repetition_window: int = 0,
+        context_penalty_tokens: Optional[Sequence[int]] = None,
+        protected_token_ids: Optional[Sequence[int]] = None,
     ) -> int:
         next_logits = logits[0].float().clone()
+        vocab_limit = next_logits.numel()
+        protected = set(protected_token_ids) if protected_token_ids else set()
 
         rep_win = int(repetition_window)
         window_history = (
@@ -975,34 +979,51 @@ class MyLLMLoopMoE(nn.Module):
             if rep_win > 0 and len(generated_history) > rep_win
             else generated_history
         )
+        ctx_tokens: List[int] = (
+            [int(t) for t in context_penalty_tokens if 0 <= int(t) < vocab_limit and int(t) not in protected]
+            if context_penalty_tokens
+            else []
+        )
 
-        if repetition_penalty != 1.0 and len(window_history) > 0:
-            unique_ids = torch.tensor(
-                list(set(window_history)),
-                device=next_logits.device,
-                dtype=torch.long,
-            )
-            scores = next_logits[unique_ids]
-            scores = torch.where(
-                scores < 0,
-                scores * repetition_penalty,
-                scores / repetition_penalty,
-            )
-            next_logits[unique_ids] = scores
+        if repetition_penalty != 1.0 and (len(window_history) > 0 or len(ctx_tokens) > 0):
+            rep_set = {
+                int(t) for t in window_history if 0 <= int(t) < vocab_limit and int(t) not in protected
+            }
+            rep_set.update(ctx_tokens)
+            if rep_set:
+                unique_ids = torch.tensor(
+                    list(rep_set),
+                    device=next_logits.device,
+                    dtype=torch.long,
+                )
+                scores = next_logits[unique_ids]
+                scores = torch.where(
+                    scores < 0,
+                    scores * repetition_penalty,
+                    scores / repetition_penalty,
+                )
+                next_logits[unique_ids] = scores
 
-        if frequency_penalty != 0.0 and len(window_history) > 0:
-            counts = Counter(window_history)
-            freq_ids = torch.tensor(
-                list(counts.keys()),
-                device=next_logits.device,
-                dtype=torch.long,
-            )
-            freq_vals = torch.tensor(
-                list(counts.values()),
-                device=next_logits.device,
-                dtype=next_logits.dtype,
-            )
-            next_logits[freq_ids] = next_logits[freq_ids] - float(frequency_penalty) * freq_vals
+        if frequency_penalty != 0.0 and (len(window_history) > 0 or len(ctx_tokens) > 0):
+            weighted_counts: Dict[int, float] = {}
+            for tid, cnt in Counter(window_history).items():
+                if 0 <= int(tid) < vocab_limit and int(tid) not in protected:
+                    weighted_counts[int(tid)] = weighted_counts.get(int(tid), 0.0) + float(cnt)
+            if ctx_tokens:
+                for tid, cnt in Counter(ctx_tokens).items():
+                    weighted_counts[tid] = weighted_counts.get(tid, 0.0) + 0.5 * float(min(cnt, 3))
+            if weighted_counts:
+                freq_ids = torch.tensor(
+                    list(weighted_counts.keys()),
+                    device=next_logits.device,
+                    dtype=torch.long,
+                )
+                freq_vals = torch.tensor(
+                    list(weighted_counts.values()),
+                    device=next_logits.device,
+                    dtype=next_logits.dtype,
+                )
+                next_logits[freq_ids] = next_logits[freq_ids] - float(frequency_penalty) * freq_vals
 
         ngram_n = int(no_repeat_ngram_size)
         if ngram_n >= 2 and len(generated_history) >= ngram_n - 1:
@@ -1013,8 +1034,15 @@ class MyLLMLoopMoE(nn.Module):
                 for i in range(len(generated_history) - prefix_len)
                 if tuple(generated_history[i : i + prefix_len]) == suffix
             }
-            vocab_limit = next_logits.numel()
-            valid_banned = [tid for tid in banned_tokens if 0 <= tid < vocab_limit]
+            if ctx_tokens and len(ctx_tokens) >= ngram_n:
+                for i in range(len(ctx_tokens) - prefix_len):
+                    if tuple(ctx_tokens[i : i + prefix_len]) == suffix:
+                        cand_tok = ctx_tokens[i + prefix_len]
+                        if cand_tok not in protected:
+                            banned_tokens.add(cand_tok)
+            valid_banned = [
+                tid for tid in banned_tokens if 0 <= tid < vocab_limit and tid not in protected
+            ]
             if valid_banned:
                 banned_idx = torch.tensor(valid_banned, device=next_logits.device, dtype=torch.long)
                 candidate_logits = next_logits.clone()
@@ -1065,6 +1093,7 @@ class MyLLMLoopMoE(nn.Module):
         no_repeat_ngram_size: int = 0,
         frequency_penalty: float = 0.0,
         repetition_window: int = 0,
+        context_penalty_tokens: Optional[Sequence[int]] = None,
     ) -> Iterator[Tuple[int, int]]:
         """Yield `(token_id, exit_step)` incrementally one token at a time (batch_size=1)."""
         if input_ids.ndim == 1:
@@ -1080,6 +1109,16 @@ class MyLLMLoopMoE(nn.Module):
                 if eos_token_ids is not None
                 else {self.config.eos_token_id, self.config.im_end_token_id}
             )
+            protected_ids = stop_ids | {
+                self.config.pad_token_id,
+                self.config.bos_token_id,
+                self.config.eos_token_id,
+                self.config.im_start_token_id,
+                self.config.im_end_token_id,
+                self.config.unk_token_id,
+                self.config.think_start_token_id,
+                self.config.think_end_token_id,
+            }
 
             out = self.forward_inference(
                 input_ids,
@@ -1103,6 +1142,8 @@ class MyLLMLoopMoE(nn.Module):
                     no_repeat_ngram_size=no_repeat_ngram_size,
                     frequency_penalty=frequency_penalty,
                     repetition_window=repetition_window,
+                    context_penalty_tokens=context_penalty_tokens,
+                    protected_token_ids=protected_ids,
                 )
                 if next_id in stop_ids:
                     break
@@ -1142,6 +1183,7 @@ class MyLLMLoopMoE(nn.Module):
         no_repeat_ngram_size: int = 0,
         frequency_penalty: float = 0.0,
         repetition_window: int = 0,
+        context_penalty_tokens: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
@@ -1156,6 +1198,16 @@ class MyLLMLoopMoE(nn.Module):
                 if eos_token_ids is not None
                 else {self.config.eos_token_id, self.config.im_end_token_id}
             )
+            protected_ids = stop_ids | {
+                self.config.pad_token_id,
+                self.config.bos_token_id,
+                self.config.eos_token_id,
+                self.config.im_start_token_id,
+                self.config.im_end_token_id,
+                self.config.unk_token_id,
+                self.config.think_start_token_id,
+                self.config.think_end_token_id,
+            }
 
             out = self.forward_inference(
                 input_ids,
@@ -1183,6 +1235,8 @@ class MyLLMLoopMoE(nn.Module):
                     no_repeat_ngram_size=no_repeat_ngram_size,
                     frequency_penalty=frequency_penalty,
                     repetition_window=repetition_window,
+                    context_penalty_tokens=context_penalty_tokens,
+                    protected_token_ids=protected_ids,
                 )
                 if next_id in stop_ids:
                     break

@@ -178,14 +178,19 @@ def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path) -> None:
         assert r_html.status_code == 200
         assert "LoopMind" in r_html.text
         assert 'id="param-top-k"' in r_html.text
+        assert 'id="param-freq-penalty"' in r_html.text
         assert 'id="param-no-repeat-ngram"' in r_html.text
+        assert 'id="btn-reset-params"' in r_html.text
         assert 'id="welcome-subtitle"' in r_html.text
         assert 'id="welcome-examples"' in r_html.text
         assert '<link rel="icon" href="data:,"' in r_html.text
         assert not re.search(r"https?://", r_html.text, re.IGNORECASE)
+        assert "no-cache" in r_html.headers.get("cache-control", "").lower()
 
-        assert client.get("/styles.css").status_code == 200
-        assert client.get("/app.js").status_code == 200
+        r_css = client.get("/styles.css")
+        r_js = client.get("/app.js")
+        assert r_css.status_code == 200 and "no-cache" in r_css.headers.get("cache-control", "").lower()
+        assert r_js.status_code == 200 and "no-cache" in r_js.headers.get("cache-control", "").lower()
 
         r_health = client.get("/api/health")
         assert r_health.status_code == 200
@@ -726,5 +731,37 @@ def test_web_and_openai_sampling_params_wiring_and_validation(tmp_path: Path) ->
         assert res_pos_gen["completion_tokens"] <= 3
         res_pos_chat = mm.chat([{"role": "user", "content": "Hi"}], None, 0.8, 3, 0.0, 0.9, 1.1, None, 42, False)
         assert res_pos_chat["completion_tokens"] <= 3
+
+        # Lower custom threshold bound (0.15..0.99) and multi-turn <think> history sanitization
+        r_low_thr = client.post(
+            "/api/infer/chat",
+            json={
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "<think>\ninternal\n</think>\nFinal answer."},
+                    {"role": "user", "content": "More?"},
+                    {"role": "assistant", "content": "<think>\n"},
+                    {"role": "user", "content": "Hi again"},
+                ],
+                "early_exit_threshold": 0.20,
+                "max_new_tokens": 4,
+                "temperature": 0.0,
+            },
+        )
+        assert r_low_thr.status_code == 200, r_low_thr.text
+        assert r_low_thr.json()["early_exit_threshold"] == pytest.approx(0.20)
+        prompt_clean = mm.build_chat_prompt(
+            [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "content": "<think>\nsecret</think>\nVisible reply"},
+                {"role": "user", "content": "Q2"},
+                {"role": "assistant", "content": "<think>\n"},
+                {"role": "user", "content": "Q3"},
+            ],
+            enable_thinking=False,
+        )
+        assert "<think>" not in prompt_clean and "secret" not in prompt_clean
+        assert "Visible reply" in prompt_clean
+        assert len(mm.extract_prior_assistant_tokens([{"role": "assistant", "content": "Visible reply"}])) > 0
 
         assert client.post("/api/model/unload").status_code == 200

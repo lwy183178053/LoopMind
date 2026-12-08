@@ -26,6 +26,22 @@ REASONING_EFFORT_THRESHOLDS: Dict[str, float] = {
     "high": 0.92,
 }
 
+_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def strip_thinking_for_history(text: str) -> str:
+    """
+    Strip `<think>...</think>` blocks (and any unclosed `<think>` / stray `</think>` tags)
+    from prior assistant turns so multi-turn chat history never leaks internal CoT or
+    traps subsequent turns inside an unclosed `<think>` block.
+    """
+    s = str(text or "")
+    if "<think>" not in s and "</think>" not in s:
+        return s.strip()
+    cleaned = _THINK_CLOSED_RE.sub("", s)
+    cleaned = cleaned.replace("<think>", "").replace("</think>", "")
+    return cleaned.strip()
+
 
 def resolve_early_exit_threshold(
     reasoning_effort: Optional[str] = None,
@@ -654,7 +670,7 @@ class ModelManager:
             if early_exit_threshold is not None
             else float(self.config.serve.default_early_exit_threshold)
         )
-        thr = max(0.30, min(0.99, thr))
+        thr = max(0.15, min(0.99, thr))
         max_new = (
             int(max_new_tokens)
             if max_new_tokens is not None
@@ -721,18 +737,41 @@ class ModelManager:
         ):
             normalized.append({"role": "system", "content": system_prompt})
         for msg in messages:
-            normalized.append(
-                {
-                    "role": str(msg.get("role", "user")).strip(),
-                    "content": str(msg.get("content", "")),
-                }
-            )
+            role = str(msg.get("role", "user")).strip()
+            content = str(msg.get("content", ""))
+            if role == "assistant":
+                content = strip_thinking_for_history(content)
+                if not content:
+                    continue
+            normalized.append({"role": role, "content": content})
         prompt = tok.apply_chat_template(
             normalized, add_generation_prompt=True
         )
         if enable_thinking is True:
             prompt += "<think>\n"
         return prompt
+
+    def extract_prior_assistant_tokens(
+        self,
+        messages: Sequence[Dict[str, str]],
+        max_tokens: int = 256,
+    ) -> List[int]:
+        """Encode recent prior assistant turns (stripped of `<think>` and special IDs <= 7) for multi-turn anti-echo."""
+        with self._meta_lock:
+            tok = self.tokenizer
+        if tok is None or max_tokens <= 0:
+            return []
+        prior_parts: List[str] = []
+        for msg in messages:
+            if str(msg.get("role", "")).strip() == "assistant":
+                cleaned = strip_thinking_for_history(str(msg.get("content", "")))
+                if cleaned:
+                    prior_parts.append(cleaned)
+        if not prior_parts:
+            return []
+        joined = "\n".join(prior_parts)
+        ids = [int(t) for t in tok.encode(joined, add_bos=False, add_eos=False) if int(t) > 7]
+        return ids[-max_tokens:] if len(ids) > max_tokens else ids
 
     @torch.inference_mode()
     def generate(
@@ -748,6 +787,7 @@ class ModelManager:
         top_k: Optional[int] = None,
         no_repeat_ngram_size: Optional[int] = None,
         frequency_penalty: Optional[float] = None,
+        context_penalty_tokens: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             if self.model is None or self.tokenizer is None or self.device is None:
@@ -783,22 +823,25 @@ class ModelManager:
             token_ids: List[int] = []
             exit_steps: List[int] = []
             hit_stop_str = False
-            for tid, estep in stream_fn(
-                input_ids,
-                max_new_tokens=max_new,
-                temperature=temp,
-                top_p=tp,
-                repetition_penalty=rep,
-                early_exit_threshold=thr,
-                eos_token_ids=(
+            stream_kwargs: Dict[str, Any] = {
+                "max_new_tokens": max_new,
+                "temperature": temp,
+                "top_p": tp,
+                "repetition_penalty": rep,
+                "early_exit_threshold": thr,
+                "eos_token_ids": (
                     self.tokenizer.eos_token_id,
                     self.tokenizer.im_end_token_id,
                 ),
-                top_k=tk,
-                no_repeat_ngram_size=ngram,
-                frequency_penalty=freq_pen,
-                repetition_window=rep_win,
-            ):
+                "top_k": tk,
+                "no_repeat_ngram_size": ngram,
+                "frequency_penalty": freq_pen,
+                "repetition_window": rep_win,
+            }
+            if context_penalty_tokens:
+                stream_kwargs["context_penalty_tokens"] = context_penalty_tokens
+
+            for tid, estep in stream_fn(input_ids, **stream_kwargs):
                 token_ids.append(int(tid))
                 exit_steps.append(int(estep))
                 if stop_seqs:
@@ -864,6 +907,7 @@ class ModelManager:
         top_k: Optional[int] = None,
         no_repeat_ngram_size: Optional[int] = None,
         frequency_penalty: Optional[float] = None,
+        context_penalty_tokens: Optional[Sequence[int]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Yield incremental delta events `{"type": "delta", "delta": ..., "exit_step": ...}` and a final `done` event."""
         if cancel_event is not None and cancel_event.is_set():
@@ -908,22 +952,25 @@ class ModelManager:
             hit_stop_str = False
             full_vis = ""
 
-            for tid, estep in stream_fn(
-                input_ids,
-                max_new_tokens=max_new,
-                temperature=temp,
-                top_p=tp,
-                repetition_penalty=rep,
-                early_exit_threshold=thr,
-                eos_token_ids=(
+            stream_kwargs: Dict[str, Any] = {
+                "max_new_tokens": max_new,
+                "temperature": temp,
+                "top_p": tp,
+                "repetition_penalty": rep,
+                "early_exit_threshold": thr,
+                "eos_token_ids": (
                     self.tokenizer.eos_token_id,
                     self.tokenizer.im_end_token_id,
                 ),
-                top_k=tk,
-                no_repeat_ngram_size=ngram,
-                frequency_penalty=freq_pen,
-                repetition_window=rep_win,
-            ):
+                "top_k": tk,
+                "no_repeat_ngram_size": ngram,
+                "frequency_penalty": freq_pen,
+                "repetition_window": rep_win,
+            }
+            if context_penalty_tokens:
+                stream_kwargs["context_penalty_tokens"] = context_penalty_tokens
+
+            for tid, estep in stream_fn(input_ids, **stream_kwargs):
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 token_ids.append(int(tid))
@@ -1028,6 +1075,7 @@ class ModelManager:
                 if no_repeat_ngram_size is not None
                 else int(getattr(self.config.serve, "default_no_repeat_ngram_size", 0))
             )
+            prior_asst_tokens = self.extract_prior_assistant_tokens(messages)
             res = self.generate(
                 prompt=prompt,
                 early_exit_threshold=early_exit_threshold,
@@ -1040,6 +1088,7 @@ class ModelManager:
                 top_k=top_k,
                 no_repeat_ngram_size=effective_ngram,
                 frequency_penalty=frequency_penalty,
+                context_penalty_tokens=prior_asst_tokens or None,
             )
             if enable_thinking is True:
                 raw = res.get("raw_text", res.get("text", ""))

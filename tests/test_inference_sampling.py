@@ -267,3 +267,55 @@ def test_model_manager_raw_vs_chat_default_ngram_and_explicit_override(tmp_path:
             assert recorded_calls[-1]["frequency_penalty"] == pytest.approx(0.3)
     finally:
         mm.unload_model()
+
+
+def test_multi_turn_context_penalty_blocks_prior_assistant_echo() -> None:
+    """Prior assistant tokens suppress cross-turn verbatim copy-paste while never penalizing special/stop IDs."""
+    # 1. Context repetition_penalty + frequency_penalty suppress echoing token 12 while leaving protected stop id 4 intact
+    logits = torch.tensor([[-5.0] * 32])
+    logits[0, 12] = 6.0  # appeared in prior assistant reply
+    logits[0, 14] = 5.0  # fresh alternative token
+    logits[0, 4] = 4.5   # <|im_end|> stop token (protected)
+    tok = MyLLMLoopMoE._sample_next_token(
+        logits,
+        generated_history=[],
+        temperature=0.0,
+        top_p=1.0,
+        repetition_penalty=1.3,
+        frequency_penalty=0.2,
+        context_penalty_tokens=[4, 12, 12],
+        protected_token_ids={0, 1, 2, 3, 4, 5, 6, 7},
+    )
+    assert tok == 14  # token 12 drops from 6.0 -> 6.0/1.3 - 0.2 = 4.415 < 5.0
+
+    # Protected stop token 4 must NEVER be penalized even if present in context_penalty_tokens
+    logits_stop = torch.tensor([[-5.0] * 32])
+    logits_stop[0, 4] = 6.0
+    logits_stop[0, 14] = 5.5
+    tok_stop = MyLLMLoopMoE._sample_next_token(
+        logits_stop,
+        generated_history=[],
+        temperature=0.0,
+        top_p=1.0,
+        repetition_penalty=1.5,
+        frequency_penalty=1.0,
+        context_penalty_tokens=[4, 4, 4],
+        protected_token_ids={0, 1, 2, 3, 4, 5, 6, 7},
+    )
+    assert tok_stop == 4
+
+    # 2. Cross-turn no_repeat_ngram blocks reproducing a 3-gram (10, 11, 12) from prior assistant reply
+    logits_ng = torch.tensor([[-5.0] * 32])
+    logits_ng[0, 12] = 10.0  # would complete prior assistant 3-gram (10, 11, 12)
+    logits_ng[0, 15] = 2.0   # escape token
+    tok_ng = MyLLMLoopMoE._sample_next_token(
+        logits_ng,
+        generated_history=[10, 11],
+        temperature=0.0,
+        top_p=1.0,
+        repetition_penalty=1.0,
+        no_repeat_ngram_size=3,
+        context_penalty_tokens=[9, 10, 11, 12, 13],
+        protected_token_ids={0, 1, 2, 3, 4, 5, 6, 7},
+    )
+    assert tok_ng == 15

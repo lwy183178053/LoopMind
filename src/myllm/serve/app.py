@@ -30,7 +30,7 @@ class LoadModelRequest(BaseModel):
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     reasoning_effort: Optional[str] = None
-    early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
+    early_exit_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.99)
     max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
@@ -50,7 +50,7 @@ class ChatRequest(BaseModel):
     system_prompt: Optional[str] = None
     reasoning_effort: Optional[str] = None
     enable_thinking: Optional[bool] = None
-    early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
+    early_exit_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.99)
     max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
@@ -96,21 +96,33 @@ def create_app(
         idx_path = web_dir / "index.html"
         if not idx_path.is_file():
             raise HTTPException(status_code=404, detail=f"Frontend not found at {idx_path}")
-        return FileResponse(str(idx_path), media_type="text/html; charset=utf-8")
+        return FileResponse(
+            str(idx_path),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     @app.get("/styles.css", include_in_schema=False)
     async def styles_css() -> FileResponse:
         p = web_dir / "styles.css"
         if not p.is_file():
             raise HTTPException(status_code=404, detail="styles.css not found")
-        return FileResponse(str(p), media_type="text/css; charset=utf-8")
+        return FileResponse(
+            str(p),
+            media_type="text/css; charset=utf-8",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     @app.get("/app.js", include_in_schema=False)
     async def app_js() -> FileResponse:
         p = web_dir / "app.js"
         if not p.is_file():
             raise HTTPException(status_code=404, detail="app.js not found")
-        return FileResponse(str(p), media_type="application/javascript; charset=utf-8")
+        return FileResponse(
+            str(p),
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     if web_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
@@ -274,6 +286,7 @@ def create_app(
             "top_k": req.top_k,
             "no_repeat_ngram_size": chat_ngram,
             "frequency_penalty": req.frequency_penalty,
+            "context_penalty_tokens": mm.extract_prior_assistant_tokens(msgs) or None,
         }
         return _sse_stream_response(
             prompt,

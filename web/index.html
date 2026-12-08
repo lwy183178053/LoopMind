@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LoopMind · 灵环极简对话</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=3" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -130,7 +130,10 @@
           <div id="params-popover" class="params-popover hidden" role="dialog" aria-label="生成参数设置">
             <div class="popover-head">
               <span class="popover-title">推理与循环参数</span>
-              <button id="btn-close-params" class="icon-btn small" type="button" aria-label="关闭参数面板">×</button>
+              <div class="popover-head-actions">
+                <button id="btn-reset-params" class="popover-reset-btn" type="button" title="恢复默认采样与早停参数">重置默认</button>
+                <button id="btn-close-params" class="icon-btn small" type="button" aria-label="关闭参数面板">×</button>
+              </div>
             </div>
 
             <div class="popover-mode-row">
@@ -146,10 +149,11 @@
                 <label for="param-threshold" class="popover-label">循环早停阈值（Custom 调试）</label>
                 <span id="val-threshold" class="popover-val">0.78</span>
               </div>
-              <input id="param-threshold" class="range-input" type="range" min="0.30" max="0.99" step="0.01" value="0.78" />
+              <input id="param-threshold" class="range-input" type="range" min="0.15" max="0.99" step="0.01" value="0.78" />
               <div class="popover-scale">
+                <span>0.15 极速</span>
                 <span>Low 0.55</span>
-                <span>Medium 0.78</span>
+                <span>Med 0.78</span>
                 <span>High 0.92</span>
               </div>
             </div>
@@ -169,16 +173,21 @@
               </label>
               <label class="popover-num-field">
                 <span>Rep Penalty</span>
-                <input id="param-rep-penalty" type="number" min="1" max="2" step="0.05" value="1.1" />
+                <input id="param-rep-penalty" type="number" min="1" max="2" step="0.05" value="1.15" />
+              </label>
+              <label class="popover-num-field">
+                <span>Freq Penalty</span>
+                <input id="param-freq-penalty" type="number" min="0" max="2" step="0.05" value="0.15" />
               </label>
               <label class="popover-num-field">
                 <span>Top-K</span>
                 <input id="param-top-k" type="number" min="0" max="500" step="1" value="50" />
               </label>
-              <label class="popover-num-field">
-                <span>No-Repeat N-Gram</span>
-                <input id="param-no-repeat-ngram" type="number" min="0" max="16" step="1" value="0" />
-              </label>
+            </div>
+
+            <div class="popover-ngram-row">
+              <label for="param-no-repeat-ngram" class="popover-label">No-Repeat N-Gram <span class="popover-subhint">（防复读/跨轮抄袭，0 关闭）</span></label>
+              <input id="param-no-repeat-ngram" class="popover-inline-num" type="number" min="0" max="16" step="1" value="4" />
             </div>
 
             <div class="popover-field">
@@ -310,6 +319,6 @@
   <!-- Subtle Floating Toast -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=3"></script>
 </body>
 </html>

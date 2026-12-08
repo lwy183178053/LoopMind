@@ -44,7 +44,7 @@ class ModelConfig:
     use_engram: bool = True
     use_moe: bool = True
     use_early_exit: bool = True
-    early_exit_beta: float = 0.02
+    early_exit_beta: float = 0.10
     phase_a_aux_exit_weight: float = 0.15
     phase_a_kl_scale: float = 0.10
     # Memory-Guided Adaptive Halting (MGAH): couples Mini-Engram confidence -> ExitGate & per-token prior

@@ -4,12 +4,27 @@
 
   const STORAGE_KEY_SESSIONS = "myllm_chat_sessions_v1";
   const STORAGE_KEY_SIDEBAR = "myllm_sidebar_collapsed_v1";
+  const STORAGE_KEY_PARAMS = "myllm_infer_params_v2";
   const MAX_SAVED_SESSIONS = 50;
 
   const EFFORT_PRESETS = {
     low: 0.55,
     medium: 0.78,
     high: 0.92,
+  };
+
+  const DEFAULT_INFER_PARAMS = {
+    reasoningEffort: "medium",
+    threshold: 0.78,
+    maxTokens: 256,
+    temperature: 0.7,
+    topP: 0.9,
+    repPenalty: 1.15,
+    freqPenalty: 0.15,
+    topK: 50,
+    noRepeatNgram: 4,
+    enableThinking: false,
+    showLoopBadges: false,
   };
 
   const BASE_EXAMPLE_PROMPTS = [
@@ -88,6 +103,7 @@
     footnoteHint: $("footnote-hint"),
 
     paramsPopover: $("params-popover"),
+    btnResetParams: $("btn-reset-params"),
     btnCloseParams: $("btn-close-params"),
     modeChatBtn: $("mode-chat-btn"),
     modeRawBtn: $("mode-raw-btn"),
@@ -97,6 +113,7 @@
     paramTemp: $("param-temp"),
     paramTopP: $("param-top-p"),
     paramRepPenalty: $("param-rep-penalty"),
+    paramFreqPenalty: $("param-freq-penalty"),
     paramTopK: $("param-top-k"),
     paramNoRepeatNgram: $("param-no-repeat-ngram"),
     paramSystemPrompt: $("param-system-prompt"),
@@ -326,11 +343,22 @@
     return html;
   }
 
+  function stripThinkingForHistory(rawText) {
+    const src = String(rawText == null ? "" : rawText);
+    if (!src.includes("<think>") && !src.includes("</think>")) {
+      return src.trim();
+    }
+    return src
+      .replace(/<think>[\s\S]*?<\/think>/g, "")
+      .replace(/<\/?think>/g, "")
+      .trim();
+  }
+
   function splitThinkBlocks(rawText) {
     const src = String(rawText == null ? "" : rawText);
     const openIdx = src.indexOf("<think>");
     if (openIdx === -1) {
-      return { hasThink: false, thinking: "", closed: true, answer: src };
+      return { hasThink: false, thinking: "", closed: true, answer: src.replace(/<\/think>/g, "") };
     }
     const afterOpen = src.slice(openIdx + 7);
     const closeIdx = afterOpen.indexOf("</think>");
@@ -353,22 +381,50 @@
       return renderMarkdown(parsed.answer) + (isStreaming ? '<span class="streaming-caret"></span>' : "");
     }
 
-    const thinkingNow = isStreaming && !parsed.closed;
-    const summaryLabel = thinkingNow ? "正在深度思考..." : "已深度思考";
-    const caretInThink = thinkingNow ? '<span class="streaming-caret"></span>' : "";
-    const thinkCard =
-      '<details class="think-card' + (thinkingNow ? " is-streaming" : "") + '" open>' +
-      '<summary class="think-summary">' + summaryLabel + "</summary>" +
-      '<div class="think-body">' + escapeHtml(parsed.thinking) + caretInThink + "</div>" +
-      "</details>";
+    const thinkingTrim = parsed.thinking.trim();
+    const answerTrim = parsed.answer.trim();
 
-    if (!parsed.closed) {
-      return thinkCard;
+    if (isStreaming && !parsed.closed) {
+      const thinkBodyHtml = thinkingTrim
+        ? '<div class="think-body">' + escapeHtml(parsed.thinking) + '<span class="streaming-caret"></span></div>'
+        : '<div class="think-body"><span class="streaming-caret"></span></div>';
+      return (
+        '<details class="think-card is-streaming" open>' +
+        '<summary class="think-summary">正在深度思考...</summary>' +
+        thinkBodyHtml +
+        "</details>"
+      );
     }
 
-    const answerHtml = parsed.answer.trim()
+    if (!parsed.closed) {
+      // Stream ended without emitting `</think>` (e.g. non-CoT checkpoint or max_tokens reached)
+      if (!thinkingTrim && !answerTrim) {
+        return (
+          '<p class="msg-muted-hint">（模型未输出思考或正文内容；若当前加载的是未经过 CoT 推理微调的权重，建议关闭「深度思考」开关）</p>'
+        );
+      }
+      const unclosedCard = thinkingTrim
+        ? '<details class="think-card is-unclosed" open>' +
+          '<summary class="think-summary">深度思考（未输出 &lt;/think&gt; 结束标签）</summary>' +
+          '<div class="think-body">' + escapeHtml(parsed.thinking) + "</div>" +
+          "</details>"
+        : "";
+      const answerPart = answerTrim ? renderMarkdown(parsed.answer) : "";
+      const note =
+        '<p class="msg-muted-hint">提示：本次输出未闭合 &lt;/think&gt;，可能是达到 Max Tokens 上限或当前权重未经过 CoT 微调。</p>';
+      return unclosedCard + answerPart + note;
+    }
+
+    const thinkCard = thinkingTrim
+      ? '<details class="think-card" open>' +
+        '<summary class="think-summary">已深度思考</summary>' +
+        '<div class="think-body">' + escapeHtml(thinkingTrim) + "</div>" +
+        "</details>"
+      : "";
+
+    const answerHtml = answerTrim
       ? renderMarkdown(parsed.answer)
-      : (isStreaming ? "" : "<p><em>（思考完成，无额外正文输出）</em></p>");
+      : (isStreaming ? "" : '<p class="msg-muted-hint">（思考已完成，未输出额外正文，可适当调大 Max Tokens）</p>');
     return thinkCard + answerHtml + (isStreaming ? '<span class="streaming-caret"></span>' : "");
   }
 
@@ -639,12 +695,15 @@
       footer.className = "msg-footer";
 
       if (!msg.error && msg.content) {
-        const copyBtn = document.createElement("button");
-        copyBtn.className = "msg-action-btn";
-        copyBtn.type = "button";
-        copyBtn.textContent = "复制";
-        copyBtn.addEventListener("click", () => copyToClipboard(msg.content));
-        footer.appendChild(copyBtn);
+        const copyText = stripThinkingForHistory(msg.content) || msg.content.replace(/<\/?think>/g, "").trim();
+        if (copyText) {
+          const copyBtn = document.createElement("button");
+          copyBtn.className = "msg-action-btn";
+          copyBtn.type = "button";
+          copyBtn.textContent = "复制";
+          copyBtn.addEventListener("click", () => copyToClipboard(copyText));
+          footer.appendChild(copyBtn);
+        }
       }
 
       if (index === totalCount - 1 && !isActiveSessionGenerating()) {
@@ -682,9 +741,10 @@
     return row;
   }
 
-  function renderChatView() {
+  function renderChatView(preserveScroll) {
     const sess = getActiveSession();
     const hasMessages = Boolean(sess && sess.messages.length > 0);
+    const prevScrollTop = preserveScroll ? el.chatScroll.scrollTop : null;
 
     el.main.classList.toggle("is-empty", !hasMessages);
     el.chatTitleBar.textContent = hasMessages ? (sess.title || "对话") : "";
@@ -698,7 +758,11 @@
     }
 
     requestAnimationFrame(() => {
-      el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+      if (preserveScroll && prevScrollTop !== null) {
+        el.chatScroll.scrollTop = prevScrollTop;
+      } else {
+        el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+      }
     });
   }
 
@@ -962,15 +1026,89 @@
     }
   }
 
+  function saveParamsToStorage() {
+    try {
+      const p = getInferenceParams();
+      localStorage.setItem(
+        STORAGE_KEY_PARAMS,
+        JSON.stringify({
+          reasoningEffort: state.reasoningEffort,
+          threshold: p.early_exit_threshold,
+          maxTokens: p.max_new_tokens,
+          temperature: p.temperature,
+          topP: p.top_p,
+          repPenalty: p.repetition_penalty,
+          freqPenalty: p.frequency_penalty,
+          topK: p.top_k,
+          noRepeatNgram: p.no_repeat_ngram_size,
+          enableThinking: state.enableThinking,
+          showLoopBadges: state.showLoopBadges,
+          ngramManuallyEdited: state.ngramManuallyEdited,
+        })
+      );
+    } catch (_) {}
+  }
+
+  function applyParamsToUI(cfg) {
+    const d = Object.assign({}, DEFAULT_INFER_PARAMS, cfg || {});
+    el.paramMaxTokens.value = String(d.maxTokens);
+    el.paramTemp.value = String(d.temperature);
+    el.paramTopP.value = String(d.topP);
+    el.paramRepPenalty.value = String(d.repPenalty);
+    if (el.paramFreqPenalty) {
+      el.paramFreqPenalty.value = String(d.freqPenalty);
+    }
+    if (el.paramTopK) {
+      el.paramTopK.value = String(d.topK);
+    }
+    if (el.paramNoRepeatNgram) {
+      el.paramNoRepeatNgram.value = String(d.noRepeatNgram);
+    }
+    state.enableThinking = Boolean(d.enableThinking);
+    state.showLoopBadges = Boolean(d.showLoopBadges);
+    state.ngramManuallyEdited = Boolean(d.ngramManuallyEdited);
+    if (el.btnLoopBadges) {
+      el.btnLoopBadges.classList.toggle("active", state.showLoopBadges);
+    }
+    if (d.reasoningEffort === "custom") {
+      state.reasoningEffort = "custom";
+      syncThresholdUI(d.threshold, true);
+      renderEffortButtons();
+    } else {
+      setReasoningEffort(d.reasoningEffort || "medium", false);
+    }
+    renderDeepThinkButton();
+  }
+
+  function loadParamsFromStorage() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_PARAMS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          applyParamsToUI(parsed);
+          return;
+        }
+      }
+    } catch (_) {}
+    applyParamsToUI(DEFAULT_INFER_PARAMS);
+  }
+
   function getInferenceParams() {
-    const threshold = Math.min(0.99, Math.max(0.3, parseFloat(el.paramThreshold.value) || 0.8));
-    const maxNew = Math.min(2048, Math.max(8, parseInt(el.paramMaxTokens.value, 10) || 256));
-    const temperature = Math.min(2.0, Math.max(0.0, parseFloat(el.paramTemp.value)));
-    const topP = Math.min(1.0, Math.max(0.05, parseFloat(el.paramTopP.value) || 0.9));
-    const repPen = Math.min(2.0, Math.max(1.0, parseFloat(el.paramRepPenalty.value) || 1.1));
-    const parsedTopK = el.paramTopK ? parseInt(el.paramTopK.value, 10) : 50;
-    const topK = Number.isFinite(parsedTopK) ? Math.max(0, parsedTopK) : 50;
-    const defaultNgram = state.mode === "raw" ? 4 : 0;
+    const parsedThr = parseFloat(el.paramThreshold.value);
+    const threshold = Math.min(0.99, Math.max(0.15, Number.isFinite(parsedThr) ? parsedThr : DEFAULT_INFER_PARAMS.threshold));
+    const maxNew = Math.min(2048, Math.max(8, parseInt(el.paramMaxTokens.value, 10) || DEFAULT_INFER_PARAMS.maxTokens));
+    const parsedTemp = parseFloat(el.paramTemp.value);
+    const temperature = Number.isFinite(parsedTemp) ? Math.min(2.0, Math.max(0.0, parsedTemp)) : DEFAULT_INFER_PARAMS.temperature;
+    const parsedTopP = parseFloat(el.paramTopP.value);
+    const topP = Number.isFinite(parsedTopP) ? Math.min(1.0, Math.max(0.05, parsedTopP)) : DEFAULT_INFER_PARAMS.topP;
+    const parsedRep = parseFloat(el.paramRepPenalty.value);
+    const repPen = Number.isFinite(parsedRep) ? Math.min(2.0, Math.max(1.0, parsedRep)) : DEFAULT_INFER_PARAMS.repPenalty;
+    const parsedFreq = el.paramFreqPenalty ? parseFloat(el.paramFreqPenalty.value) : DEFAULT_INFER_PARAMS.freqPenalty;
+    const freqPen = Number.isFinite(parsedFreq) ? Math.min(2.0, Math.max(0.0, parsedFreq)) : DEFAULT_INFER_PARAMS.freqPenalty;
+    const parsedTopK = el.paramTopK ? parseInt(el.paramTopK.value, 10) : DEFAULT_INFER_PARAMS.topK;
+    const topK = Number.isFinite(parsedTopK) ? Math.max(0, parsedTopK) : DEFAULT_INFER_PARAMS.topK;
+    const defaultNgram = DEFAULT_INFER_PARAMS.noRepeatNgram;
     const parsedNgram = el.paramNoRepeatNgram ? parseInt(el.paramNoRepeatNgram.value, 10) : defaultNgram;
     const noRepeatNgram = Number.isFinite(parsedNgram) ? Math.max(0, parsedNgram) : defaultNgram;
     const sysPrompt = (el.paramSystemPrompt.value || "").trim() || null;
@@ -978,9 +1116,10 @@
     return {
       early_exit_threshold: threshold,
       max_new_tokens: maxNew,
-      temperature: Number.isFinite(temperature) ? temperature : 0.7,
+      temperature: temperature,
       top_p: topP,
       repetition_penalty: repPen,
+      frequency_penalty: freqPen,
       top_k: topK,
       no_repeat_ngram_size: noRepeatNgram,
       system_prompt: sysPrompt,
@@ -988,7 +1127,8 @@
   }
 
   function syncThresholdUI(val, keepEffortMode) {
-    const clamped = Math.min(0.99, Math.max(0.3, Number(val) || 0.78));
+    const parsed = Number(val);
+    const clamped = Math.min(0.99, Math.max(0.15, Number.isFinite(parsed) ? parsed : 0.78));
     el.paramThreshold.value = clamped.toFixed(2);
     el.valThreshold.textContent = clamped.toFixed(2);
     if (!keepEffortMode) {
@@ -1072,7 +1212,7 @@
     el.modeIndicator.classList.toggle("hidden", state.mode !== "raw");
     el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀（如文段开头、代码片段或「问：...\\n答：」）..." : "给 LoopMind 发送消息";
     if (!state.ngramManuallyEdited && el.paramNoRepeatNgram) {
-      el.paramNoRepeatNgram.value = state.mode === "raw" ? "4" : "0";
+      el.paramNoRepeatNgram.value = String(DEFAULT_INFER_PARAMS.noRepeatNgram);
     }
     renderDeepThinkButton();
     renderWelcomeHero();
@@ -1134,6 +1274,7 @@
         temperature: params.temperature,
         top_p: params.top_p,
         repetition_penalty: params.repetition_penalty,
+        frequency_penalty: params.frequency_penalty,
         top_k: params.top_k,
         no_repeat_ngram_size: params.no_repeat_ngram_size,
       };
@@ -1141,9 +1282,19 @@
         payload.early_exit_threshold = params.early_exit_threshold;
       }
     } else {
-      const apiMessages = sess.messages
-        .filter((m) => !m.pending && !m.error && (m.role === "user" || m.role === "assistant"))
-        .map((m) => ({ role: m.role, content: m.content }));
+      const apiMessages = [];
+      for (let i = 0; i < sess.messages.length; i++) {
+        const m = sess.messages[i];
+        if (!m || m.pending || m.error) continue;
+        if (m.role === "user") {
+          apiMessages.push({ role: "user", content: m.content });
+        } else if (m.role === "assistant") {
+          const cleanContent = stripThinkingForHistory(m.content);
+          if (cleanContent) {
+            apiMessages.push({ role: "assistant", content: cleanContent });
+          }
+        }
+      }
       endpoint = "/api/infer/chat/stream";
       payload = {
         messages: apiMessages,
@@ -1154,6 +1305,7 @@
         temperature: params.temperature,
         top_p: params.top_p,
         repetition_penalty: params.repetition_penalty,
+        frequency_penalty: params.frequency_penalty,
         top_k: params.top_k,
         no_repeat_ngram_size: params.no_repeat_ngram_size,
       };
@@ -1359,7 +1511,7 @@
 
   function openModal() {
     el.modelModal.classList.remove("hidden");
-    refreshModelStatus(true);
+    refreshModelStatus(false);
     refreshCheckpoints();
   }
 
@@ -1444,6 +1596,7 @@
       }
       state.enableThinking = !state.enableThinking;
       renderDeepThinkButton();
+      saveParamsToStorage();
     });
 
     if (el.effortSegmented) {
@@ -1451,19 +1604,30 @@
         const btn = e.target.closest(".effort-btn");
         if (!btn) return;
         setReasoningEffort(btn.dataset.effort, true);
+        saveParamsToStorage();
       });
     }
 
     el.btnLoopBadges.addEventListener("click", () => {
       state.showLoopBadges = !state.showLoopBadges;
       el.btnLoopBadges.classList.toggle("active", state.showLoopBadges);
-      renderChatView();
+      saveParamsToStorage();
+      renderChatView(true);
     });
 
     el.btnParamsPopover.addEventListener("click", (e) => {
       e.stopPropagation();
       toggleParamsPopover();
     });
+
+    if (el.btnResetParams) {
+      el.btnResetParams.addEventListener("click", () => {
+        applyParamsToUI(DEFAULT_INFER_PARAMS);
+        el.paramSystemPrompt.value = "";
+        saveParamsToStorage();
+        showToast("已恢复默认推理参数");
+      });
+    }
 
     el.btnCloseParams.addEventListener("click", () => toggleParamsPopover(false));
 
@@ -1472,11 +1636,18 @@
 
     el.paramThreshold.addEventListener("input", () => {
       syncThresholdUI(el.paramThreshold.value);
+      saveParamsToStorage();
+    });
+
+    [el.paramMaxTokens, el.paramTemp, el.paramTopP, el.paramRepPenalty, el.paramFreqPenalty, el.paramTopK].forEach((inp) => {
+      if (!inp) return;
+      inp.addEventListener("change", saveParamsToStorage);
     });
 
     if (el.paramNoRepeatNgram) {
       const markNgramEdited = () => {
         state.ngramManuallyEdited = true;
+        saveParamsToStorage();
       };
       el.paramNoRepeatNgram.addEventListener("input", markNgramEdited);
       el.paramNoRepeatNgram.addEventListener("change", markNgramEdited);
@@ -1539,9 +1710,8 @@
   function init() {
     loadSessionsFromStorage();
     applySidebarState();
-    setReasoningEffort("medium", false);
     setChatMode("chat");
-    renderDeepThinkButton();
+    loadParamsFromStorage();
     bindEvents();
     renderHistorySidebar();
     renderChatView();

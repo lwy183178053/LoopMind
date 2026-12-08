@@ -51,7 +51,7 @@ class ChatCompletionsRequest(BaseModel):
     frequency_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     reasoning_effort: Optional[str] = None
     enable_thinking: Optional[bool] = None
-    early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
+    early_exit_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.99)
 
 
 class CompletionsRequest(BaseModel):
@@ -70,7 +70,7 @@ class CompletionsRequest(BaseModel):
     no_repeat_ngram_size: Optional[int] = Field(default=None, ge=0)
     frequency_penalty: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     reasoning_effort: Optional[str] = None
-    early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
+    early_exit_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.99)
 
 
 class ResponsesRequest(BaseModel):
@@ -94,7 +94,7 @@ class ResponsesRequest(BaseModel):
     reasoning: Optional[Dict[str, Any]] = None
     reasoning_effort: Optional[str] = None
     enable_thinking: Optional[bool] = None
-    early_exit_threshold: Optional[float] = Field(default=None, ge=0.30, le=0.99)
+    early_exit_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.99)
 
 
 def _openai_error(message: str, status_code: int = 400, err_type: str = "invalid_request_error", code: Optional[str] = None) -> JSONResponse:
@@ -562,6 +562,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             "top_k": req.top_k,
             "no_repeat_ngram_size": chat_ngram,
             "frequency_penalty": req.frequency_penalty,
+            "context_penalty_tokens": mm.extract_prior_assistant_tokens(msgs) or None,
         }
 
         async def _sse_chat() -> AsyncIterator[str]:
@@ -889,6 +890,7 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             "top_k": req.top_k,
             "no_repeat_ngram_size": resp_ngram,
             "frequency_penalty": req.frequency_penalty,
+            "context_penalty_tokens": mm.extract_prior_assistant_tokens(msgs) or None,
         }
 
         async def _sse_responses() -> AsyncIterator[str]:

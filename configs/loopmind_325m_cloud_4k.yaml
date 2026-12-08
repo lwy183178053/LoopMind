@@ -34,7 +34,7 @@ model:
   use_engram: true
   use_moe: true
   use_early_exit: true
-  early_exit_beta: 0.02
+  early_exit_beta: 0.10
   phase_a_aux_exit_weight: 0.15
   phase_a_kl_scale: 0.10
   use_memory_guided_halting: true
