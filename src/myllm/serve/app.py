@@ -18,6 +18,18 @@ from .model_manager import (
     resolve_early_exit_threshold,
 )
 from .openai_api import _async_stream_from_sync, register_openai_routes
+from .tools import (
+    BUILTIN_TOOL_META,
+    BUILTIN_TOOL_SCHEMAS,
+    build_tools_system_prompt,
+    execute_tool_call,
+    extract_visible_answer,
+    format_tool_response_message,
+    parse_tool_calls,
+    strip_tool_call_blocks,
+)
+
+MAX_TOOL_ROUNDS = 4
 
 
 class LoadModelRequest(BaseModel):
@@ -50,6 +62,7 @@ class ChatRequest(BaseModel):
     system_prompt: Optional[str] = None
     reasoning_effort: Optional[str] = None
     enable_thinking: Optional[bool] = None
+    enable_tools: Optional[bool] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.99)
     max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
@@ -66,6 +79,7 @@ class ContextCountRequest(BaseModel):
     prompt: Optional[str] = None
     system_prompt: Optional[str] = None
     enable_thinking: Optional[bool] = None
+    enable_tools: Optional[bool] = None
 
 
 def create_app(
@@ -183,6 +197,14 @@ def create_app(
     async def model_status() -> Dict[str, Any]:
         return mm.get_status()
 
+    @app.get("/api/tools")
+    async def list_builtin_tools() -> Dict[str, Any]:
+        return {
+            "tools": BUILTIN_TOOL_META,
+            "schemas": BUILTIN_TOOL_SCHEMAS,
+            "max_rounds": MAX_TOOL_ROUNDS,
+        }
+
     @app.post("/api/infer/context")
     async def infer_context(req: ContextCountRequest) -> Dict[str, Any]:
         if not mm.get_status().get("loaded"):
@@ -196,12 +218,17 @@ def create_app(
                 "truncated": False,
             }
         msgs = [{"role": m.role, "content": m.content} for m in (req.messages or [])]
+        eff_sys = (
+            build_tools_system_prompt(req.system_prompt)
+            if (req.enable_tools is True and req.mode != "raw")
+            else req.system_prompt
+        )
         try:
             res = await asyncio.to_thread(
                 mm.count_context_tokens,
                 messages=msgs,
                 prompt=req.prompt,
-                system_prompt=req.system_prompt,
+                system_prompt=eff_sys,
                 mode=req.mode,
                 enable_thinking=req.enable_thinking,
             )
@@ -257,14 +284,56 @@ def create_app(
             no_repeat_ngram_size=req.no_repeat_ngram_size,
             frequency_penalty=req.frequency_penalty,
         )
+        use_tools = req.enable_tools is True
+        eff_sys = build_tools_system_prompt(req.system_prompt) if use_tools else req.system_prompt
         try:
-            return await asyncio.to_thread(
-                mm.chat,
-                messages=msgs,
-                system_prompt=req.system_prompt,
-                enable_thinking=req.enable_thinking,
-                **resolved,
-            )
+            if not use_tools:
+                return await asyncio.to_thread(
+                    mm.chat,
+                    messages=msgs,
+                    system_prompt=eff_sys,
+                    enable_thinking=req.enable_thinking,
+                    **resolved,
+                )
+
+            working_msgs = list(msgs)
+            tool_trace: List[Dict[str, Any]] = []
+            last_res: Dict[str, Any] = {}
+            for round_idx in range(MAX_TOOL_ROUNDS + 1):
+                turn_res = await asyncio.to_thread(
+                    mm.chat,
+                    messages=working_msgs,
+                    system_prompt=eff_sys,
+                    stop=["<tool_response>"],
+                    enable_thinking=req.enable_thinking,
+                    **resolved,
+                )
+                last_res = turn_res
+                raw_out = turn_res.get("raw_text", turn_res.get("text", ""))
+                calls = parse_tool_calls(raw_out)
+                if not calls or round_idx >= MAX_TOOL_ROUNDS:
+                    clean_text = extract_visible_answer(
+                        raw_out, str(turn_res.get("text") or "")
+                    )
+                    out_res = dict(turn_res)
+                    out_res["text"] = clean_text
+                    out_res["tool_trace"] = tool_trace
+                    return out_res
+
+                outputs: List[Dict[str, Any]] = []
+                for idx, call in enumerate(calls):
+                    exec_out = await asyncio.to_thread(execute_tool_call, call["name"], call["arguments"])
+                    outputs.append(exec_out)
+                    tool_trace.append(
+                        {
+                            "call_id": f"tc_{round_idx}_{idx}",
+                            "round": round_idx,
+                            **exec_out,
+                        }
+                    )
+                working_msgs.append({"role": "assistant", "content": raw_out})
+                working_msgs.append({"role": "user", "content": format_tool_response_message(outputs)})
+            return last_res
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -329,18 +398,147 @@ def create_app(
             no_repeat_ngram_size=req.no_repeat_ngram_size,
             frequency_penalty=req.frequency_penalty,
         )
-        prompt = mm.build_chat_prompt(
-            msgs,
-            system_prompt=req.system_prompt,
-            enable_thinking=req.enable_thinking,
-        )
         if resolved.get("no_repeat_ngram_size") is None:
             resolved["no_repeat_ngram_size"] = cfg.serve.default_no_repeat_ngram_size
-        resolved["context_penalty_tokens"] = mm.extract_prior_assistant_tokens(msgs) or None
-        return _sse_stream_response(
-            prompt,
-            resolved,
-            prefill_think=(req.enable_thinking is True),
+
+        use_tools = req.enable_tools is True
+        eff_sys = build_tools_system_prompt(req.system_prompt) if use_tools else req.system_prompt
+        prefill_think = req.enable_thinking is True
+
+        if not use_tools:
+            prompt = mm.build_chat_prompt(
+                msgs,
+                system_prompt=eff_sys,
+                enable_thinking=req.enable_thinking,
+            )
+            resolved["context_penalty_tokens"] = mm.extract_prior_assistant_tokens(msgs) or None
+            return _sse_stream_response(
+                prompt,
+                resolved,
+                prefill_think=prefill_think,
+            )
+
+        async def _agent_event_gen() -> AsyncIterator[str]:
+            working_msgs = list(msgs)
+            all_tokens: List[Dict[str, Any]] = []
+            all_exit_steps: List[int] = []
+            total_latency_ms = 0.0
+            total_gen_tokens = 0
+            last_done: Dict[str, Any] = {}
+
+            for round_idx in range(MAX_TOOL_ROUNDS + 1):
+                if round_idx > 0:
+                    yield f"data: {json.dumps({'type': 'step_next', 'round': round_idx}, ensure_ascii=False)}\n\n"
+                if prefill_think:
+                    opener = {
+                        "type": "delta",
+                        "delta": "<think>\n",
+                        "exit_step": 1,
+                        "synthetic": True,
+                        "round": round_idx,
+                    }
+                    yield f"data: {json.dumps(opener, ensure_ascii=False)}\n\n"
+
+                prompt = mm.build_chat_prompt(
+                    working_msgs,
+                    system_prompt=eff_sys,
+                    enable_thinking=req.enable_thinking,
+                )
+                step_kwargs = dict(resolved)
+                step_kwargs["stop"] = ["<tool_response>"]
+                step_kwargs["context_penalty_tokens"] = (
+                    mm.extract_prior_assistant_tokens(msgs) or None
+                )
+
+                turn_done: Optional[Dict[str, Any]] = None
+                async for ev in _async_stream_from_sync(mm, prompt, step_kwargs):
+                    ev_type = ev.get("type")
+                    if ev_type == "delta":
+                        ev_out = dict(ev)
+                        ev_out["round"] = round_idx
+                        yield f"data: {json.dumps(ev_out, ensure_ascii=False)}\n\n"
+                    elif ev_type == "done":
+                        turn_done = dict(ev)
+                        if prefill_think:
+                            raw = turn_done.get("raw_text", turn_done.get("text", ""))
+                            if not raw.lstrip().startswith("<think>"):
+                                turn_done["raw_text"] = "<think>\n" + raw
+                    elif ev_type == "error":
+                        yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+
+                if turn_done is None:
+                    break
+
+                last_done = turn_done
+                all_tokens.extend(turn_done.get("tokens") or [])
+                all_exit_steps.extend(turn_done.get("token_exit_steps") or [])
+                total_latency_ms += float(turn_done.get("latency_ms") or 0.0)
+                total_gen_tokens += int(turn_done.get("completion_tokens") or 0)
+
+                raw_out = str(turn_done.get("raw_text") or turn_done.get("text") or "")
+                calls = parse_tool_calls(raw_out)
+                if not calls or round_idx >= MAX_TOOL_ROUNDS:
+                    break
+
+                tool_outputs: List[Dict[str, Any]] = []
+                for idx, call in enumerate(calls):
+                    call_id = f"tc_{round_idx}_{idx}"
+                    tc_ev = {
+                        "type": "tool_call",
+                        "call_id": call_id,
+                        "round": round_idx,
+                        "name": call["name"],
+                        "arguments": call["arguments"],
+                    }
+                    yield f"data: {json.dumps(tc_ev, ensure_ascii=False)}\n\n"
+                    exec_out = await asyncio.to_thread(
+                        execute_tool_call, call["name"], call["arguments"]
+                    )
+                    tool_outputs.append(exec_out)
+                    tr_ev = {
+                        "type": "tool_result",
+                        "call_id": call_id,
+                        "round": round_idx,
+                        **exec_out,
+                    }
+                    yield f"data: {json.dumps(tr_ev, ensure_ascii=False)}\n\n"
+
+                working_msgs.append({"role": "assistant", "content": raw_out})
+                working_msgs.append(
+                    {"role": "user", "content": format_tool_response_message(tool_outputs)}
+                )
+
+            final_done = dict(last_done)
+            final_done["type"] = "done"
+            final_raw = str(final_done.get("raw_text") or final_done.get("text") or "")
+            final_done["text"] = extract_visible_answer(
+                final_raw, str(final_done.get("text") or "")
+            )
+            final_done["tokens"] = all_tokens
+            final_done["token_exit_steps"] = all_exit_steps
+            if all_exit_steps:
+                final_done["avg_exit_steps"] = round(
+                    sum(all_exit_steps) / len(all_exit_steps), 4
+                )
+            if total_latency_ms > 0 and total_gen_tokens > 0:
+                final_done["latency_ms"] = round(total_latency_ms, 2)
+                final_done["completion_tokens"] = total_gen_tokens
+                final_done["tokens_per_sec"] = round(
+                    total_gen_tokens / (total_latency_ms / 1000.0), 2
+                )
+            yield f"data: {json.dumps(final_done, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _agent_event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     register_openai_routes(app, mm, cfg)

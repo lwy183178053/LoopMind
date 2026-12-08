@@ -356,6 +356,12 @@ def test_live_uvicorn_playwright_ui_e2e() -> None:
                 assert page.locator("#effort-segmented [data-effort='custom']").count() == 0
                 page.wait_for_selector("#context-pill:not(.hidden)", timeout=5000)
                 assert "/ 1K" in page.locator("#context-pill-text").inner_text()
+                # Toggle built-in Agent Tools button and verify context indicator reacts cleanly
+                page.locator("#btn-tools").click()
+                assert "active" in (page.locator("#btn-tools").get_attribute("class") or "")
+                page.wait_for_timeout(350)
+                page.locator("#btn-tools").click()
+                assert "active" not in (page.locator("#btn-tools").get_attribute("class") or "")
                 page.locator("#effort-segmented [data-effort='low']").click()
                 assert "active" in (page.locator("#effort-segmented [data-effort='low']").get_attribute("class") or "")
 

@@ -13,6 +13,12 @@
     high: { label: "深度", summary: "优先质量与深层循环思考" },
   };
 
+  const TOOL_LABELS = {
+    web_search: "联网搜索",
+    get_current_time: "当前时间",
+    calculator: "科学计算",
+  };
+
   const BASE_EXAMPLE_PROMPTS = [
     "太阳系有八大行星，分别是",
     "机器学习中的注意力机制是指",
@@ -27,6 +33,7 @@
     sidebarCollapsed: false,
     mode: "chat", // "chat" | "raw" (auto-synced to loaded checkpoint stage)
     enableThinking: false,
+    enableTools: false,
     reasoningEffort: "medium", // "low" | "medium" | "high"
     showLoopBadges: false,
     activeStreams: new Map(), // sessionId -> { abortController, msg }
@@ -88,6 +95,7 @@
     chatInput: $("chat-input"),
     btnSend: $("btn-send"),
     btnDeepThink: $("btn-deep-think"),
+    btnTools: $("btn-tools"),
     effortSegmented: $("effort-segmented"),
     btnLoopBadges: $("btn-loop-badges"),
     contextPill: $("context-pill"),
@@ -323,13 +331,203 @@
 
   function stripThinkingForHistory(rawText) {
     const src = String(rawText == null ? "" : rawText);
-    if (!src.includes("<think>") && !src.includes("</think>")) {
+    if (!src.includes("<think>") && !src.includes("</think>") && !src.includes("<tool_call>")) {
       return src.trim();
     }
     return src
       .replace(/<think>[\s\S]*?<\/think>/g, "")
+      .replace(/<tool_call>[\s\S]*?<\/tool_call>/g, "")
+      .replace(/<tool_call>[\s\S]*$/g, "")
       .replace(/<\/?think>/g, "")
       .trim();
+  }
+
+  function stripToolCallDisplay(rawText) {
+    const src = String(rawText == null ? "" : rawText);
+    return src
+      .replace(/<tool_call>[\s\S]*?<\/tool_call>/g, "")
+      .replace(/<tool_call>[\s\S]*$/g, "");
+  }
+
+  function formatToolPreview(name, args) {
+    if (!args || typeof args !== "object") return "";
+    if (name === "web_search" && args.query) return String(args.query);
+    if (name === "calculator" && args.expression) return String(args.expression);
+    if (name === "get_current_time") return String(args.timezone || "Asia/Shanghai");
+    const keys = Object.keys(args);
+    if (keys.length === 0) return "";
+    return keys.map((k) => k + "=" + String(args[k])).join(", ");
+  }
+
+  function renderToolResultHtml(name, result) {
+    if (result && typeof result === "object" && Array.isArray(result.results) && result.results.length > 0) {
+      let html = '<div class="trace-search-list">';
+      for (let i = 0; i < result.results.length; i++) {
+        const item = result.results[i] || {};
+        html +=
+          '<div class="trace-search-item">' +
+          '<div class="trace-search-title">' + escapeHtml(item.title || ("结果 " + (i + 1))) + "</div>" +
+          (item.snippet ? '<div class="trace-search-snip">' + escapeHtml(item.snippet) + "</div>" : "") +
+          "</div>";
+      }
+      html += "</div>";
+      return html;
+    }
+    let pretty = "";
+    try {
+      pretty = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+    } catch (_) {
+      pretty = String(result);
+    }
+    return '<pre class="trace-tool-pre">' + escapeHtml(pretty) + "</pre>";
+  }
+
+  function renderTraceStepsHtml(trace, isStreaming, hasVisibleAnswer) {
+    if (!Array.isArray(trace) || trace.length === 0) return "";
+    let html = '<div class="agent-trace">';
+    for (let i = 0; i < trace.length; i++) {
+      const step = trace[i];
+      if (!step) continue;
+
+      if (step.type === "think") {
+        const text = String(step.text || "");
+        const trimmed = text.trim();
+        const isLive = Boolean(isStreaming && !step.closed && i === trace.length - 1);
+        const isUnclosed = Boolean(!isStreaming && !step.closed);
+        if (!isLive && !trimmed) continue;
+
+        const cls =
+          "trace-step trace-think" +
+          (isLive ? " is-streaming" : "") +
+          (isUnclosed ? " is-unclosed" : "");
+        const shouldOpen = isLive || (isUnclosed && !hasVisibleAnswer);
+        const title = isLive
+          ? "正在深度思考..."
+          : (isUnclosed ? "深度思考（未闭合）" : "已深度思考");
+        const preview = !shouldOpen && trimmed ? trimmed.replace(/\s+/g, " ").slice(0, 48) : "";
+        const meta = trimmed ? (trimmed.length + " 字") : "";
+        html +=
+          '<details class="' + cls + '"' + (shouldOpen ? " open" : "") + ">" +
+          '<summary class="trace-summary">' +
+            '<span class="trace-summary-left">' +
+              '<span class="trace-chevron">▸</span>' +
+              '<span class="trace-status-dot"></span>' +
+              '<span class="trace-title">' + title + "</span>" +
+              (preview ? '<span class="trace-preview">' + escapeHtml(preview) + "</span>" : "") +
+            "</span>" +
+            (meta ? '<span class="trace-meta">' + escapeHtml(meta) + "</span>" : "") +
+          "</summary>" +
+          '<div class="trace-body"><div class="trace-think-text">' +
+            escapeHtml(trimmed) +
+            (isLive ? '<span class="streaming-caret"></span>' : "") +
+          "</div></div>" +
+          "</details>";
+      } else if (step.type === "tool") {
+        const tname = String(step.name || "tool");
+        const label = TOOL_LABELS[tname] || tname;
+        const isRunning = step.status === "running";
+        const isErr = step.status === "error";
+        const cls =
+          "trace-step trace-tool" +
+          (isRunning ? " is-running" : (isErr ? " is-err" : " is-ok"));
+        const title = isRunning
+          ? ("正在调用 " + label + "...")
+          : (isErr ? (label + " 失败") : ("已调用 " + label));
+        const preview = formatToolPreview(tname, step.arguments);
+        const meta = !isRunning && typeof step.duration_ms === "number"
+          ? (step.duration_ms < 1000 ? (Math.round(step.duration_ms) + " ms") : ((step.duration_ms / 1000).toFixed(2) + " s"))
+          : (isRunning ? "执行中" : "");
+        let argsPretty = "{}";
+        try {
+          argsPretty = JSON.stringify(step.arguments || {}, null, 2);
+        } catch (_) {}
+
+        html +=
+          '<details class="' + cls + '">' +
+          '<summary class="trace-summary">' +
+            '<span class="trace-summary-left">' +
+              '<span class="trace-chevron">▸</span>' +
+              '<span class="trace-status-dot"></span>' +
+              '<span class="trace-title">' + escapeHtml(title) + "</span>" +
+              (preview ? '<span class="trace-preview">' + escapeHtml(preview) + "</span>" : "") +
+            "</span>" +
+            (meta ? '<span class="trace-meta">' + escapeHtml(meta) + "</span>" : "") +
+          "</summary>" +
+          '<div class="trace-body">' +
+            '<div class="trace-tool-section">' +
+              '<div class="trace-tool-label">调用参数 · ' + escapeHtml(tname) + "</div>" +
+              '<pre class="trace-tool-pre">' + escapeHtml(argsPretty) + "</pre>" +
+            "</div>" +
+            (step.result !== undefined
+              ? '<div class="trace-tool-section">' +
+                  '<div class="trace-tool-label">返回结果</div>' +
+                  renderToolResultHtml(tname, step.result) +
+                "</div>"
+              : "") +
+          "</div>" +
+          "</details>";
+      }
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function renderMessageRichHtml(msg, isStreaming) {
+    const rawContent = String((msg && msg.content) || "");
+    const hasTrace = Array.isArray(msg && msg.trace) && msg.trace.length > 0;
+    if (hasTrace) {
+      const cleanAnswer = stripToolCallDisplay(stripThinkingForHistory(rawContent));
+      const answerTrim = cleanAnswer.trim();
+      const traceHtml = renderTraceStepsHtml(msg.trace, isStreaming, Boolean(answerTrim));
+      const hasPendingToolCallTag = isStreaming && rawContent.includes("<tool_call>") && !rawContent.includes("</tool_call>");
+      if (answerTrim) {
+        return traceHtml + renderMarkdown(cleanAnswer) + (isStreaming ? '<span class="streaming-caret"></span>' : "");
+      }
+      if (hasPendingToolCallTag) {
+        return traceHtml + '<p class="msg-muted-hint">正在生成工具调用参数...</p>';
+      }
+      if (isStreaming) {
+        return traceHtml || '<div class="typing-dots" aria-label="正在思考"><span></span><span></span><span></span></div>';
+      }
+      // Finished without final answer text
+      const hasAnyTraceBody = msg.trace.some((s) => (s.type === "think" && String(s.text || "").trim()) || s.type === "tool");
+      const unclosedOnly = msg.trace.every((s) => s.type === "think" && !s.closed);
+      if (!hasAnyTraceBody) {
+        return '<p class="msg-muted-hint">（模型未输出思考或正文内容；若当前加载的是未经过 CoT 推理微调的权重，建议关闭「深度思考」开关）</p>';
+      }
+      const note = unclosedOnly
+        ? '<p class="msg-muted-hint">提示：本次输出未闭合 &lt;/think&gt;，可能是达到 Max Tokens 上限或当前权重未经过 CoT 微调。</p>'
+        : '<p class="msg-muted-hint">（思考/工具执行已完成，模型未继续输出正文）</p>';
+      return traceHtml + note;
+    }
+
+    // Legacy / single-turn message without explicit trace array: parse `<think>` cleanly into unified collapsible step
+    const parsed = splitThinkBlocks(rawContent);
+    if (!parsed.hasThink) {
+      const clean = stripToolCallDisplay(parsed.answer);
+      return renderMarkdown(clean) + (isStreaming ? '<span class="streaming-caret"></span>' : "");
+    }
+    const answerClean = stripToolCallDisplay(parsed.answer);
+    const answerTrim = answerClean.trim();
+    const synthTrace = [{ type: "think", text: parsed.thinking, closed: parsed.closed }];
+    const traceHtml = renderTraceStepsHtml(synthTrace, isStreaming, Boolean(answerTrim));
+    if (isStreaming && !parsed.closed) {
+      return traceHtml;
+    }
+    if (!parsed.closed) {
+      if (!parsed.thinking.trim() && !answerTrim) {
+        return '<p class="msg-muted-hint">（模型未输出思考或正文内容；若当前加载的是未经过 CoT 推理微调的权重，建议关闭「深度思考」开关）</p>';
+      }
+      return (
+        traceHtml +
+        (answerTrim ? renderMarkdown(answerClean) : "") +
+        '<p class="msg-muted-hint">提示：本次输出未闭合 &lt;/think&gt;，可能是达到 Max Tokens 上限或当前权重未经过 CoT 微调。</p>'
+      );
+    }
+    const answerHtml = answerTrim
+      ? renderMarkdown(answerClean)
+      : (isStreaming ? "" : '<p class="msg-muted-hint">（思考已完成，未输出额外正文）</p>');
+    return traceHtml + answerHtml + (isStreaming ? '<span class="streaming-caret"></span>' : "");
   }
 
   function splitThinkBlocks(rawText) {
@@ -351,59 +549,6 @@
     const thinking = afterOpen.slice(0, closeIdx).trim();
     const answer = (src.slice(0, openIdx) + afterOpen.slice(closeIdx + 8)).replace(/^\r?\n+/, "");
     return { hasThink: true, thinking: thinking, closed: true, answer: answer };
-  }
-
-  function renderAssistantHtml(rawText, isStreaming) {
-    const parsed = splitThinkBlocks(rawText);
-    if (!parsed.hasThink) {
-      return renderMarkdown(parsed.answer) + (isStreaming ? '<span class="streaming-caret"></span>' : "");
-    }
-
-    const thinkingTrim = parsed.thinking.trim();
-    const answerTrim = parsed.answer.trim();
-
-    if (isStreaming && !parsed.closed) {
-      const thinkBodyHtml = thinkingTrim
-        ? '<div class="think-body">' + escapeHtml(parsed.thinking) + '<span class="streaming-caret"></span></div>'
-        : '<div class="think-body"><span class="streaming-caret"></span></div>';
-      return (
-        '<details class="think-card is-streaming" open>' +
-        '<summary class="think-summary">正在深度思考...</summary>' +
-        thinkBodyHtml +
-        "</details>"
-      );
-    }
-
-    if (!parsed.closed) {
-      // Stream ended without emitting `</think>` (e.g. non-CoT checkpoint or max_tokens reached)
-      if (!thinkingTrim && !answerTrim) {
-        return (
-          '<p class="msg-muted-hint">（模型未输出思考或正文内容；若当前加载的是未经过 CoT 推理微调的权重，建议关闭「深度思考」开关）</p>'
-        );
-      }
-      const unclosedCard = thinkingTrim
-        ? '<details class="think-card is-unclosed" open>' +
-          '<summary class="think-summary">深度思考（未输出 &lt;/think&gt; 结束标签）</summary>' +
-          '<div class="think-body">' + escapeHtml(parsed.thinking) + "</div>" +
-          "</details>"
-        : "";
-      const answerPart = answerTrim ? renderMarkdown(parsed.answer) : "";
-      const note =
-        '<p class="msg-muted-hint">提示：本次输出未闭合 &lt;/think&gt;，可能是达到 Max Tokens 上限或当前权重未经过 CoT 微调。</p>';
-      return unclosedCard + answerPart + note;
-    }
-
-    const thinkCard = thinkingTrim
-      ? '<details class="think-card" open>' +
-        '<summary class="think-summary">已深度思考</summary>' +
-        '<div class="think-body">' + escapeHtml(thinkingTrim) + "</div>" +
-        "</details>"
-      : "";
-
-    const answerHtml = answerTrim
-      ? renderMarkdown(parsed.answer)
-      : (isStreaming ? "" : '<p class="msg-muted-hint">（思考已完成，未输出额外正文，可适当调大 Max Tokens）</p>');
-    return thinkCard + answerHtml + (isStreaming ? '<span class="streaming-caret"></span>' : "");
   }
 
   function renderLoopTokensHtml(tokens) {
@@ -594,11 +739,12 @@
             mode: "chat",
             messages: buildContextMessagesForApi(true),
             enable_thinking: state.enableThinking,
+            enable_tools: state.enableTools,
           };
 
     if (
       (state.mode === "raw" && !payload.prompt) ||
-      (state.mode !== "raw" && payload.messages.length === 0)
+      (state.mode !== "raw" && payload.messages.length === 0 && !state.enableTools)
     ) {
       state.contextInfo.currentTokens = 0;
       renderContextIndicator();
@@ -803,7 +949,8 @@
     const contentEl = document.createElement("div");
     contentEl.className = "msg-content";
 
-    if (msg.pending && !msg.content) {
+    const hasTrace = Array.isArray(msg.trace) && msg.trace.length > 0;
+    if (msg.pending && !msg.content && !hasTrace) {
       contentEl.innerHTML =
         '<div class="typing-dots" aria-label="正在思考"><span></span><span></span><span></span></div>';
     } else if (msg.error) {
@@ -811,7 +958,7 @@
     } else if (state.showLoopBadges && Array.isArray(msg.tokens) && msg.tokens.length > 0) {
       contentEl.innerHTML = renderLoopTokensHtml(msg.tokens) + (msg.pending ? '<span class="streaming-caret"></span>' : "");
     } else {
-      contentEl.innerHTML = renderAssistantHtml(msg.content || "", Boolean(msg.pending));
+      contentEl.innerHTML = renderMessageRichHtml(msg, Boolean(msg.pending));
       contentEl.querySelectorAll(".code-copy-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
           const codeEl = btn.closest(".code-block") && btn.closest(".code-block").querySelector("code");
@@ -1176,6 +1323,7 @@
         JSON.stringify({
           reasoningEffort: state.reasoningEffort,
           enableThinking: state.enableThinking,
+          enableTools: state.enableTools,
           showLoopBadges: state.showLoopBadges,
         })
       );
@@ -1191,6 +1339,7 @@
           const eff = String(parsed.reasoningEffort || "medium").toLowerCase();
           state.reasoningEffort = eff === "low" || eff === "medium" || eff === "high" ? eff : "medium";
           state.enableThinking = Boolean(parsed.enableThinking);
+          state.enableTools = Boolean(parsed.enableTools);
           state.showLoopBadges = Boolean(parsed.showLoopBadges);
         }
       }
@@ -1200,6 +1349,7 @@
     }
     renderEffortButtons();
     renderDeepThinkButton();
+    renderToolsButton();
   }
 
   function renderEffortButtons() {
@@ -1226,6 +1376,13 @@
     const isRaw = state.mode === "raw";
     el.btnDeepThink.classList.toggle("active", !isRaw && state.enableThinking);
     el.btnDeepThink.classList.toggle("is-muted", isRaw);
+  }
+
+  function renderToolsButton() {
+    if (!el.btnTools) return;
+    const isRaw = state.mode === "raw";
+    el.btnTools.classList.toggle("active", !isRaw && state.enableTools);
+    el.btnTools.classList.toggle("is-muted", isRaw);
   }
 
   function renderWelcomeHero() {
@@ -1268,6 +1425,7 @@
     el.modeIndicator.classList.toggle("hidden", state.mode !== "raw");
     el.chatInput.placeholder = state.mode === "raw" ? "输入底座续写前缀（如文段开头、代码片段或「问：...\\n答：」）..." : "给 LoopMind 发送消息";
     renderDeepThinkButton();
+    renderToolsButton();
     renderWelcomeHero();
   }
 
@@ -1285,13 +1443,14 @@
     const nearBottom =
       el.chatScroll.scrollHeight - el.chatScroll.scrollTop - el.chatScroll.clientHeight < 120;
 
-    if (!msg.content) {
+    const hasTrace = Array.isArray(msg.trace) && msg.trace.length > 0;
+    if (!msg.content && !hasTrace) {
       contentEl.innerHTML =
         '<div class="typing-dots" aria-label="正在思考"><span></span><span></span><span></span></div>';
     } else if (state.showLoopBadges && Array.isArray(msg.tokens) && msg.tokens.length > 0) {
       contentEl.innerHTML = renderLoopTokensHtml(msg.tokens) + '<span class="streaming-caret"></span>';
     } else {
-      contentEl.innerHTML = renderAssistantHtml(msg.content, true);
+      contentEl.innerHTML = renderMessageRichHtml(msg, true);
     }
 
     if (nearBottom) {
@@ -1302,7 +1461,7 @@
   async function runInferenceForSession(sess) {
     if (isSessionGenerating(sess.id)) return;
     const abortCtrl = new AbortController();
-    const streamingMsg = { role: "assistant", content: "", tokens: [], pending: true };
+    const streamingMsg = { role: "assistant", content: "", tokens: [], trace: [], pending: true };
     state.activeStreams.set(sess.id, { abortController: abortCtrl, msg: streamingMsg });
 
     sess.messages.push(streamingMsg);
@@ -1341,6 +1500,7 @@
         messages: apiMessages,
         reasoning_effort: state.reasoningEffort,
         enable_thinking: state.enableThinking,
+        enable_tools: state.enableTools,
       };
     }
 
@@ -1386,6 +1546,24 @@
         });
       };
 
+      let curRoundRaw = "";
+      let curThinkStep = null;
+
+      const syncRoundToMsg = () => {
+        const parsed = splitThinkBlocks(curRoundRaw);
+        if (parsed.hasThink) {
+          if (!curThinkStep) {
+            curThinkStep = { type: "think", text: "", closed: false };
+            streamingMsg.trace.push(curThinkStep);
+          }
+          curThinkStep.text = parsed.thinking;
+          curThinkStep.closed = parsed.closed;
+          streamingMsg.content = parsed.closed ? parsed.answer : "";
+        } else {
+          streamingMsg.content = curRoundRaw;
+        }
+      };
+
       const processLine = (rawLine) => {
         const line = rawLine.trim();
         if (!line.startsWith("data:")) return;
@@ -1402,7 +1580,8 @@
         if (ev.type === "delta") {
           const piece = ev.delta == null ? "" : String(ev.delta);
           if (piece) {
-            streamingMsg.content += piece;
+            curRoundRaw += piece;
+            syncRoundToMsg();
             if (!ev.synthetic) {
               streamingMsg.tokens.push({
                 text: piece,
@@ -1411,8 +1590,52 @@
             }
             scheduleRender();
           }
+        } else if (ev.type === "tool_call") {
+          streamingMsg.trace.push({
+            type: "tool",
+            call_id: ev.call_id || ("tc_" + streamingMsg.trace.length),
+            name: ev.name || "tool",
+            arguments: ev.arguments || {},
+            status: "running",
+          });
+          scheduleRender();
+        } else if (ev.type === "tool_result") {
+          const cid = ev.call_id;
+          let target = null;
+          for (let j = streamingMsg.trace.length - 1; j >= 0; j--) {
+            if (streamingMsg.trace[j].type === "tool" && streamingMsg.trace[j].call_id === cid) {
+              target = streamingMsg.trace[j];
+              break;
+            }
+          }
+          if (!target) {
+            target = { type: "tool", call_id: cid, name: ev.name || "tool", arguments: ev.arguments || {} };
+            streamingMsg.trace.push(target);
+          }
+          target.status = ev.ok === false ? "error" : "done";
+          target.result = ev.result;
+          target.duration_ms = ev.duration_ms;
+          scheduleRender();
+        } else if (ev.type === "step_next") {
+          curRoundRaw = "";
+          curThinkStep = null;
+          streamingMsg.content = "";
+          scheduleRender();
         } else if (ev.type === "done") {
-          if (typeof ev.raw_text === "string" && ev.raw_text.includes("<think>")) {
+          if (streamingMsg.trace.length > 0) {
+            if (typeof ev.raw_text === "string" && (ev.raw_text.includes("<think>") || ev.raw_text.includes("<tool_call>"))) {
+              const pFinal = splitThinkBlocks(ev.raw_text);
+              if (pFinal.hasThink && curThinkStep) {
+                curThinkStep.text = pFinal.thinking;
+                curThinkStep.closed = pFinal.closed;
+              }
+              finalText = stripToolCallDisplay(pFinal.answer).trim();
+            } else if (typeof ev.text === "string") {
+              finalText = stripToolCallDisplay(ev.text).trim();
+            } else {
+              finalText = stripToolCallDisplay(streamingMsg.content || "").trim();
+            }
+          } else if (typeof ev.raw_text === "string" && ev.raw_text.includes("<think>")) {
             finalText = ev.raw_text;
           } else if (typeof ev.text === "string") {
             finalText = ev.text;
@@ -1476,7 +1699,8 @@
       if (err && err.name === "AbortError") {
         abortedByUser = true;
         streamingMsg.pending = false;
-        if (!streamingMsg.content) {
+        const hasAnyTrace = Array.isArray(streamingMsg.trace) && streamingMsg.trace.length > 0;
+        if (!streamingMsg.content && !hasAnyTrace) {
           const idx = sess.messages.indexOf(streamingMsg);
           if (idx !== -1) sess.messages.splice(idx, 1);
         }
@@ -1633,6 +1857,19 @@
       savePrefsToStorage();
       scheduleContextRefresh(true);
     });
+
+    if (el.btnTools) {
+      el.btnTools.addEventListener("click", () => {
+        if (state.mode === "raw") {
+          showToast("工具调用仅在「多轮对话」模式下生效（纯底座续写无工具协议）");
+          return;
+        }
+        state.enableTools = !state.enableTools;
+        renderToolsButton();
+        savePrefsToStorage();
+        scheduleContextRefresh(true);
+      });
+    }
 
     if (el.effortSegmented) {
       el.effortSegmented.addEventListener("click", (e) => {

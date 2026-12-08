@@ -178,6 +178,7 @@ def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path) -> None:
         assert r_html.status_code == 200
         assert "LoopMind" in r_html.text
         assert 'id="effort-segmented"' in r_html.text
+        assert 'id="btn-tools"' in r_html.text
         assert 'data-effort="low"' in r_html.text
         assert 'data-effort="medium"' in r_html.text
         assert 'data-effort="high"' in r_html.text

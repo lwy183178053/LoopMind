@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LoopMind · 灵环极简对话</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/styles.css?v=5" />
+  <link rel="stylesheet" href="/styles.css?v=6" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -144,6 +144,12 @@
                   </svg>
                   <span>深度思考</span>
                 </button>
+                <button id="btn-tools" class="toggle-pill" type="button" title="启用内置工具：联网搜索 (web_search)、当前时间 (get_current_time)、科学计算 (calculator)">
+                  <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M11.6 3.7a3.2 3.2 0 0 0-3.8 4.4L3.7 12.2a1.3 1.3 0 0 0 1.9 1.9l4.1-4.1a3.2 3.2 0 0 0 4.4-3.8l-1.9 1.9-1.5-.4-.4-1.5 1.3-2.5z" />
+                  </svg>
+                  <span>工具</span>
+                </button>
                 <div id="effort-segmented" class="effort-pill-group" role="group" aria-label="思考程度档位">
                   <button class="effort-btn" type="button" data-effort="low" title="快速：优先响应速度，简单词尽早退出循环">快速</button>
                   <button class="effort-btn active" type="button" data-effort="medium" title="均衡：速度与质量平衡（默认推荐）">均衡</button>
@@ -244,6 +250,6 @@
   <!-- Subtle Floating Toast -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/app.js?v=5"></script>
+  <script src="/app.js?v=6"></script>
 </body>
 </html>
