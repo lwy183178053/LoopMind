@@ -8,7 +8,7 @@ import random
 import sys
 import time
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 _ROOT = Path(__file__).resolve().parents[1]
 
