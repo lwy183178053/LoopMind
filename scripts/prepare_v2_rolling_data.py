@@ -31,6 +31,10 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+# Prevent huggingface_hub from stalling 5s per call probing the interactive Colab UI secret vault
+if not os.environ.get("HF_TOKEN") and not os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+    os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
@@ -48,27 +52,31 @@ class SourceSpec:
     text_fields: Tuple[str, ...]
     weight: float
     is_code: bool = False
+    data_files: Optional[str] = None
 
 
-# Ungated, high-purity streaming sources aligned with doc/loopmind_v2_2b_plan.md (~50% ZH / 25% EN / 12% Code / 10% Math)
+# Live-verified 100% ungated streaming sources aligned with doc/loopmind_v2_2b_plan.md
+# (~52% ZH / 26% EN / 12% Code / 10% Math; tested directly on headless Colab VM)
 DEFAULT_SOURCES: List[SourceSpec] = [
     SourceSpec(
-        name="fineweb_edu_zh",
+        name="fineweb_edu_zh_4_5",
         category="zh",
         repo_id="opencsg/Fineweb-Edu-Chinese-V2.1",
-        config_name="4_5",
+        config_name=None,
         split="train",
         text_fields=("text", "content"),
         weight=0.38,
+        data_files="4_5/*.parquet",
     ),
     SourceSpec(
-        name="cci3_hq_zh",
+        name="fineweb_edu_zh_3_4",
         category="zh",
-        repo_id="BAAI/CCI3-HQ",
+        repo_id="opencsg/Fineweb-Edu-Chinese-V2.1",
         config_name=None,
         split="train",
         text_fields=("text", "content"),
         weight=0.14,
+        data_files="3_4/*.parquet",
     ),
     SourceSpec(
         name="smollm_fineweb_en",
@@ -111,14 +119,14 @@ DEFAULT_SOURCES: List[SourceSpec] = [
 
 # Fallback candidates if a primary streaming repo is temporarily unavailable on a mirror
 FALLBACK_SOURCES: Dict[str, List[SourceSpec]] = {
-    "cci3_hq_zh": [
+    "fineweb_edu_zh_3_4": [
         SourceSpec(
-            name="fineweb_edu_zh_3_4",
+            name="fineweb2_cmn_hani",
             category="zh",
-            repo_id="opencsg/Fineweb-Edu-Chinese-V2.1",
-            config_name="3_4",
+            repo_id="HuggingFaceFW/fineweb-2",
+            config_name="cmn_Hani",
             split="train",
-            text_fields=("text", "content"),
+            text_fields=("text",),
             weight=0.14,
         ),
     ],
@@ -200,16 +208,19 @@ def _open_stream(spec: SourceSpec, skip_docs: int = 0) -> Optional[Iterator[str]
     candidates = [spec] + FALLBACK_SOURCES.get(spec.name, [])
     for cand in candidates:
         try:
-            kwargs = {"split": cand.split, "streaming": True}
+            kwargs: Dict[str, object] = {"split": cand.split, "streaming": True}
+            if cand.data_files:
+                kwargs["data_files"] = cand.data_files
             if cand.config_name:
                 ds = load_dataset(cand.repo_id, cand.config_name, **kwargs)
             else:
                 ds = load_dataset(cand.repo_id, **kwargs)
             if skip_docs > 0:
                 ds = ds.skip(skip_docs)
+            sub_lbl = cand.data_files or cand.config_name or ""
             print(
                 f"[stream] opened {cand.name} ({cand.repo_id}"
-                f"{'/' + cand.config_name if cand.config_name else ''}, skip={skip_docs})",
+                f"{'/' + sub_lbl if sub_lbl else ''}, skip={skip_docs})",
                 flush=True,
             )
 
