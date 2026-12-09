@@ -106,10 +106,10 @@ train:
   sft_save_interval: 500
   sft_log_interval: 20
 
-  # Stage 3: 4K DPO (General + Anti-Hallucination Search-Agent + Specialty DPO)
-  # Eff batch = 2 * 8 = 16 pairs/step; 350 steps = 5,600 curated DPO pairs (~0.62 epoch, ~45 min on RTX 5090).
-  dpo_micro_batch_size: 2
-  dpo_grad_accum_steps: 8
+  # Stage 3: 4K DPO (General + Anti-Hallucination Search-Agent + Specialty DPO; verified max_len=1024)
+  # Eff batch = 4 * 4 = 16 pairs/step; 350 steps = 5,600 curated DPO pairs (~0.62 epoch, ~25 min on RTX 5090).
+  dpo_micro_batch_size: 4
+  dpo_grad_accum_steps: 4
   dpo_total_steps: 350
   dpo_warmup_steps: 30
   dpo_lr: 0.00002
