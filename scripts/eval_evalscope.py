@@ -26,7 +26,7 @@ EVAL_PRESETS: Dict[str, List[str]] = {
     "full": ["ceval", "cmmlu", "mmlu", "arc", "hellaswag", "winogrande", "gsm8k", "ifeval"],
 }
 
-# Benchmarks whose EvalScope default few_shot_num > 0 (must clamp to 0 for 1024-token context)
+# Benchmarks whose EvalScope default few_shot_num > 0 (clamped via --few-shot)
 _FEW_SHOT_BENCHMARKS = {"ceval", "cmmlu", "mmlu", "gsm8k", "arc", "hellaswag", "winogrande"}
 
 
@@ -119,7 +119,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="checkpoints/stage3/final",
+        default="checkpoints_4k/stage3/final",
         help="Checkpoint directory to auto-load when starting a local server (ignored if --api-url is set)",
     )
     parser.add_argument(
@@ -157,7 +157,7 @@ def _parse_args() -> argparse.Namespace:
         "--few-shot",
         type=int,
         default=0,
-        help="Few-shot count for MCQ/math benchmarks (keep 0 for 1024-token models; raise to 3-5 for 4K models)",
+        help="Few-shot count for MCQ/math benchmarks (0 for short-context eval; raise to 3-5 for 4K/64K models)",
     )
     parser.add_argument(
         "--max-tokens",

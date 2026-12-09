@@ -440,6 +440,9 @@ def test_stage2_sft_replay_masking_and_loop_controls_persistence(tmp_path: Path)
         pretrain_total_steps=2,
         pretrain_warmup_steps=1,
         pretrain_save_interval=2,
+        sft_use_lora=True,
+        sft_lr=2e-4,
+        lora_exclude_modules=".*routed_experts.*",
         sft_total_steps=4,
         sft_warmup_steps=1,
         sft_save_interval=2,
@@ -512,6 +515,8 @@ def test_stage3_non_destructive_merge_dpo_and_simpo(tmp_path: Path):
         pretrain_total_steps=2,
         pretrain_warmup_steps=1,
         pretrain_save_interval=2,
+        sft_use_lora=True,
+        sft_lr=2e-4,
         sft_total_steps=2,
         sft_warmup_steps=1,
         sft_save_interval=2,
@@ -764,5 +769,74 @@ def test_stage2_sft_dynamic_token_budget_packing_and_resume(tmp_path: Path):
     res2 = t2.train()
     assert res2["global_step"] == 4
     assert t2.dataset_cursor == 24
-    assert (tmp_path / "checkpoints/stage2/final/adapter/adapter_model.safetensors").exists()
+    assert (tmp_path / "checkpoints/stage2/final/model.safetensors").exists()
     assert all(np.isfinite(m["loss"]) for m in t2.metrics_history)
+
+
+def test_stage2_full_sft_and_stage3_all_linear_lora_dpo(tmp_path: Path):
+    """
+    Verify default Full-Parameter SFT (`sft_use_lora=False`) + Stage 3 `all-linear` LoRA DPO
+    (`lora_exclude_modules=None`, wrapping Attention + Dense/Shared + ALL routed MoE experts)
+    directly on top of Full-SFT `stage2/final/model.safetensors` without duplicating `merged_sft_base`.
+    """
+    from myllm.config import load_config
+
+    repo_root = Path(__file__).resolve().parents[1]
+    v2_post = load_config(repo_root / "configs/loopmind_2b_v2_posttrain.yaml")
+    assert v2_post.train.sft_use_lora is False
+    assert v2_post.train.lora_exclude_modules is None
+    assert "g_proj" in v2_post.train.lora_target_modules
+
+    pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=71)
+    cfg = _small_app_config(
+        tmp_path,
+        pretrain_total_steps=2,
+        pretrain_warmup_steps=1,
+        pretrain_save_interval=2,
+        sft_total_steps=4,
+        sft_warmup_steps=1,
+        sft_save_interval=2,
+        sft_lr=5e-4,
+        sft_replay_ratio=0.10,
+        dpo_total_steps=2,
+        dpo_warmup_steps=1,
+        dpo_save_interval=2,
+    )
+    assert cfg.train.sft_use_lora is False
+    assert cfg.train.lora_exclude_modules is None
+
+    PretrainTrainer(cfg, train_dataset=pre_ds).train()
+    s1_weights = tmp_path / "checkpoints/stage1/final/model.safetensors"
+    s1_sha = hashlib.sha256(s1_weights.read_bytes()).hexdigest()
+
+    sft_ds = SFTDataset(_make_synthetic_sft_records(n=24, seq_len=16), max_seq_len=32, pad_to_max_len=False)
+    sft_t1 = SFTTrainer(cfg, max_steps=2, train_dataset=sft_ds)
+    trainable_sft = [n for n, p in sft_t1.model.named_parameters() if p.requires_grad]
+    assert not any("lora_" in n for n in trainable_sft)
+    assert any("routed_experts" in n for n in trainable_sft)
+    assert any("tok_embeddings" in n for n in trainable_sft)
+    sft_t1.train()
+    assert (tmp_path / "checkpoints/stage2/step_000002/model.safetensors").exists()
+
+    # Pause/resume Full-SFT directly from stage2/step_000002
+    sft_t2 = SFTTrainer(cfg, resume="auto", train_dataset=sft_ds)
+    assert sft_t2.global_step == 2
+    sft_t2.train()
+    s2_final = tmp_path / "checkpoints/stage2/final/model.safetensors"
+    assert s2_final.exists()
+    assert not (tmp_path / "checkpoints/stage2/final/adapter").exists()
+    assert hashlib.sha256(s2_final.read_bytes()).hexdigest() != s1_sha
+
+    # Stage 3 DPO directly mounts all-linear LoRA (including routed_experts!) onto Full-SFT stage2/final
+    dpo_ds = DPODataset(_make_synthetic_dpo_records(n=16, seq_len=14), max_seq_len=32)
+    dpo_t = DPOTrainer(cfg, train_dataset=dpo_ds)
+    assert Path(dpo_t.base_checkpoint).resolve() == (tmp_path / "checkpoints/stage2/final").resolve()
+    assert not (tmp_path / "checkpoints/stage3/merged_sft_base").exists()
+    dpo_trainable = [n for n, p in dpo_t.model.named_parameters() if p.requires_grad]
+    assert any("routed_experts" in n and "lora_" in n for n in dpo_trainable)
+    assert any("q_proj" in n and "lora_" in n for n in dpo_trainable)
+    dpo_res = dpo_t.train()
+    assert dpo_res["global_step"] == 2
+    assert (tmp_path / "checkpoints/stage3/final/adapter/adapter_model.safetensors").exists()
+    ref_json = json.loads((tmp_path / "checkpoints/stage3/final/base_ref.json").read_text(encoding="utf-8"))
+    assert ref_json["rel_base_checkpoint"] == "stage2/final"

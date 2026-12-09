@@ -134,11 +134,12 @@ train:
     - 0.27
     - 0.16
     - 0.12
+  sft_use_lora: false
   sft_micro_batch_size: 4
   sft_grad_accum_steps: 8
   sft_total_steps: 3500
   sft_warmup_steps: 150
-  sft_lr: 0.0002
+  sft_lr: 0.00003
   sft_weight_decay: 0.01
   sft_min_lr_ratio: 0.05
   sft_grad_clip: 1.0
@@ -168,10 +169,11 @@ train:
     - k_proj
     - v_proj
     - o_proj
+    - g_proj
     - gate_proj
     - up_proj
     - down_proj
-  lora_exclude_modules: ".*routed_experts.*"
+  lora_exclude_modules: null
   probe_prompts:
     - 请解释什么是机器学习中的注意力机制。
     - 写一个Python函数判断一个正整数是否为质数。

@@ -78,7 +78,8 @@ def main() -> None:
         print(json.dumps(results, indent=2, ensure_ascii=False))
         return
 
-    print("=== Stage 2: LoRA + SFT ===")
+    sft_mode = "all-linear LoRA SFT" if getattr(cfg.train, "sft_use_lora", False) else "Full-Parameter SFT"
+    print(f"=== Stage 2: {sft_mode} ===")
     t2 = SFTTrainer(
         config=cfg,
         controller=controller,
@@ -94,7 +95,8 @@ def main() -> None:
         print(json.dumps(results, indent=2, ensure_ascii=False))
         return
 
-    print("=== Stage 3: LoRA + DPO ===")
+    dpo_mode = "SimPO" if getattr(cfg.train, "use_simpo", False) else "DPO"
+    print(f"=== Stage 3: all-linear LoRA + {dpo_mode} ===")
     t3 = DPOTrainer(
         config=cfg,
         controller=controller,

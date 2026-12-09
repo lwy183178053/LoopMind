@@ -14,7 +14,9 @@ from myllm.train import SFTTrainer, TrainingController, register_cli_signals
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 2: LoRA + SFT for LoopMind (灵环)")
+    parser = argparse.ArgumentParser(
+        description="Stage 2: Full-Parameter SFT / all-linear LoRA SFT for LoopMind (灵环)"
+    )
     parser.add_argument("--config", type=str, default="configs/default.yaml")
     parser.add_argument("--resume", type=str, default=None, help="'auto' or checkpoint path")
     parser.add_argument("--base-checkpoint", type=str, default=None, help="Stage 1 base checkpoint dir")
@@ -22,6 +24,8 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    sft_mode = "all-linear LoRA SFT" if getattr(cfg.train, "sft_use_lora", False) else "Full-Parameter SFT"
+    print(f"[Stage 2] Mode: {sft_mode} (checkpoints_dir={cfg.train.checkpoints_dir})", flush=True)
     controller = TrainingController(
         on_metrics=lambda m: (
             print(

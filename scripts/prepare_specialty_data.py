@@ -448,6 +448,35 @@ def _write_jsonl(records: Sequence[Dict[str, Any]], path: Path) -> None:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
+def _count_bad_align_pair(ids: Sequence[int], lbl: Sequence[int]) -> int:
+    if len(ids) != len(lbl) or len(ids) < 2:
+        return 1
+    if not any(x != -100 for x in lbl):
+        return 1
+    bad = 0
+    for i in range(len(ids) - 1):
+        if lbl[i] != -100 and lbl[i] != ids[i + 1]:
+            bad += 1
+    if all(x == -100 for x in lbl[:-1]) and lbl[-1] == ids[-1]:
+        bad += 1
+    return bad
+
+
+def _assert_shifted_sft_records(records: Sequence[Dict[str, Any]]) -> None:
+    bad = 0
+    for r in records:
+        bad += _count_bad_align_pair(r["input_ids"], r["labels"])
+    assert bad == 0, f"Specialty SFT causal shift assertion failed: bad_align={bad}"
+
+
+def _assert_shifted_dpo_records(records: Sequence[Dict[str, Any]]) -> None:
+    bad = 0
+    for r in records:
+        bad += _count_bad_align_pair(r["chosen_input_ids"], r["chosen_labels"])
+        bad += _count_bad_align_pair(r["rejected_input_ids"], r["rejected_labels"])
+    assert bad == 0, f"Specialty DPO causal shift assertion failed: bad_align={bad}"
+
+
 def _tokenize_sft_4k(
     records: Sequence[Dict[str, Any]],
     tokenizer: BilingualTokenizer,
@@ -456,7 +485,12 @@ def _tokenize_sft_4k(
     out: List[Dict[str, Any]] = []
     stats = {"kept": 0, "dropped_too_long": 0, "dropped_invalid": 0, "total_tokens": 0}
     for rec in records:
-        ids, labels = tokenizer.encode_chat_with_mask(rec["messages"], max_tokens=None)
+        full_ids, full_labels = tokenizer.encode_chat_with_mask(rec["messages"], max_tokens=None)
+        if len(full_ids) < 2 or len(full_ids) != len(full_labels):
+            stats["dropped_invalid"] += 1
+            continue
+        ids = full_ids[:-1]
+        labels = full_labels[1:]
         n = len(ids)
         if n < 16 or not any(lb != -100 for lb in labels):
             stats["dropped_invalid"] += 1
@@ -479,14 +513,20 @@ def _tokenize_dpo_4k(
     stats = {"kept": 0, "dropped_too_long": 0, "dropped_invalid": 0}
     for rec in records:
         p = rec["prompt"]
-        c_ids, c_lbl = tokenizer.encode_chat_with_mask(
-            [{"role": "user", "content": p}, {"role": "assistant", "content": rec["chosen"]}],
+        ctx = list(p) if isinstance(p, list) else [{"role": "user", "content": str(p)}]
+        c_full_ids, c_full_lbl = tokenizer.encode_chat_with_mask(
+            ctx + [{"role": "assistant", "content": rec["chosen"]}],
             max_tokens=None,
         )
-        r_ids, r_lbl = tokenizer.encode_chat_with_mask(
-            [{"role": "user", "content": p}, {"role": "assistant", "content": rec["rejected"]}],
+        r_full_ids, r_full_lbl = tokenizer.encode_chat_with_mask(
+            ctx + [{"role": "assistant", "content": rec["rejected"]}],
             max_tokens=None,
         )
+        if len(c_full_ids) < 2 or len(r_full_ids) < 2:
+            stats["dropped_invalid"] += 1
+            continue
+        c_ids, c_lbl = c_full_ids[:-1], c_full_lbl[1:]
+        r_ids, r_lbl = r_full_ids[:-1], r_full_lbl[1:]
         if len(c_ids) > max_len or len(r_ids) > max_len:
             stats["dropped_too_long"] += 1
             continue
@@ -531,17 +571,103 @@ def _split_and_write(
     return n_tr, n_va
 
 
+def _source_counts(records: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for r in records:
+        src = str(r.get("source", "unknown"))
+        counts[src] = counts.get(src, 0) + 1
+    return counts
+
+
+def repack_from_raw(
+    out_dir: Path,
+    tokenizer_dir: Path,
+    seed: int = 42,
+    max_len: int = 4096,
+) -> Dict[str, Any]:
+    """Offline re-tokenization from `{out_dir}/raw/*.jsonl` into shifted `tokenized_32k/*.jsonl` (`bad_align == 0`)."""
+    t0 = time.perf_counter()
+    raw_dir = out_dir / "raw"
+    tok_dir = out_dir / "tokenized_32k"
+    design_path = raw_dir / "design_ui_sft.jsonl"
+    humor_path = raw_dir / "humor_quirky_sft.jsonl"
+    dpo_path = raw_dir / "specialty_dpo.jsonl"
+    for req_p in (design_path, humor_path, dpo_path):
+        if not req_p.is_file():
+            raise FileNotFoundError(f"Required raw specialty JSONL not found: {req_p}")
+
+    design_sft = list(_iter_jsonl_rows(design_path))
+    humor_sft = list(_iter_jsonl_rows(humor_path))
+    all_dpo = list(_iter_jsonl_rows(dpo_path))
+
+    tokenizer = BilingualTokenizer.load(tokenizer_dir)
+    design_tok, design_tok_stats = _tokenize_sft_4k(design_sft, tokenizer, max_len=max_len)
+    humor_tok, humor_tok_stats = _tokenize_sft_4k(humor_sft, tokenizer, max_len=max_len)
+    dpo_tok, dpo_tok_stats = _tokenize_dpo_4k(all_dpo, tokenizer, max_len=max_len)
+
+    _assert_shifted_sft_records(design_tok)
+    _assert_shifted_sft_records(humor_tok)
+    _assert_shifted_dpo_records(dpo_tok)
+
+    d_tr, d_va = _split_and_write(
+        design_tok, tok_dir / "sft_design_4k_train.jsonl", tok_dir / "sft_design_4k_val.jsonl", seed=seed
+    )
+    h_tr, h_va = _split_and_write(
+        humor_tok, tok_dir / "sft_humor_4k_train.jsonl", tok_dir / "sft_humor_4k_val.jsonl", seed=seed + 1
+    )
+    p_tr, p_va = _split_and_write(
+        dpo_tok, tok_dir / "dpo_specialty_4k_train.jsonl", tok_dir / "dpo_specialty_4k_val.jsonl", seed=seed + 2
+    )
+
+    manifest_path = out_dir / "manifest.json"
+    existing_manifest: Dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_manifest = {}
+
+    manifest = {
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "elapsed_sec": round(time.perf_counter() - t0, 1),
+        "raw_portable_for_v2": existing_manifest.get("raw_portable_for_v2")
+        or {
+            "design_ui_sft": {"count": len(design_sft), "sources": _source_counts(design_sft)},
+            "humor_quirky_sft": {"count": len(humor_sft), "sources": _source_counts(humor_sft)},
+            "specialty_dpo": {"count": len(all_dpo)},
+        },
+        "tokenized_32k_4k": {
+            "sft_design_4k": {"train": d_tr, "val": d_va, **design_tok_stats},
+            "sft_humor_4k": {"train": h_tr, "val": h_va, **humor_tok_stats},
+            "dpo_specialty_4k": {"train": p_tr, "val": p_va, **dpo_tok_stats},
+        },
+        "causal_shift_verified": "100% shifted (bad_align=0)",
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return manifest
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare LoopMind Specialty Datasets (UI Design Aesthetics + Humor/Quirky + DPO)")
     parser.add_argument("--out-dir", type=str, default="data/specialty")
     parser.add_argument("--tokenizer-dir", type=str, default="data/tokenizer")
     parser.add_argument("--keep-raw-cache", action="store_true", help="Keep downloaded raw HF cache")
     parser.add_argument("--reuse-humor", action="store_true", help="Reuse existing raw/humor_quirky_sft.jsonl")
+    parser.add_argument(
+        "--repack-from-raw",
+        action="store_true",
+        help="Offline mode: re-tokenize raw/{design_ui_sft,humor_quirky_sft,specialty_dpo}.jsonl into shifted tokenized_32k/*.jsonl",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     t0 = time.perf_counter()
     out_dir = _ROOT / args.out_dir
+    if args.repack_from_raw:
+        manifest = repack_from_raw(out_dir=out_dir, tokenizer_dir=_ROOT / args.tokenizer_dir, seed=args.seed)
+        print("=== SPECIALTY OFFLINE REPACK COMPLETE ===", flush=True)
+        print(json.dumps(manifest, indent=2, ensure_ascii=False), flush=True)
+        return
     cache_dir = out_dir / "_raw_cache"
     raw_dir = out_dir / "raw"
     tok_dir = out_dir / "tokenized_32k"
@@ -580,6 +706,10 @@ def main() -> None:
     design_tok, design_tok_stats = _tokenize_sft_4k(design_sft, tokenizer, max_len=4096)
     humor_tok, humor_tok_stats = _tokenize_sft_4k(humor_sft, tokenizer, max_len=4096)
     dpo_tok, dpo_tok_stats = _tokenize_dpo_4k(all_dpo, tokenizer, max_len=4096)
+
+    _assert_shifted_sft_records(design_tok)
+    _assert_shifted_sft_records(humor_tok)
+    _assert_shifted_dpo_records(dpo_tok)
 
     d_tr, d_va = _split_and_write(
         design_tok, tok_dir / "sft_design_4k_train.jsonl", tok_dir / "sft_design_4k_val.jsonl", seed=args.seed

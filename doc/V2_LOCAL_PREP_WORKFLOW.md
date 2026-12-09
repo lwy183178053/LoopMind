@@ -7,15 +7,16 @@
 
 ## 0. 仓库约定与环境准备（Windows PowerShell 5.1）
 
-### 0.1 HuggingFace 私有仓库布局
-- **数据集仓**：`applewen/loopmind-2.6B-v2-dataset`（Private）
+### 0.1 HuggingFace 仓库布局
+- **数据集仓**：`applewen/loopmind-2.6B-v2-dataset`（**Public，严禁放置任何 `README.md`**）
   - `tokenizer/`：`49,152` BPE 词表（`0..7` 核心特殊词 + `49088..49151` 64 预留原子槽位）
   - `buckets/bucket_000 .. bucket_004/`：Stage 1A（`10B` tokens, `seq_len=4096`）
   - `buckets/bucket_005 .. bucket_008/`：Stage 1B（`8B` tokens, `seq_len=4096`）
   - `buckets/bucket_64k_000 .. bucket_64k_001/`：Stage 1C（`4B` tokens, `seq_len=65536`）
   - `search_agent/raw/`：搜索反思数据包（`8,596` SFT + `20` DPO，工具输出统一为 `user` 角色 `<tool_response>`）
   - `specialty/raw/`：高审美 UI（`2,535`）+ 幽默/`《S.H.I.T.》`（`12,062`）+ DPO（`21`）
-  - `dataset_manifest.json`
+  - `posttrain/` + `posttrain/raw/`：V2 Stage 2/3 洁净后训练包（`{sft,dpo}_{train,val}.jsonl` 与 `raw/*_raw.jsonl`、`manifest.json`）
+  - `dataset_manifest.json`、`stage_dataset_manifest.json`、`v2_pretrain_recipe.json`（均不含 `README.md`；本地 `data_v2/` 亦严禁创建 `README.md`，全局目录索引见 [`doc/DATA_LAYOUT.md`](DATA_LAYOUT.md)）
 - **权重仓**：`applewen/loopmind-2b-v2-ckpts`（Private）
   - 存放 `checkpoints_v2_stage1a/`、`checkpoints_v2_stage1b/`、`checkpoints_v2_64k/` 与 `logs_v2/`。
 
@@ -144,6 +145,29 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
 ```powershell
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py logs <node_id> --tail 60
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py stop <node_id>
+```
+
+---
+
+## 3.5 V2 Stage 2/3 后训练数据准备、HF 同步与训练（Full-SFT + `all-linear` LoRA DPO）
+
+Stage 1C 64K 收官后，使用 `configs/loopmind_2b_v2_posttrain.yaml`（`rope_theta: 2000000.0`，`sft_use_lora: false`，`sft_max_seq_len: 8192`，`dpo_max_seq_len: 4096`，`use_flash_causal_only: false`）执行 Stage 2 Full-Parameter SFT 与 Stage 3 `all-linear` LoRA DPO：
+
+```powershell
+# 1. 本地 CPU 组装 V2 49,152 词表洁净后训练数据集（输出至 data_v2/v2_posttrain_clean/，含 raw/*_raw.jsonl，无 README.md）
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_v2_posttrain.py `
+  --out-dir data_v2/v2_posttrain_clean --tokenizer-dir data_v2/tokenizer --sft-max-seq-len 8192 --dpo-max-seq-len 4096
+
+# 2. 严格离线审计（bad_align == 0）
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/audit_datasets.py --strict
+
+# 3. 上传 posttrain/ 至 applewen/loopmind-2.6B-v2-dataset（自动保持 buckets/*、tokenizer/ 不动，并强制拦截任何 README.md）
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --dry-run --repo v2
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --repo v2 --verify-remote
+
+# 4. 云端 H100/G4（80~96 GB）执行 Stage 2 Full-SFT -> Stage 3 all-linear LoRA DPO
+python scripts/train_sft.py --config configs/loopmind_2b_v2_posttrain.yaml --base-checkpoint checkpoints_v2_64k/stage1/final --resume auto
+python scripts/train_dpo.py --config configs/loopmind_2b_v2_posttrain.yaml --stage2-checkpoint checkpoints_v2_64k/stage2/final --resume auto
 ```
 
 ---

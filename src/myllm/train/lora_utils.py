@@ -21,6 +21,17 @@ from ..model import MyLLMLoopMoE
 
 SPECIAL_TOKEN_EMBED_ROWS = 8
 
+ALL_LINEAR_LORA_TARGETS: Tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "g_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
 LOOP_CONTROL_SUBSTRINGS = (
     "pre_attn_norm",
     "post_attn_norm",
@@ -101,6 +112,66 @@ def unfreeze_special_token_embeddings(
     return emb_weight, handle
 
 
+def resolve_target_modules(model: nn.Module, train_cfg: TrainConfig) -> List[str]:
+    """
+    Resolve LoRA target module names for `MyLLMLoopMoE`.
+
+    Expands `"all-linear"` (or default target list) across Attention (`q/k/v/o_proj`),
+    Gated Attention (`g_proj` when present), Dense/Shared FFN, and all MoE
+    `routed_experts.*` (`gate/up/down_proj`) `nn.Linear` layers, while never
+    targeting `lm_head` or `tok_embeddings`.
+    """
+    existing_linear = {
+        name.rsplit(".", 1)[-1]
+        for name, mod in model.named_modules()
+        if isinstance(mod, nn.Linear)
+    } - {"lm_head", "tok_embeddings"}
+
+    raw_targets = getattr(train_cfg, "lora_target_modules", None)
+    if raw_targets is None:
+        raw_list = list(ALL_LINEAR_LORA_TARGETS)
+    elif isinstance(raw_targets, str):
+        raw_list = [t.strip() for t in raw_targets.split(",") if t.strip()]
+    else:
+        raw_list = [str(t).strip() for t in raw_targets if str(t).strip()]
+
+    expanded: List[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        if item.lower() in ("all-linear", "all_linear", "all"):
+            candidates = ALL_LINEAR_LORA_TARGETS
+        else:
+            candidates = (item,)
+        for cand in candidates:
+            if cand in ("lm_head", "tok_embeddings") or cand in seen:
+                continue
+            seen.add(cand)
+            expanded.append(cand)
+
+    if not expanded:
+        expanded = list(ALL_LINEAR_LORA_TARGETS)
+
+    present_targets = [t for t in expanded if t in existing_linear]
+    return present_targets or expanded
+
+
+def _normalize_exclude_modules(raw_exclude: Any) -> Optional[str | List[str]]:
+    if raw_exclude is None:
+        return None
+    if isinstance(raw_exclude, str):
+        s = raw_exclude.strip()
+        return None if not s or s.lower() in ("none", "null") else s
+    if isinstance(raw_exclude, (list, tuple, set)):
+        cleaned = [
+            str(x).strip()
+            for x in raw_exclude
+            if str(x).strip() and str(x).strip().lower() not in ("none", "null")
+        ]
+        return cleaned or None
+    s = str(raw_exclude).strip()
+    return None if not s or s.lower() in ("none", "null") else s
+
+
 def apply_lora_to_model(
     model: MyLLMLoopMoE,
     train_cfg: TrainConfig,
@@ -109,8 +180,9 @@ def apply_lora_to_model(
     unfreeze_controls: bool = True,
 ) -> PeftModel:
     """
-    Mount PEFT LoRA adapters onto `MyLLMLoopMoE` (Attention Q/K/V/O + Dense/Shared FFN,
-    excluding routed experts) and unfreeze loop-control parameters when `unfreeze_controls=True`.
+    Mount PEFT LoRA adapters onto `MyLLMLoopMoE` using `all-linear` defaults
+    (Attention Q/K/V/O + Gated Attn g_proj + Dense/Shared/Routed MoE Experts when
+    `lora_exclude_modules` is unset) and unfreeze loop-control parameters when `unfreeze_controls=True`.
     """
     if adapter_dir is not None:
         peft_model = PeftModel.from_pretrained(
@@ -119,12 +191,16 @@ def apply_lora_to_model(
             is_trainable=is_trainable,
         )
     else:
+        present_targets = resolve_target_modules(model, train_cfg)
+        exclude_modules = _normalize_exclude_modules(
+            getattr(train_cfg, "lora_exclude_modules", None)
+        )
         lora_cfg = LoraConfig(
             r=int(train_cfg.lora_r),
             lora_alpha=int(train_cfg.lora_alpha),
             lora_dropout=float(train_cfg.lora_dropout),
-            target_modules=list(train_cfg.lora_target_modules),
-            exclude_modules=train_cfg.lora_exclude_modules or None,
+            target_modules=present_targets,
+            exclude_modules=exclude_modules,
             bias="none",
         )
         peft_model = get_peft_model(model, lora_cfg)

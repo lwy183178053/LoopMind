@@ -91,16 +91,24 @@ def test_real_artifacts_stage0_and_checkpoints_integrity() -> None:
     else:
         # Slim cloud-pulled Stage 1 base only stores `stage1/final`
         s1_step = s1_final
+    s2_full = ckpt_root / "stage2" / "final" / "model.safetensors"
     s2_adapter = ckpt_root / "stage2" / "final" / "adapter" / "adapter_model.safetensors"
     s3_merged = ckpt_root / "stage3" / "merged_sft_base" / "model.safetensors"
     s3_adapter = ckpt_root / "stage3" / "final" / "adapter" / "adapter_model.safetensors"
 
-    for p in (s1_final, s1_step, s2_adapter, s3_merged, s3_adapter):
-        assert p.is_file(), f"Missing checkpoint artifact: {p}"
-
-    assert _sha256(s1_final) == _sha256(s1_step)
-    assert _sha256(s1_final) != _sha256(s3_merged)
-    assert s1_final.stat().st_mtime < s2_adapter.stat().st_mtime < s3_adapter.stat().st_mtime
+    if s2_full.is_file():
+        # Full-Parameter Stage 2 SFT + Stage 3 all-linear LoRA DPO directly on stage2/final
+        for p in (s1_final, s1_step, s2_full, s3_adapter):
+            assert p.is_file(), f"Missing checkpoint artifact: {p}"
+        assert _sha256(s1_final) == _sha256(s1_step)
+        assert _sha256(s1_final) != _sha256(s2_full)
+        assert s1_final.stat().st_mtime < s2_full.stat().st_mtime < s3_adapter.stat().st_mtime
+    else:
+        for p in (s1_final, s1_step, s2_adapter, s3_merged, s3_adapter):
+            assert p.is_file(), f"Missing checkpoint artifact: {p}"
+        assert _sha256(s1_final) == _sha256(s1_step)
+        assert _sha256(s1_final) != _sha256(s3_merged)
+        assert s1_final.stat().st_mtime < s2_adapter.stat().st_mtime < s3_adapter.stat().st_mtime
 
 
 def test_no_ablation_or_temp_artifacts_present() -> None:

@@ -1,6 +1,7 @@
 # LoopMind（灵环）— 自研循环递归 MoE 大语言模型
 
 > **脚本与 CLI 索引**：[**scripts/README.md**](scripts/README.md)  
+> **数据目录与 HF 阶段映射总览**：[**doc/DATA_LAYOUT.md**](doc/DATA_LAYOUT.md)（机器清单：[`data/DATASET_MAP.json`](data/DATASET_MAP.json)）  
 > **V2（`LoopMind-2.6B`）数据打包与 Colab 训练手册**：[**doc/V2_LOCAL_PREP_WORKFLOW.md**](doc/V2_LOCAL_PREP_WORKFLOW.md)  
 > **研究总思路、消融矩阵与工程校准笔记**：[**doc/research_plan_and_ablations.md**](doc/research_plan_and_ablations.md)
 
@@ -24,7 +25,7 @@
 | **后训练核心包** | 通用 + 4K CoT + 4K Tools + 搜索反思 + 内置三工具 + 幽默/UI + 4K DPO | 通用 + 长上下文 CoT + Tools + **搜索反思**（`web_search` `8,596` SFT + `20` DPO）+ 特色 UI / 幽默 + DPO |
 | **本机权重保留规范** | 仅保留精简 `checkpoints_4k/stage1/final` 底座与最终 SFT/DPO `final`（不留 `step_*` 中间态） | 仅保留精简最终 64K 底座与最终 SFT/DPO `final`（不留 `step_*` 中间态） |
 | **RTX 5070 12G 推理** | BF16 权重 `0.65 GB`，`8K` 总占 `~0.85 GB` | BF16 权重 **`5.24 GB`**，`64K` 总占 **`~7.5 GB`**，**`128K`** 总占 **`~9.7 GB`** |
-| **HF 仓库** | `applewen/loopmind-325M-v1-dataset` | `applewen/loopmind-2.6B-v2-dataset` / `applewen/loopmind-2b-v2-ckpts` |
+| **HF 仓库** | `applewen/loopmind-325M-v1-dataset`（Private） | `applewen/loopmind-2.6B-v2-dataset`（Public，**不含 `README.md`**）/ `applewen/loopmind-2b-v2-ckpts` |
 
 > **V2 精确参数分布（`2,622,304,833`）**：Embedding `100.7M` + Mini-Engram `403M` (`21.1%` 稀疏预算) + 18 层 Gated Attention `g_proj` `75.5M` + Dense 前后 8 层 `361M` + Core MoE 10 层 `1.68B`。  
 > **特殊 Token 规划（`src/myllm/data/tokenizer.py`）**：`0..7` 固定为 `<|pad|>`, `<|bos|>`, `<|eos|>`, `<|im_start|>`, `<|im_end|>`, `<|unk|>`, `<think>`, `</think>`；末尾 64 个预留原子槽位（V1 `32768..32831` / V2 `49088..49151`）覆盖 `<tool_call>` / `<tool_response>`、多模态视觉音频、搜索/代码 FIM 与文档引用符。
@@ -54,18 +55,20 @@ MyLLM/
 $env:CUDA_VISIBLE_DEVICES="-1"; python -m pytest -q -ra
 ```
 
-### 2. V1（`LoopMind-325M`）AutoDL 云端训练（`4K` 收官 → `YaRN 2× 8K`）
+### 2. V1（`LoopMind-325M`）4K 底座与本地 RTX 5070 Full-SFT + `all-linear` LoRA DPO
 
-```bash
-pip install -r requirements-cloud.txt
-pip install --no-deps -e .
+```powershell
+# 0. 可选：如在 AutoDL 云端复现 Stage 1B (1K) → 1C (4K 扩窗退火，总计 3.15B)
+# python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_3b.yaml --resume auto --max-steps 42000
+# python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_4k.yaml --resume checkpoints_3b/stage1/step_042000 --reset-cursor
 
-# Stage 1B (3.0B 1K) → 1C (4K 扩窗退火，总计 3.15B)
-python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_3b.yaml --resume auto --max-steps 42000
-python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_4k.yaml --resume checkpoints_3b/stage1/step_042000 --reset-cursor
+# 1. 本地 CPU 校验洁净 4K 后训练数据包 `data/v1_clean_sft_4k`（只读校验 bad_align == 0）
+$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_v1_clean_fullsft.py --verify-only --out-dir data/v1_clean_sft_4k
 
-# Stage 2 4K Super-SFT & Stage 3 4K DPO
+# 2. 本地 RTX 5070 (12 GB)：Stage 2 Full-Parameter SFT（sft_use_lora: false，全参解冻 + 8% 4K Replay）
 python scripts/train_sft.py --config configs/loopmind_325m_v1_posttrain_4k.yaml --resume auto
+
+# 3. 本地 RTX 5070 (12 GB)：Stage 3 all-linear LoRA DPO（直接挂载 stage2/final/model.safetensors）
 python scripts/train_dpo.py --config configs/loopmind_325m_v1_posttrain_4k.yaml --resume auto
 ```
 
@@ -103,7 +106,21 @@ python scripts/eval_evalscope.py --config configs/loopmind_2b_v2_stage1c_64k.yam
 | [`configs/inference_presets.yaml`](configs/inference_presets.yaml) | V1 + V2 统一 | V1 (`LoopMind-325M`) 与 V2 (`LoopMind-2.6B-v2`) 三档推理参数与上下文上限配置 |
 | [`configs/loopmind_325m_cloud_3b.yaml`](configs/loopmind_325m_cloud_3b.yaml) | V1 (Stage 1B) | 云端 Stage 1B（1K, `19,125→42,000` 步, 累计 `~2.76B`） |
 | [`configs/loopmind_325m_cloud_4k.yaml`](configs/loopmind_325m_cloud_4k.yaml) | V1 (Stage 1C) | 云端 Stage 1C（原生 **4K** 扩窗与退火收官 `42,000→48,000` 步, 总计 `~3.15B`; `yarn_original=4096`） |
-| [`configs/loopmind_325m_v1_posttrain_4k.yaml`](configs/loopmind_325m_v1_posttrain_4k.yaml) | V1 (Stage 2/3) | V1 云端 4K Super-SFT（步内动态打包）与 4K DPO 后训练配置 |
+| [`configs/loopmind_325m_v1_posttrain_4k.yaml`](configs/loopmind_325m_v1_posttrain_4k.yaml) | V1 (Stage 2/3) | 本地 RTX 5070 (12 GB) V1 4K **Full-Parameter SFT**（`sft_use_lora: false`, `data/v1_clean_sft_4k`）与 **`all-linear` LoRA DPO** |
 | [`configs/loopmind_2b_v2_stage1a.yaml`](configs/loopmind_2b_v2_stage1a.yaml) | V2 (Stage 1A) | `0→10B` (`4K`, `active_loops: 1`, `bucket_000..004`, `use_chunked_ce: true`) |
 | [`configs/loopmind_2b_v2_stage1b.yaml`](configs/loopmind_2b_v2_stage1b.yaml) | V2 (Stage 1B) | `10B→18B` (`4K`, `3 轮 + MGAH`, `bucket_005..008`, `stable_end@68,670`) |
-| [`configs/loopmind_2b_v2_stage1c_64k.yaml`](configs/loopmind_2b_v2_stage1c_64k.yaml) | V2 (Stage 1C) | `18B→22B`（原生 **64K**, `bucket_64k_000..001`, `use_flash_causal_only: true`, `use_chunked_ce: true`, YaRN `2×→128K`） |
+| [`configs/loopmind_2b_v2_stage1c_64k.yaml`](configs/loopmind_2b_v2_stage1c_64k.yaml) | V2 (Stage 1C) | `18B→22B`（原生 **64K**, `bucket_64k_000..001`, `use_flash_causal_only: true`, `use_chunked_ce: true`, `rope_theta: 2000000.0`, YaRN `2×→128K`） |
+| [`configs/loopmind_2b_v2_posttrain.yaml`](configs/loopmind_2b_v2_posttrain.yaml) | V2 (Stage 2/3) | V2 **Full-Parameter SFT**（`sft_max_seq_len: 8192`, `data_v2/v2_posttrain_clean`）与 **`all-linear` LoRA DPO**（`dpo_max_seq_len: 4096`, `rope_theta: 2000000.0`） |
+
+---
+
+## 五、V1 & V2 阶段数据集映射速览
+
+> 完整目录说明与 Windows 符号链接策略见 [**doc/DATA_LAYOUT.md**](doc/DATA_LAYOUT.md) 与 [`data/DATASET_MAP.json`](data/DATASET_MAP.json)；分阶段校验与上传统一由 `scripts/push_stage_datasets_hf.py` 执行。
+
+| 产品线 / 阶段 | 配置 | 本地数据路径 | HF 仓库目录 |
+|---|---|---|---|
+| **V1 Stage 1A/1B/1C** | `loopmind_325m_cloud_{3b,4k}.yaml` | `data/processed/`, `data/expansion/pretrain_{1k,4k}/` | `applewen/loopmind-325M-v1-dataset` (`stage1a_1k/`, `stage1b_1k/`, `stage1c_4k/`, `tokenizer/`) |
+| **V1 Stage 2 / Stage 3** | `loopmind_325m_v1_posttrain_4k.yaml` | `data/v1_clean_sft_4k/{sft,dpo}_{train,val}.jsonl` (+ 4K replay 符号链接) | `applewen/loopmind-325M-v1-dataset` (`stage2_clean_sft_4k/`, `stage3_clean_dpo_4k/`, `stage_dataset_manifest.json`) |
+| **V2 Stage 1A/1B/1C** | `loopmind_2b_v2_stage1{a,b,c_64k}.yaml` | `data_v2/bucket_000..008`, `bucket_64k_000..001` | `applewen/loopmind-2.6B-v2-dataset`（`buckets/*`, `tokenizer/`, **无 `README.md`**） |
+| **V2 Stage 2 / Stage 3** | `loopmind_2b_v2_posttrain.yaml` | `data_v2/v2_posttrain_clean/{sft,dpo}_{train,val}.jsonl` + `raw/*_raw.jsonl` | `applewen/loopmind-2.6B-v2-dataset`（`posttrain/`, `posttrain/raw/`, `stage_dataset_manifest.json`, **无 `README.md`**） |

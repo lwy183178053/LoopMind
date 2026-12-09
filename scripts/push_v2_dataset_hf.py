@@ -27,7 +27,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import zlib
 
 os.environ.setdefault("PYTHONUNBUFFERED", "1")
@@ -37,7 +37,53 @@ if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 DEFAULT_DATASET_REPO = "applewen/loopmind-2.6B-v2-dataset"
+V2_NO_README_REPO_ID = "applewen/loopmind-2.6B-v2-dataset"
 ESTIMATED_UPLOAD_MB_PER_SEC = 3.0  # ~10.8 GB/hr sustained home Xet bandwidth
+
+
+def _is_readme_path(path_str: str) -> bool:
+    """Return True if any path segment or basename starts with case-insensitive `readme`."""
+    norm = str(path_str).replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [p.strip() for p in norm.split("/") if p.strip()]
+    return any(part.lower().startswith("readme") for part in parts)
+
+
+def validate_no_readme_in_paths(
+    paths: Iterable[str],
+    repo_id: Optional[str] = None,
+) -> None:
+    """Hard pre-upload guard rejecting any case-insensitive `readme*` file in staged payloads."""
+    offending = sorted({str(p) for p in paths if _is_readme_path(str(p))})
+    if offending:
+        target = repo_id or DEFAULT_DATASET_REPO
+        raise ValueError(
+            f"NO-README policy violation for {target}: refusing to stage/upload README files: {offending}"
+        )
+
+
+def _scan_dir_for_readme(folder: Path, prefix: str = "") -> List[str]:
+    if not folder.is_dir():
+        return []
+    found: List[str] = []
+    for p in folder.rglob("*"):
+        if p.is_file():
+            rel = p.relative_to(folder).as_posix()
+            remote = f"{prefix.strip('/')}/{rel}" if prefix.strip("/") else rel
+            found.append(remote)
+    return found
+
+
+def verify_no_remote_readme(api: Any, repo_id: str) -> List[str]:
+    """Verify via HfApi.list_repo_files() that zero `readme*` files exist in the remote V2 dataset repo."""
+    repo_files = list(api.list_repo_files(repo_id=repo_id, repo_type="dataset"))
+    offending = sorted(f for f in repo_files if _is_readme_path(f))
+    if offending:
+        raise RuntimeError(
+            f"Remote NO-README policy violation in {repo_id}: found forbidden files {offending}"
+        )
+    return repo_files
 
 
 def resolve_hf_token() -> Optional[str]:
@@ -314,6 +360,13 @@ def verify_remote_manifest(manifest_path: Path, repo_id: str, token: Optional[st
         if item_path is not None and item_size is not None:
             remote_sizes[item_path] = int(item_size)
 
+    if repo_id.lower().endswith("loopmind-2.6b-v2-dataset") or repo_id == V2_NO_README_REPO_ID:
+        offending_remote = sorted(p for p in remote_sizes if _is_readme_path(p))
+        if offending_remote:
+            raise RuntimeError(
+                f"Remote NO-README policy violation in {repo_id}: found forbidden files {offending_remote}"
+            )
+
     missing: List[str] = []
     size_mismatches: List[Dict[str, Any]] = []
     verified_count = 0
@@ -436,6 +489,32 @@ def run_push_pipeline(
     manifest["estimated_upload_sec"] = round(eta_sec, 3)
     manifest["estimated_upload_min"] = round(eta_sec / 60.0, 3)
 
+    # Hard NO-README guard before writing/uploading anything
+    planned_remote_paths: List[str] = ["dataset_manifest.json"]
+    if push_tokenizer:
+        tok_dir = root / "tokenizer"
+        planned_remote_paths.extend(_scan_dir_for_readme(tok_dir, prefix="tokenizer"))
+        planned_remote_paths.extend(
+            finfo.get("remote_path", f"tokenizer/{fname}")
+            for fname, finfo in (manifest.get("tokenizer", {}).get("files") or {}).items()
+        )
+    for _, bdir, binfo in verified_buckets:
+        planned_remote_paths.extend(_scan_dir_for_readme(bdir, prefix=f"buckets/{bdir.name}"))
+        planned_remote_paths.extend(
+            finfo.get("remote_path", f"buckets/{bdir.name}/{fname}")
+            for fname, finfo in (binfo.get("files") or {}).items()
+        )
+    if push_specialty:
+        sdir = Path(specialty_dir)
+        planned_remote_paths.extend(_scan_dir_for_readme(sdir / "raw", prefix="specialty/raw"))
+        if (sdir / "manifest.json").is_file():
+            planned_remote_paths.append("specialty/manifest.json")
+        planned_remote_paths.extend(
+            finfo.get("remote_path", f"specialty/{fname}")
+            for fname, finfo in (manifest.get("specialty", {}).get("files") or {}).items()
+        )
+    validate_no_readme_in_paths(planned_remote_paths, repo_id=target_repo)
+
     root.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False))
 
@@ -538,6 +617,10 @@ def run_push_pipeline(
         repo_type="dataset",
         commit_message="Update dataset_manifest.json",
     )
+
+    # Hard post-upload verification on V2 repo: zero readme* files allowed
+    if target_repo.lower().endswith("loopmind-2.6b-v2-dataset") or target_repo == V2_NO_README_REPO_ID:
+        verify_no_remote_readme(api, target_repo)
 
     elapsed = time.perf_counter() - t0
     out: Dict[str, Any] = {

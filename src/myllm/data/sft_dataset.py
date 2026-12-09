@@ -4,7 +4,7 @@ import csv
 import json
 import math
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import pyarrow.parquet as pq
 import torch
@@ -356,14 +356,22 @@ class SFTReplayDataset(Dataset):
     def __init__(
         self,
         sft_dataset: SFTDataset,
-        pretrain_dataset: Optional[PretrainDataset] = None,
+        pretrain_dataset: Optional[Dataset] = None,
         replay_ratio: float = 0.10,
+        max_seq_len: Optional[int] = None,
     ) -> None:
         self.sft_dataset = sft_dataset
         self.pretrain_dataset = pretrain_dataset
         self.replay_ratio = float(replay_ratio)
         if not 0.0 <= self.replay_ratio < 1.0:
             raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {replay_ratio}")
+        if max_seq_len is None:
+            ds_max = getattr(sft_dataset, "max_seq_len", None)
+            self.max_seq_len: Optional[int] = (
+                int(ds_max) if ds_max is not None and int(ds_max) > 0 else None
+            )
+        else:
+            self.max_seq_len = int(max_seq_len) if int(max_seq_len) > 0 else None
 
         self._scale = 1000
         self._p = int(round(self.replay_ratio * self._scale))
@@ -392,7 +400,16 @@ class SFTReplayDataset(Dataset):
         if self.is_pretrain_index(idx):
             assert self.pretrain_dataset is not None
             pre_idx = ((idx * self._p) // self._scale) % len(self.pretrain_dataset)
-            return self.pretrain_dataset[pre_idx]
+            item = self.pretrain_dataset[pre_idx]
+            if self.max_seq_len is not None and self.max_seq_len > 0:
+                trimmed: Dict[str, Any] = {}
+                for k, v in item.items():
+                    if isinstance(v, torch.Tensor) and v.ndim == 1 and v.shape[0] > self.max_seq_len:
+                        trimmed[k] = v[: self.max_seq_len]
+                    else:
+                        trimmed[k] = v
+                return trimmed
+            return item
         prev_pre = (idx * self._p) // self._scale
         sft_idx = (idx - prev_pre) % len(self.sft_dataset)
         return self.sft_dataset[sft_idx]

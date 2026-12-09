@@ -12,7 +12,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from ..config import AppConfig
-from ..data.pretrain_pack import PretrainDataset
+from ..data.pretrain_pack import PretrainDataset, open_pretrain_dataset
 from ..data.sft_dataset import SFTDataset, SFTReplayDataset, sft_collate_fn
 from ..data.tokenizer import BilingualTokenizer
 from ..model import MyLLMLoopMoE
@@ -97,8 +97,10 @@ def _pack_sorted_microbatches(
 
 class SFTTrainer:
     """
-    Stage 2 LoRA + SFT Trainer with assistant-only loss masking, ~10% pretraining replay
-    (`SFTReplayDataset`), unfrozen loop controls, and full atomic pause/resume checkpointing.
+    Stage 2 SFT Trainer supporting both Full-Parameter SFT (`sft_use_lora=False`, default)
+    and all-linear LoRA SFT (`sft_use_lora=True`, e.g. for lightweight style transfer),
+    with assistant-only loss masking, pretraining replay (`SFTReplayDataset`), unfrozen
+    loop controls, and full atomic pause/resume checkpointing.
     """
 
     def __init__(
@@ -131,28 +133,45 @@ class SFTTrainer:
             else self.schedule_total_steps
         )
 
+        self.use_lora: bool = bool(getattr(self.tcfg, "sft_use_lora", False))
         self.ckpt_mgr = CheckpointManager(
             self.tcfg.checkpoints_dir,
             stage=2,
             keep_last=self.tcfg.keep_last_checkpoints,
         )
         resume_dir = self.ckpt_mgr.resolve_resume(resume)
+        resume_full_sft = (
+            (not self.use_lora)
+            and (resume_dir is not None)
+            and (resume_dir / "model.safetensors").exists()
+        )
 
         if base_checkpoint is None and resume_dir is not None:
-            ref_path = resume_dir / "base_ref.json"
-            if ref_path.exists():
-                ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
-                for cand_raw in (
-                    ref_data.get("base_checkpoint"),
-                    (
-                        str(Path(self.tcfg.checkpoints_dir) / ref_data["rel_base_checkpoint"])
-                        if ref_data.get("rel_base_checkpoint")
-                        else None
-                    ),
-                ):
-                    if cand_raw and (Path(cand_raw) / "model.safetensors").exists():
-                        base_checkpoint = cand_raw
-                        break
+            if resume_full_sft:
+                ts_path = resume_dir / "trainer_state.json"
+                if ts_path.exists():
+                    try:
+                        ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
+                        orig_base = ts_data.get("base_checkpoint")
+                        if isinstance(orig_base, str) and orig_base.strip():
+                            base_checkpoint = orig_base.strip()
+                    except Exception:
+                        pass
+            else:
+                ref_path = resume_dir / "base_ref.json"
+                if ref_path.exists():
+                    ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
+                    for cand_raw in (
+                        ref_data.get("base_checkpoint"),
+                        (
+                            str(Path(self.tcfg.checkpoints_dir) / ref_data["rel_base_checkpoint"])
+                            if ref_data.get("rel_base_checkpoint")
+                            else None
+                        ),
+                    ):
+                        if cand_raw and (Path(cand_raw) / "model.safetensors").exists():
+                            base_checkpoint = cand_raw
+                            break
 
         if base_checkpoint is None:
             s1_mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=1)
@@ -163,7 +182,12 @@ class SFTTrainer:
                 if latest_s1 is not None:
                     base_checkpoint = str(latest_s1)
 
-        if base_checkpoint is None or not (Path(base_checkpoint) / "model.safetensors").exists():
+        if base_checkpoint is None and resume_full_sft:
+            base_checkpoint = str(resume_dir)
+
+        if not resume_full_sft and (
+            base_checkpoint is None or not (Path(base_checkpoint) / "model.safetensors").exists()
+        ):
             raise FileNotFoundError(
                 f"Stage 1 base checkpoint (model.safetensors) not found: {base_checkpoint}"
             )
@@ -171,43 +195,78 @@ class SFTTrainer:
 
         master_dtype = torch.float32 if self.use_amp else self.dtype
         base_model = MyLLMLoopMoE(self.mcfg)
-        load_base_safetensors(
-            base_model,
-            Path(self.base_checkpoint) / "model.safetensors",
-            target_device=self.device,
-            target_dtype=master_dtype,
-        )
-        bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
-        if bias_file.exists():
-            load_moe_bias_state_dict(
+        if not resume_full_sft:
+            load_base_safetensors(
                 base_model,
-                torch.load(bias_file, map_location="cpu", weights_only=True),
+                Path(self.base_checkpoint) / "model.safetensors",
+                target_device=self.device,
+                target_dtype=master_dtype,
             )
+            bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
+            if bias_file.exists():
+                load_moe_bias_state_dict(
+                    base_model,
+                    torch.load(bias_file, map_location="cpu", weights_only=True),
+                )
 
-        self.model = apply_lora_to_model(
-            base_model,
-            self.tcfg,
-            is_trainable=True,
-            unfreeze_controls=True,
-        )
-        _guard_flash_causal_only(self.mcfg, self.model)
-        self.model.to(device=self.device, dtype=master_dtype)
-        ensure_fp32_moe_biases(self.model)
+        if self.use_lora:
+            self.model = apply_lora_to_model(
+                base_model,
+                self.tcfg,
+                is_trainable=True,
+                unfreeze_controls=True,
+            )
+            _guard_flash_causal_only(self.mcfg, self.model)
+            self.model.to(device=self.device, dtype=master_dtype)
+            ensure_fp32_moe_biases(self.model)
 
-        # Unfreeze special token rows 0..7 (<|im_start|>, <|im_end|>, <think>, </think>) with gradient masking
-        # and place tok_embeddings.weight in a weight_decay=0.0 group so rows 8..V-1 remain bit-for-bit untouched.
-        self._special_emb_param, self._special_emb_hook = unfreeze_special_token_embeddings(self.model)
-        regular_params = [
-            p
-            for p in self.model.parameters()
-            if p.requires_grad and id(p) != id(self._special_emb_param)
-        ]
-        self._trainable_params = regular_params + [self._special_emb_param]
-        self.optimizer = torch.optim.AdamW(
-            [
+            # Unfreeze special token rows 0..7 (<|im_start|>, <|im_end|>, <think>, </think>) with gradient masking
+            # and place tok_embeddings.weight in a weight_decay=0.0 group so rows 8..V-1 remain bit-for-bit untouched.
+            self._special_emb_param, self._special_emb_hook = unfreeze_special_token_embeddings(self.model)
+            regular_params = [
+                p
+                for p in self.model.parameters()
+                if p.requires_grad and id(p) != id(self._special_emb_param)
+            ]
+            self._trainable_params = regular_params + [self._special_emb_param]
+            param_groups = [
                 {"params": regular_params, "weight_decay": float(self.tcfg.sft_weight_decay)},
                 {"params": [self._special_emb_param], "weight_decay": 0.0},
-            ],
+            ]
+        else:
+            # Full-Parameter SFT: unfreeze all parameters (Attention + Dense/Shared/Routed MoE + Embeddings + Controls).
+            self.model = base_model
+            for p in self.model.parameters():
+                p.requires_grad_(True)
+            _guard_flash_causal_only(self.mcfg, self.model)
+            self.model.to(device=self.device, dtype=master_dtype)
+            ensure_fp32_moe_biases(self.model)
+            self._special_emb_param = None
+            self._special_emb_hook = None
+            decay_params: List[torch.nn.Parameter] = []
+            no_decay_params: List[torch.nn.Parameter] = []
+            seen_ids: set[int] = set()
+            for pname, p in self.model.named_parameters():
+                if not p.requires_grad or id(p) in seen_ids:
+                    continue
+                seen_ids.add(id(p))
+                if (
+                    p.ndim >= 2
+                    and "tok_embeddings" not in pname
+                    and "lm_head" not in pname
+                    and "engram" not in pname
+                ):
+                    decay_params.append(p)
+                else:
+                    no_decay_params.append(p)
+            self._trainable_params = decay_params + no_decay_params
+            param_groups = [
+                {"params": decay_params, "weight_decay": float(self.tcfg.sft_weight_decay)},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ]
+
+        self.optimizer = torch.optim.AdamW(
+            param_groups,
             lr=float(self.tcfg.sft_lr),
             betas=(0.9, 0.95),
         )
@@ -254,20 +313,37 @@ class SFTTrainer:
                 )
                 self.scheduler._apply_lr(self.global_step)
 
+        if tokenizer is not None:
+            self.tokenizer: Optional[BilingualTokenizer] = tokenizer
+        else:
+            tok_json = Path(self.dcfg.tokenizer_dir) / "tokenizer.json"
+            self.tokenizer = BilingualTokenizer.load(self.dcfg.tokenizer_dir) if tok_json.exists() else None
+
         if train_dataset is None:
-            sft_train_path = Path(self.dcfg.processed_dir) / "sft_train.jsonl"
+            proc_dir = Path(self.dcfg.processed_dir)
+            sft_train_path = proc_dir / "sft_train.jsonl"
             sft_ds = SFTDataset(
                 sft_train_path,
                 max_seq_len=self.dcfg.sft_max_seq_len,
                 pad_token_id=self.mcfg.pad_token_id,
                 pad_to_max_len=False,
+                tokenizer=self.tokenizer,
             )
-            pre_meta = Path(self.dcfg.processed_dir) / "pretrain_train_meta.json"
-            pre_ds = PretrainDataset(self.dcfg.processed_dir, split="train") if pre_meta.exists() else None
+            pre_ds: Optional[Dataset] = None
+            pre_meta = proc_dir / "pretrain_train_meta.json"
+            if pre_meta.exists() or any(proc_dir.glob("bucket_*/pretrain_train_meta.json")):
+                pre_ds = open_pretrain_dataset(proc_dir, split="train")
+            else:
+                for cand_name in ("pretrain_buckets.json", "replay_buckets.json", "buckets.json"):
+                    cand_json = proc_dir / cand_name
+                    if cand_json.is_file():
+                        pre_ds = open_pretrain_dataset(cand_json, split="train")
+                        break
             train_dataset = SFTReplayDataset(
                 sft_dataset=sft_ds,
                 pretrain_dataset=pre_ds,
                 replay_ratio=float(self.tcfg.sft_replay_ratio),
+                max_seq_len=self.dcfg.sft_max_seq_len,
             )
 
         if val_dataset is None:
@@ -278,16 +354,11 @@ class SFTTrainer:
                     max_seq_len=self.dcfg.sft_max_seq_len,
                     pad_token_id=self.mcfg.pad_token_id,
                     pad_to_max_len=False,
+                    tokenizer=self.tokenizer,
                 )
 
         self.train_dataset = train_dataset
         self.val_dataset = val_dataset
-
-        if tokenizer is not None:
-            self.tokenizer: Optional[BilingualTokenizer] = tokenizer
-        else:
-            tok_json = Path(self.dcfg.tokenizer_dir) / "tokenizer.json"
-            self.tokenizer = BilingualTokenizer.load(self.dcfg.tokenizer_dir) if tok_json.exists() else None
 
         self._collate_fn = partial(sft_collate_fn, pad_token_id=self.mcfg.pad_token_id)
         self._dynamic_token_budget = max(0, int(getattr(self.tcfg, "sft_dynamic_token_budget", 0)))

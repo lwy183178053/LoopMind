@@ -142,18 +142,25 @@ class DPOTrainer:
                         if s2_mgr.final_dir.is_dir()
                         else str(s2_mgr.resolve_latest() or "")
                     )
-                if not stage1_checkpoint or not Path(stage1_checkpoint).is_dir():
-                    raise FileNotFoundError(f"Stage 1 checkpoint not found: {stage1_checkpoint}")
-                if not stage2_checkpoint or not Path(stage2_checkpoint).is_dir():
+                s2_path = Path(stage2_checkpoint)
+                if not stage2_checkpoint or not s2_path.is_dir():
                     raise FileNotFoundError(f"Stage 2 checkpoint not found: {stage2_checkpoint}")
 
-                merge_sft_into_base(
-                    stage1_ckpt_dir=stage1_checkpoint,
-                    stage2_ckpt_dir=stage2_checkpoint,
-                    out_dir=merged_base_dir,
-                    config=self.config,
-                )
-                base_ckpt_str = str(merged_base_dir)
+                s2_has_full_weights = (s2_path / "model.safetensors").is_file()
+                s2_has_lora = (s2_path / "adapter").is_dir() or (s2_path / "adapter_config.json").is_file()
+                if s2_has_full_weights and not s2_has_lora:
+                    # Stage 2 was Full-Parameter SFT: directly use stage2/final as immutable DPO base (no duplicate merge!)
+                    base_ckpt_str = str(s2_path)
+                else:
+                    if not stage1_checkpoint or not Path(stage1_checkpoint).is_dir():
+                        raise FileNotFoundError(f"Stage 1 checkpoint not found: {stage1_checkpoint}")
+                    merge_sft_into_base(
+                        stage1_ckpt_dir=stage1_checkpoint,
+                        stage2_ckpt_dir=stage2_checkpoint,
+                        out_dir=merged_base_dir,
+                        config=self.config,
+                    )
+                    base_ckpt_str = str(merged_base_dir)
 
         self.base_checkpoint = base_ckpt_str
 
@@ -233,24 +240,29 @@ class DPOTrainer:
                 )
                 self.scheduler._apply_lr(self.global_step)
 
-        if train_dataset is None:
-            train_dataset = DPODataset(
-                Path(self.dcfg.processed_dir) / "dpo_train.jsonl",
-                max_seq_len=self.dcfg.dpo_max_seq_len,
-            )
-        if val_dataset is None:
-            val_path = Path(self.dcfg.processed_dir) / "dpo_val.jsonl"
-            if val_path.exists():
-                val_dataset = DPODataset(val_path, max_seq_len=self.dcfg.dpo_max_seq_len)
-
-        self.train_dataset = train_dataset
-        self.val_dataset = val_dataset
-
         if tokenizer is not None:
             self.tokenizer: Optional[BilingualTokenizer] = tokenizer
         else:
             tok_json = Path(self.dcfg.tokenizer_dir) / "tokenizer.json"
             self.tokenizer = BilingualTokenizer.load(self.dcfg.tokenizer_dir) if tok_json.exists() else None
+
+        if train_dataset is None:
+            train_dataset = DPODataset(
+                Path(self.dcfg.processed_dir) / "dpo_train.jsonl",
+                max_seq_len=self.dcfg.dpo_max_seq_len,
+                tokenizer=self.tokenizer,
+            )
+        if val_dataset is None:
+            val_path = Path(self.dcfg.processed_dir) / "dpo_val.jsonl"
+            if val_path.exists():
+                val_dataset = DPODataset(
+                    val_path,
+                    max_seq_len=self.dcfg.dpo_max_seq_len,
+                    tokenizer=self.tokenizer,
+                )
+
+        self.train_dataset = train_dataset
+        self.val_dataset = val_dataset
 
         self._collate_fn = partial(dpo_collate_fn, pad_token_id=self.mcfg.pad_token_id)
         self.cursor_loader = CursorDataLoader(

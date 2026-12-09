@@ -28,6 +28,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from myllm.config import load_config
 from myllm.serve.model_manager import ModelManager
+from myllm.train.lora_utils import unwrap_model
 
 BENCHMARK_CONVERSATIONS: List[List[Dict[str, str]]] = [
     [{"role": "user", "content": "你好，简单介绍一下你自己。"}],
@@ -89,7 +90,7 @@ def _cross_turn_overlap(gen_tokens: Sequence[int], prior_tokens: Sequence[int], 
 def probe_cum_p_distribution(mm: ModelManager) -> Dict[str, Any]:
     """Measure real cumulative exit probability quantiles on representative prompts."""
     assert mm.model is not None and mm.tokenizer is not None and mm.device is not None
-    base = mm.model.base_model.model if hasattr(mm.model, "base_model") else mm.model
+    base = unwrap_model(mm.model)
     n_loops = int(base.core.effective_n_loops)
 
     sample_texts = [
@@ -213,7 +214,7 @@ def main() -> None:
     cfg = load_config(args.config)
     mm = ModelManager(cfg)
     info = mm.load_model(args.checkpoint, device=args.device)
-    base = mm.model.base_model.model if hasattr(mm.model, "base_model") else mm.model
+    base = unwrap_model(mm.model)
     model_name = getattr(base.config, "model_name", cfg.model.model_name)
     print(f"Loaded {args.checkpoint} on {info['device']} ({model_name}, max_seq_len={info['max_seq_len']}, n_loops={info['n_loops']})")
 

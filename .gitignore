@@ -7,7 +7,8 @@ build/
 dist/
 /checkpoints/
 /checkpoints_*/
-/data/
+/data/*
+!/data/DATASET_MAP.json
 /data_v2/
 /logs/
 /logs_v2/

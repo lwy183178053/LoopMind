@@ -1,0 +1,172 @@
+# LoopMind-2.6B-v2 (灵环 2B) — Stage 2 Full-Parameter SFT + Stage 3 all-linear LoRA DPO
+# Chains directly onto completed Stage 1C 64K base (`checkpoints_v2_64k/stage1/final`, 22B tokens, 64K -> YaRN 128K).
+# Strategy aligned with Qwen3 / DeepSeek / SmolLM2 / Thinking Machines "LoRA Without Regret":
+#   - Stage 2: Full-Parameter SFT (`sft_use_lora: false`) unfreezing ALL 2.62B params (Attention + Gated Attn g_proj +
+#              Dense/Shared + all 24 Routed MoE Experts + Embeddings + 3-Loop Controls) for 2~3 full epochs over
+#              strictly denoised bilingual chat + CoT + Search-Agent/3-tool + anti-trigger negative examples + 8% replay.
+#   - Stage 3: all-linear LoRA DPO (`lora_exclude_modules: null`, wrapping Attention + g_proj + ALL 24 Routed Experts)
+#              directly atop Full-SFT `stage2/final/model.safetensors` (no duplicate merged_sft_base needed).
+#              Also preserves all-linear LoRA (`sft_use_lora: true`) for future lightweight style/domain transfer.
+# Hardware target: 80 GB H100/A100 or 96 GB G4 (RTX PRO 6000 Blackwell); peak VRAM ~55-62 GB with grad_checkpoint.
+
+model:
+  model_name: LoopMind-2.6B-v2
+  vocab_size: 49152
+  d_model: 2048
+  max_seq_len: 65536
+  n_q_heads: 16
+  n_kv_heads: 4
+  head_dim: 128
+  use_qk_norm: true
+  use_gated_attn: true
+  rope_theta: 2000000.0
+  yarn_factor: 1.0
+  yarn_original_max_position_embeddings: 65536
+  yarn_beta_fast: 32.0
+  yarn_beta_slow: 1.0
+  n_prelude: 4
+  n_core_layers: 10
+  n_coda: 4
+  n_loops: 3
+  active_loops: 3
+  early_exit_threshold: 0.78
+  loop_kv_mode: reuse_loop0
+  d_ff_dense: 5632
+  n_shared_experts: 1
+  d_ff_shared_expert: 1024
+  n_routed_experts: 24
+  top_k: 4
+  d_ff_expert: 1024
+  engram_buckets: 524288
+  engram_dim: 384
+  engram_conv_kernel: 4
+  rms_norm_eps: 1.0e-06
+  tie_word_embeddings: true
+  use_engram: true
+  use_moe: true
+  use_early_exit: true
+  early_exit_beta: 0.10
+  phase_a_aux_exit_weight: 0.15
+  phase_a_kl_scale: 0.10
+  use_memory_guided_halting: true
+  mgah_fast_prior:
+    - 0.70
+    - 0.22
+    - 0.08
+  mgah_deep_prior:
+    - 0.15
+    - 0.30
+    - 0.55
+  mgah_ema_momentum: 0.02
+  loop_independent_norm: true
+  loop_independent_router: true
+  loop_gated_update: true
+  residual_mode: attnres
+  init_mode: mup_depth_scaled
+  use_mtp: false
+  use_flash_causal_only: false
+  grad_checkpoint: true
+  coda_grad_checkpoint: true
+  use_chunked_ce: true
+  ce_chunk_size: 2048
+  moe_bias_gamma: 0.001
+  moe_aux_loss_weight: 0.0001
+  moe_z_loss_weight: 0.0001
+  pad_token_id: 0
+  bos_token_id: 1
+  eos_token_id: 2
+  im_start_token_id: 3
+  im_end_token_id: 4
+  unk_token_id: 5
+  think_start_token_id: 6
+  think_end_token_id: 7
+
+data:
+  raw_dir: data_v2/raw
+  cleaned_dir: data_v2/cleaned
+  tokenizer_dir: data_v2/tokenizer
+  processed_dir: data_v2/v2_posttrain_clean
+  vocab_size: 49152
+  max_seq_len: 65536
+  sft_max_seq_len: 8192
+  dpo_max_seq_len: 4096
+  replay_ratio: 0.08
+  seed: 42
+
+train:
+  seed: 42
+  dtype: bfloat16
+  device: cuda
+  use_compile: false
+  checkpoints_dir: checkpoints_v2_64k
+  logs_dir: logs_v2/posttrain
+  keep_last_checkpoints: 1
+
+  # Stage 2: Full-Parameter SFT (2~3 full epochs over curated denoised SFT + 8% 64K pretrain replay)
+  # Eff batch = 2 * 16 = 32 samples/step; intra-step length-sorted token-budget packing (16384 tok, max 16/mb)
+  sft_use_lora: false
+  sft_micro_batch_size: 2
+  sft_grad_accum_steps: 16
+  sft_dynamic_token_budget: 16384
+  sft_max_micro_batch_size: 16
+  sft_total_steps: 3000
+  sft_warmup_steps: 150
+  sft_lr: 0.000015
+  sft_weight_decay: 0.01
+  sft_min_lr_ratio: 0.05
+  sft_grad_clip: 1.0
+  sft_replay_ratio: 0.08
+  sft_eval_interval: 300
+  sft_save_interval: 500
+  sft_log_interval: 20
+
+  # Stage 3: all-linear LoRA DPO directly on top of Full-SFT `stage2/final/model.safetensors`
+  # Eff batch = 2 * 8 = 16 pairs/step; 500 steps = 8,000 curated preference & anti-hallucination pairs
+  dpo_micro_batch_size: 2
+  dpo_grad_accum_steps: 8
+  dpo_total_steps: 500
+  dpo_warmup_steps: 40
+  dpo_lr: 0.00002
+  dpo_weight_decay: 0.01
+  dpo_min_lr_ratio: 0.10
+  dpo_grad_clip: 1.0
+  dpo_beta: 0.1
+  use_simpo: false
+  simpo_gamma: 0.5
+  dpo_eval_interval: 100
+  dpo_save_interval: 250
+  dpo_log_interval: 10
+
+  # all-linear LoRA ("LoRA Without Regret"): Attention + Gated Attn g_proj + Dense/Shared + ALL 24 Routed Experts
+  # Also reusable for future style/domain transfer by setting `sft_use_lora: true` with `sft_lr: 0.00015`.
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  lora_target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - g_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+  lora_exclude_modules: null
+
+  probe_prompts:
+    - 你好，请介绍一下你自己。
+    - 请解释什么是机器学习中的注意力机制。
+    - 写一个Python函数判断一个正整数是否为质数。
+    - 太阳系有哪些行星？请按离太阳由近到远的顺序列出。
+    - Explain why the sky appears blue in simple terms.
+
+serve:
+  host: 0.0.0.0
+  port: 8000
+  web_dir: web
+  default_device: cuda
+  default_early_exit_threshold: 0.78
+  default_max_new_tokens: 1024
+  default_temperature: 0.65
+  default_top_p: 0.90
+  default_repetition_penalty: 1.12

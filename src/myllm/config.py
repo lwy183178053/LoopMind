@@ -159,14 +159,15 @@ class TrainConfig:
     pretrain_probe_interval: int = 2000
     phase_b_prior: List[float] = field(default_factory=lambda: [0.45, 0.27, 0.16, 0.12])
 
-    # Stage 2: LoRA + SFT
+    # Stage 2: SFT (Full-Parameter default per SmolLM2/LIMA/Qwen3; set sft_use_lora=True for style transfer)
+    sft_use_lora: bool = False
     sft_micro_batch_size: int = 4
     sft_grad_accum_steps: int = 8
     sft_dynamic_token_budget: int = 0
     sft_max_micro_batch_size: int = 16
     sft_total_steps: int = 3500
     sft_warmup_steps: int = 150
-    sft_lr: float = 2e-4
+    sft_lr: float = 3e-5
     sft_weight_decay: float = 0.01
     sft_min_lr_ratio: float = 0.05
     sft_grad_clip: float = 1.0
@@ -175,7 +176,7 @@ class TrainConfig:
     sft_save_interval: int = 500
     sft_log_interval: int = 20
 
-    # Stage 3: LoRA + DPO / SimPO
+    # Stage 3: all-linear LoRA + DPO / SimPO
     dpo_micro_batch_size: int = 2
     dpo_grad_accum_steps: int = 8
     dpo_total_steps: int = 600
@@ -191,7 +192,7 @@ class TrainConfig:
     dpo_save_interval: int = 200
     dpo_log_interval: int = 10
 
-    # LoRA config
+    # LoRA config (all-linear by default per "LoRA Without Regret": Attention + Gated Attn + Dense/Shared/Routed MoE)
     lora_r: int = 32
     lora_alpha: int = 64
     lora_dropout: float = 0.05
@@ -201,12 +202,13 @@ class TrainConfig:
             "k_proj",
             "v_proj",
             "o_proj",
+            "g_proj",
             "gate_proj",
             "up_proj",
             "down_proj",
         ]
     )
-    lora_exclude_modules: str = ".*routed_experts.*"
+    lora_exclude_modules: Optional[str] = None
 
     # Probe prompts (Chinese-focused + bilingual sanity check)
     probe_prompts: List[str] = field(

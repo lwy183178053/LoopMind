@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -117,8 +118,12 @@ def _encode_and_bucket_messages(
     max_len_1k: int = 1024,
     max_len_4k: int = 4096,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Encode messages with assistant-only loss masking; return `(rec_1k, rec_4k)` (no truncation of assistant turns)."""
-    ids, labels = tokenizer.encode_chat_with_mask(messages, max_tokens=None)
+    """Encode messages with assistant-only loss masking and causal shift (`[:-1]` / `[1:]`)."""
+    full_ids, full_labels = tokenizer.encode_chat_with_mask(messages, max_tokens=None)
+    if len(full_ids) < 2 or len(full_ids) != len(full_labels):
+        return None, None
+    ids = full_ids[:-1]
+    labels = full_labels[1:]
     n = len(ids)
     if n < 16 or n > max_len_4k:
         return None, None
@@ -127,6 +132,112 @@ def _encode_and_bucket_messages(
     rec = {"input_ids": ids, "labels": labels}
     rec_1k = rec if n <= max_len_1k else None
     return rec_1k, rec
+
+
+def _count_causal_bad_align(ids: Sequence[int], lbl: Sequence[int]) -> int:
+    if len(ids) != len(lbl) or len(ids) < 2:
+        return 1
+    if not any(x != -100 for x in lbl):
+        return 1
+    bad = 0
+    for i in range(len(ids) - 1):
+        if lbl[i] != -100 and lbl[i] != ids[i + 1]:
+            bad += 1
+    # Reject degenerate single-token unshifted tail where only lbl[-1] == ids[-1]
+    if all(x == -100 for x in lbl[:-1]) and lbl[-1] == ids[-1]:
+        bad += 1
+    return bad
+
+
+def _is_unshifted_row(ids: Sequence[int], lbl: Sequence[int]) -> bool:
+    if len(ids) != len(lbl) or len(ids) < 2:
+        return False
+    has_label = False
+    for a, b in zip(ids, lbl):
+        if b != -100:
+            has_label = True
+            if a != b:
+                return False
+    return has_label
+
+
+def fix_existing_shift_file(jsonl_path: Path) -> Dict[str, int]:
+    """Atomically repair unshifted causal labels in an existing expansion SFT JSONL file."""
+    tmp_path = jsonl_path.with_name(f"{jsonl_path.name}.tmp")
+    stats = {
+        "total_in": 0,
+        "already_shifted": 0,
+        "newly_shifted": 0,
+        "dropped_invalid": 0,
+        "total_out": 0,
+        "bad_align": 0,
+    }
+    try:
+        with jsonl_path.open("r", encoding="utf-8") as fin, tmp_path.open("w", encoding="utf-8") as fout:
+            for raw_line in fin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                stats["total_in"] += 1
+                obj = json.loads(line)
+                ids = obj.get("input_ids") or []
+                lbl = obj.get("labels") or []
+                if len(ids) != len(lbl) or len(ids) < 2 or not any(x != -100 for x in lbl):
+                    stats["dropped_invalid"] += 1
+                    continue
+
+                if _count_causal_bad_align(ids, lbl) == 0:
+                    stats["already_shifted"] += 1
+                elif _is_unshifted_row(ids, lbl):
+                    ids = ids[:-1]
+                    lbl = lbl[1:]
+                    if (
+                        len(ids) < 2
+                        or not any(x != -100 for x in lbl)
+                        or _count_causal_bad_align(ids, lbl) != 0
+                    ):
+                        stats["dropped_invalid"] += 1
+                        continue
+                    stats["newly_shifted"] += 1
+                else:
+                    # Fallback: check if shifting resolves alignment, otherwise flag bad_align
+                    cand_ids = ids[:-1]
+                    cand_lbl = lbl[1:]
+                    if _count_causal_bad_align(cand_ids, cand_lbl) == 0:
+                        ids, lbl = cand_ids, cand_lbl
+                        stats["newly_shifted"] += 1
+                    else:
+                        stats["bad_align"] += 1
+                        continue
+
+                fout.write(json.dumps({"input_ids": ids, "labels": lbl}, separators=(",", ":")) + "\n")
+                stats["total_out"] += 1
+            fout.flush()
+            os.fsync(fout.fileno())
+        assert stats["bad_align"] == 0, f"Causal shift repair failed for {jsonl_path}: {stats}"
+        os.replace(tmp_path, jsonl_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return stats
+
+
+def fix_existing_shift_dir(exp_dir: Path) -> Dict[str, Any]:
+    """Repair causal shift across `exp_dir/{cot,tools}/*.jsonl` without touching `pretrain_4k/`."""
+    results: Dict[str, Any] = {}
+    for sub in ("cot", "tools"):
+        sub_dir = exp_dir / sub
+        if not sub_dir.is_dir():
+            continue
+        for jsonl_path in sorted(sub_dir.glob("*.jsonl")):
+            rel = f"{sub}/{jsonl_path.name}"
+            st = fix_existing_shift_file(jsonl_path)
+            results[rel] = st
+            print(f"[FixShift] {rel}: {json.dumps(st)}", flush=True)
+    return results
 
 
 def _write_split_jsonl(
@@ -988,11 +1099,21 @@ def main() -> None:
     parser.add_argument("--cci3-shards", type=int, default=2)
     parser.add_argument("--cosmopedia-shards", type=int, default=1)
     parser.add_argument("--keep-raw", action="store_true")
+    parser.add_argument(
+        "--fix-existing-shift",
+        action="store_true",
+        help="Offline repair: shift existing unshifted rows in {out_dir}/{cot,tools}/*.jsonl without touching pretrain_4k/",
+    )
     args = parser.parse_args()
+
+    exp_dir = Path(args.out_dir)
+    if args.fix_existing_shift:
+        summary = fix_existing_shift_dir(exp_dir)
+        print("[Expansion] FIX EXISTING SHIFT COMPLETE:", json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+        return
 
     tok = BilingualTokenizer.load(args.tokenizer_dir)
     print(f"[Expansion] Loaded tokenizer vocab_size={tok.vocab_size}", flush=True)
-    exp_dir = Path(args.out_dir)
     exp_dir.mkdir(parents=True, exist_ok=True)
 
     results: Dict[str, Any] = {}

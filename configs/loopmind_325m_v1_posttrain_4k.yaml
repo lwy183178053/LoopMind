@@ -1,6 +1,10 @@
-# LoopMind-325M V1 (灵环) — Cloud RTX 5090 (32 GB) 4K Super-SFT (Stage 2) + 4K DPO (Stage 3)
+# LoopMind-325M V1 (灵环) — Full-Parameter SFT (Stage 2) + all-linear LoRA DPO (Stage 3)
 # Chains directly onto Stage 1C 4K base (`checkpoints_4k/stage1/final`, 3.15B tokens, rope_theta=200000).
-# Produces final V1 weights under `checkpoints_4k/stage2/final` and `checkpoints_4k/stage3/final`.
+# Follows SmolLM2-360M / LIMA / "LoRA Without Regret":
+#   - Stage 2: Full-Parameter SFT (`sft_use_lora: false`, all routed experts + embeddings unfrozen,
+#              2~3 full epochs over curated clean bilingual + built-in 3-tool + anti-trigger negative SFT)
+#   - Stage 3: all-linear LoRA DPO (`lora_exclude_modules: null`, wraps all Attention + FFN + routed experts)
+# Fits comfortably on local RTX 5070 (12 GB) at ~7.5-9.0 GB peak VRAM!
 
 model:
   model_name: LoopMind-325M
@@ -71,12 +75,12 @@ data:
   raw_dir: data/raw
   cleaned_dir: data/cleaned
   tokenizer_dir: data/tokenizer
-  processed_dir: data/v1_posttrain_4k
+  processed_dir: data/v1_clean_sft_4k
   vocab_size: 32832
   max_seq_len: 4096
-  sft_max_seq_len: 4096
-  dpo_max_seq_len: 4096
-  replay_ratio: 0.10
+  sft_max_seq_len: 2048
+  dpo_max_seq_len: 1024
+  replay_ratio: 0.08
   seed: 42
 
 train:
@@ -88,30 +92,31 @@ train:
   logs_dir: logs/v1_posttrain_4k
   keep_last_checkpoints: 1
 
-  # Stage 2: 4K Super-SFT (General + 4K CoT + 4K Tools + Search-Agent + Built-in 3-Tools + Specialty + 10% 4K Replay)
-  # Eff batch = 2 * 16 = 32 samples/step; intra-step length-sorted token-budget packing (16384 tok, max 32/mb)
-  # Clean re-run (causal-shift verified): 1500 steps = 48,000 curated 4K seqs (~2.25h on RTX 5090).
+  # Stage 2: Full-Parameter SFT (all 324.5M params unfrozen, incl. all 48 routed MoE experts & embeddings)
+  # Eff batch = 2 * 8 = 16 samples/step; intra-step length-sorted token-budget packing (4096 tok, max 8/mb)
+  # Runs 2.5 full epochs over curated ~5.8K clean SFT + 8% 4K pretrain replay on local RTX 5070 (12 GB).
+  sft_use_lora: false
   sft_micro_batch_size: 2
-  sft_grad_accum_steps: 16
-  sft_dynamic_token_budget: 16384
-  sft_max_micro_batch_size: 32
-  sft_total_steps: 1500
-  sft_warmup_steps: 120
-  sft_lr: 0.0002
+  sft_grad_accum_steps: 8
+  sft_dynamic_token_budget: 4096
+  sft_max_micro_batch_size: 8
+  sft_total_steps: 900
+  sft_warmup_steps: 60
+  sft_lr: 0.00003
   sft_weight_decay: 0.01
   sft_min_lr_ratio: 0.05
   sft_grad_clip: 1.0
-  sft_replay_ratio: 0.10
-  sft_eval_interval: 300
-  sft_save_interval: 500
+  sft_replay_ratio: 0.08
+  sft_eval_interval: 150
+  sft_save_interval: 300
   sft_log_interval: 20
 
-  # Stage 3: 4K DPO (General + Anti-Hallucination Search-Agent + Specialty DPO; verified max_len=1024)
-  # Eff batch = 4 * 4 = 16 pairs/step; 350 steps = 5,600 curated DPO pairs (~0.62 epoch, ~25 min on RTX 5090).
-  dpo_micro_batch_size: 4
-  dpo_grad_accum_steps: 4
-  dpo_total_steps: 350
-  dpo_warmup_steps: 30
+  # Stage 3: all-linear LoRA DPO directly on top of Full-SFT `stage2/final/model.safetensors`
+  # Eff batch = 2 * 8 = 16 pairs/step; ~1.5-2 epochs over curated clean + anti-hallucination DPO pairs.
+  dpo_micro_batch_size: 2
+  dpo_grad_accum_steps: 8
+  dpo_total_steps: 180
+  dpo_warmup_steps: 20
   dpo_lr: 0.00002
   dpo_weight_decay: 0.01
   dpo_min_lr_ratio: 0.10
@@ -119,10 +124,11 @@ train:
   dpo_beta: 0.1
   use_simpo: false
   simpo_gamma: 0.5
-  dpo_eval_interval: 100
-  dpo_save_interval: 175
+  dpo_eval_interval: 60
+  dpo_save_interval: 90
   dpo_log_interval: 10
 
+  # all-linear LoRA ("LoRA Without Regret"): covers Attention + Dense/Shared + ALL routed MoE experts
   lora_r: 32
   lora_alpha: 64
   lora_dropout: 0.05
@@ -131,10 +137,11 @@ train:
     - k_proj
     - v_proj
     - o_proj
+    - g_proj
     - gate_proj
     - up_proj
     - down_proj
-  lora_exclude_modules: ".*routed_experts.*"
+  lora_exclude_modules: null
 
   probe_prompts:
     - 请解释什么是机器学习中的注意力机制。
