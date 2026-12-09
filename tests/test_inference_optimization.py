@@ -20,7 +20,7 @@ from myllm.model.layers import RotaryEmbedding
 from myllm.serve.model_manager import ModelManager, _ensure_fp32_moe_biases
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-STAGE3_FINAL_DIR = PROJECT_ROOT / "checkpoints" / "stage3" / "final"
+STAGE3_FINAL_DIR = PROJECT_ROOT / "checkpoints_4k" / "stage3" / "final"
 
 
 def _make_model_cfg(
@@ -882,7 +882,7 @@ def test_cuda_graph_dynamic_thresholds_bucket_growth_and_eager_fallback() -> Non
 
 @pytest.mark.skipif(
     (not torch.cuda.is_available()) or (not STAGE3_FINAL_DIR.is_dir()),
-    reason="CUDA and checkpoints/stage3/final are required for integration test",
+    reason="CUDA and checkpoints_4k/stage3/final are required for integration test",
 )
 def test_stage3_final_load_chat_stream_and_unload_vram() -> None:
     torch.cuda.empty_cache()

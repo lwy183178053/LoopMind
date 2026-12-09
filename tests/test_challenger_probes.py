@@ -38,7 +38,7 @@ def _sha256(path: Path) -> str:
 def test_real_artifacts_stage0_and_checkpoints_integrity() -> None:
     tok_path = ROOT / "data" / "tokenizer" / "tokenizer.json"
     proc_dir = ROOT / "data" / "processed"
-    ckpt_root = ROOT / "checkpoints"
+    ckpt_root = ROOT / load_config(ROOT / "configs" / "default.yaml").train.checkpoints_dir
     if not tok_path.exists() or not (proc_dir / "pretrain_train_meta.json").exists():
         pytest.skip("Stage 0 processed artifacts not present")
 
@@ -104,12 +104,12 @@ def test_real_artifacts_stage0_and_checkpoints_integrity() -> None:
 
 
 def test_no_ablation_or_temp_artifacts_present() -> None:
-    ckpt_root = ROOT / "checkpoints"
-    if ckpt_root.is_dir():
-        tmp_old = [p for p in ckpt_root.rglob("*") if p.name.endswith(".tmp") or p.name.endswith(".old")]
-        assert tmp_old == [], f"Leftover temp checkpoint dirs: {tmp_old}"
-        top_names = {p.name for p in ckpt_root.iterdir() if p.is_dir()}
-        assert top_names.issubset({"stage1", "stage2", "stage3"}), f"Unexpected checkpoint dirs: {top_names}"
+    for ckpt_root in (ROOT / "checkpoints", ROOT / "checkpoints_4k"):
+        if ckpt_root.is_dir():
+            tmp_old = [p for p in ckpt_root.rglob("*") if p.name.endswith(".tmp") or p.name.endswith(".old")]
+            assert tmp_old == [], f"Leftover temp checkpoint dirs: {tmp_old}"
+            top_names = {p.name for p in ckpt_root.iterdir() if p.is_dir()}
+            assert top_names.issubset({"stage1", "stage2", "stage3"}), f"Unexpected checkpoint dirs: {top_names}"
 
     logs_dir = ROOT / "logs"
     if logs_dir.is_dir():
@@ -230,11 +230,11 @@ def test_cross_doc_isolation_packed_block() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for BF16 Stage 3 inference probe")
 def test_stage3_early_exit_threshold_sensitivity() -> None:
-    s3_final = ROOT / "checkpoints" / "stage3" / "final"
-    if not s3_final.is_dir():
-        pytest.skip("checkpoints/stage3/final not present")
-
     cfg = load_config(ROOT / "configs" / "default.yaml")
+    s3_final = ROOT / cfg.train.checkpoints_dir / "stage3" / "final"
+    if not s3_final.is_dir():
+        pytest.skip(f"{s3_final} not present")
+
     mm = ModelManager(cfg)
     try:
         info = mm.load_model(s3_final, device="cuda")
@@ -355,7 +355,7 @@ def test_live_uvicorn_playwright_ui_e2e() -> None:
                 assert page.locator("#params-popover").count() == 0
                 assert page.locator("#effort-segmented [data-effort='custom']").count() == 0
                 page.wait_for_selector("#context-pill:not(.hidden)", timeout=5000)
-                assert "/ 1K" in page.locator("#context-pill-text").inner_text()
+                assert "/ 8K" in page.locator("#context-pill-text").inner_text()
                 # Toggle built-in Agent Tools button and verify context indicator reacts cleanly
                 page.locator("#btn-tools").click()
                 assert "active" in (page.locator("#btn-tools").get_attribute("class") or "")
