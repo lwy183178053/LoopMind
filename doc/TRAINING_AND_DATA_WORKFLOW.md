@@ -86,7 +86,7 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py status
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
   --accel G4 --fallback H100 --min-vram 70 `
   --config configs/loopmind_1.3b_stage1a.yaml `
-  --buckets 0-4 --seq-len 4096 --require-prepacked --sync-interval-min 15
+  --buckets 0-4 --seq-len 4096 --max-steps 38150 --require-prepacked --sync-interval-min 15
 ```
 
 ### 2.2 Stage 1A → Stage 1B → Stage 1C 接力
@@ -95,7 +95,7 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
   --accel G4 --fallback H100 `
   --config configs/loopmind_1.3b_stage1b.yaml `
-  --buckets 5-8 --seq-len 4096 --require-prepacked `
+  --buckets 5-8 --seq-len 4096 --max-steps 68647 --require-prepacked `
   --resume-from checkpoints_1.3b_stage1a/stage1/step_038150 --reset-cursor
 
 # Stage 1C（18B -> 22B, 原生 64K WSD 退火 68,647 -> 83,920, Buckets bucket_64k 0-1）

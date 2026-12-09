@@ -412,16 +412,19 @@ def test_colab_hub_train_ctl_stable_end_key_stability(tmp_path: Path, monkeypatc
     assert isinstance(helper_src, str) and "def push_latest_ckpt" in helper_src
 
     uploaded_folders: list[tuple[str, str]] = []
+    upload_events: list[tuple[str, str]] = []
 
     class _FakeHfApi:
         def __init__(self, token=None):
             self.token = token
 
         def upload_file(self, **kwargs):
+            upload_events.append(("file", kwargs["path_in_repo"]))
             return None
 
         def upload_folder(self, **kwargs):
             uploaded_folders.append((kwargs["path_in_repo"], kwargs["commit_message"]))
+            upload_events.append(("folder", kwargs["path_in_repo"]))
 
     fake_hub = types.ModuleType("huggingface_hub")
     fake_hub.HfApi = _FakeHfApi
@@ -451,6 +454,17 @@ def test_colab_hub_train_ctl_stable_end_key_stability(tmp_path: Path, monkeypatc
     stable_uploads = [p for p, _ in uploaded_folders if p.endswith("/stable_end")]
     assert len(stable_uploads) == 1
     assert len([p for p, _ in uploaded_folders if "step_07" in p]) == 3
+
+    # Atomic HF ordering: each step folder must be uploaded strictly BEFORE latest.json
+    for step_name in ("step_070000", "step_072000", "step_074000"):
+        folder_idx = upload_events.index(("folder", f"checkpoints_1.3b_stage1b/stage1/{step_name}"))
+        next_latest_idx = next(
+            i for i, ev in enumerate(upload_events)
+            if i > folder_idx and ev == ("file", "checkpoints_1.3b_stage1b/stage1/latest.json")
+        )
+        assert folder_idx < next_latest_idx
+        # Ensure no latest.json upload happened immediately before this step folder within the same push call
+        assert upload_events[folder_idx + 1] == ("file", "checkpoints_1.3b_stage1b/stage1/latest.json")
 
 
 def test_generate_restores_training_mode_on_exception(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -750,6 +764,16 @@ def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path) -> None:
         text = fpath.read_text(encoding="utf-8")
         assert "68,670" not in text and "68670" not in text, f"Stale 68,670 found in {fpath}"
         assert "68,647" in text, f"Expected exact stable_end step 68,647 in {fpath}"
+
+    wf_text = (PROJECT_ROOT / "doc" / "TRAINING_AND_DATA_WORKFLOW.md").read_text(encoding="utf-8")
+    assert "--max-steps 38150" in wf_text
+    assert "--max-steps 68647" in wf_text
+
+    # Sole-V1 tokenizer training default must match 49,152 (no legacy 32832 default)
+    import inspect
+    from myllm.data.tokenizer import train_bilingual_tokenizer
+
+    assert inspect.signature(train_bilingual_tokenizer).parameters["vocab_size"].default == 49152
 
     # Behavioral check on tiny PretrainTrainer: stopping at exact `decay_start_steps` writes `stable_end`
     # at full plateau LR (1.0x) with zero decay steps, and Stage 1C resumes smoothly into cosine decay.

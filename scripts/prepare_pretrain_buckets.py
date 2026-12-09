@@ -402,7 +402,7 @@ def iter_local_parquet_documents(
             del pf
 
 
-def train_v2_tokenizer(
+def train_bpe_tokenizer(
     out_root: Path,
     vocab_size: int = 49152,
     sample_docs: int = 120000,
@@ -841,7 +841,7 @@ def main() -> None:
     out_root.mkdir(parents=True, exist_ok=True)
 
     if args.train_tokenizer:
-        train_v2_tokenizer(
+        train_bpe_tokenizer(
             out_root=out_root,
             vocab_size=args.vocab_size,
             sample_docs=args.tokenizer_docs,

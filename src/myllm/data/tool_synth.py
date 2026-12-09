@@ -1231,7 +1231,7 @@ def _gen_scenario_d_topic_switch(rng: random.Random, target: int, tool_sys: str,
         if dig in seen:
             continue
         seen.add(dig)
-        out.append({"messages": msgs, "source": "v2_topic_switch", "scenario": "D_topic_switch", "topic_switch": True})
+        out.append({"messages": msgs, "source": "synth_topic_switch", "scenario": "D_topic_switch", "topic_switch": True})
     return out
 
 
@@ -1390,7 +1390,7 @@ def _gen_scenario_d_deep_multiturn(
         if dig in seen:
             continue
         seen.add(dig)
-        out.append({"messages": msgs, "source": "v2_deep_multiturn", "scenario": "D_deep_multiturn", "topic_switch": True})
+        out.append({"messages": msgs, "source": "synth_deep_multiturn", "scenario": "D_deep_multiturn", "topic_switch": True})
     return out
 
 
@@ -1619,7 +1619,7 @@ def _gen_scenario_d_ultra_deep_multiturn(
         if dig in seen:
             continue
         seen.add(dig)
-        out.append({"messages": msgs, "source": "v2_ultra_deep_multiturn", "scenario": "D_ultra_deep_multiturn", "topic_switch": True})
+        out.append({"messages": msgs, "source": "synth_ultra_deep_multiturn", "scenario": "D_ultra_deep_multiturn", "topic_switch": True})
     return out
 
 

@@ -413,6 +413,15 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
     def fake_cmd_launch(**kwargs) -> None:
         captured.update(kwargs)
 
+    assert ctl.build_train_pretrain_cmd() == "python3 scripts/train_pretrain.py --config logs/runtime_config.yaml $RESUME_ARGS"
+    assert (
+        ctl.build_train_pretrain_cmd(max_steps=68647)
+        == "python3 scripts/train_pretrain.py --config logs/runtime_config.yaml $RESUME_ARGS --max-steps 68647"
+    )
+    with pytest.raises(ValueError, match="max_steps must be positive"):
+        ctl.build_train_pretrain_cmd(max_steps=0)
+
+    orig_cmd_launch = ctl.cmd_launch
     monkeypatch.setenv("H3_HUB_ADMIN_TOKEN", "dummy-token")
     monkeypatch.setattr(ctl, "cmd_launch", fake_cmd_launch)
     monkeypatch.setattr(
@@ -429,9 +438,53 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
             "bucket_64k",
             "--seq-len",
             "65536",
+            "--max-steps",
+            "68647",
         ],
     )
     ctl.main()
     assert captured["prefix"] == "bucket_64k"
     assert captured["buckets_spec"] == "0-1"
     assert captured["seq_len"] == 65536
+    assert captured["max_steps"] == 68647
+
+    # Also exercise real cmd_launch code generation (stubbing _exec_in_hub) to verify rendered hub_code & vm_bootstrap
+    import ast
+
+    rendered: list[str] = []
+    monkeypatch.setattr(ctl, "_exec_in_hub", lambda code, timeout=300: rendered.append(code) or 0)
+    orig_cmd_launch(
+        admin_token="tok",
+        accel="G4",
+        fallback="H100",
+        min_vram=70,
+        config_rel="configs/loopmind_1.3b_stage1b.yaml",
+        bucket_idx=5,
+        bucket_tokens=2_000_000_000,
+        seq_len=4096,
+        wait_retry_sec=10,
+        max_retries=1,
+        hf_token="",
+        hf_dataset_repo="applewen/loopmind-2.6B-v2-dataset",
+        hf_ckpt_repo="applewen/loopmind-2b-v2-ckpts",
+        sync_interval_min=15,
+        buckets_spec="5-8",
+        require_prepacked=True,
+        resume_from="checkpoints_1.3b_stage1a/stage1/step_038150",
+        reset_cursor=True,
+        max_steps=68647,
+    )
+    assert len(rendered) == 1
+    hub_ast = ast.parse(rendered[0])
+    vm_src = None
+    for node in ast.walk(hub_ast):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "VM_CODE":
+                    vm_src = ast.literal_eval(node.value)
+                    break
+    assert isinstance(vm_src, str)
+    ast.parse(vm_src)
+    assert "max_steps = 68647" in vm_src
+    assert "build_train_pretrain_cmd" in vm_src
+    assert "{train_cmd}" in vm_src

@@ -76,10 +76,10 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --postt
 完整云端接力与多桶参数见 [**doc/TRAINING_AND_DATA_WORKFLOW.md**](doc/TRAINING_AND_DATA_WORKFLOW.md)，速览：
 
 ```powershell
-# Stage 1A（Colab 96G G4 / 80G H100，4K 1-loop，Buckets 0..4）
+# Stage 1A（Colab 96G G4 / 80G H100，4K 1-loop，Buckets 0..4，止于 38,150 步）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
   --accel G4 --fallback H100 --config configs/loopmind_1.3b_stage1a.yaml `
-  --buckets 0-4 --seq-len 4096 --require-prepacked
+  --buckets 0-4 --seq-len 4096 --max-steps 38150 --require-prepacked
 
 # Stage 2 Full-Parameter SFT（16K 全参解冻 + Replay）
 python scripts/train_sft.py --config configs/loopmind_1.3b_posttrain.yaml --base-checkpoint checkpoints/stage1/final --resume auto

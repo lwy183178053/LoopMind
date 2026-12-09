@@ -82,6 +82,20 @@ def build_bucket_names(buckets_spec: str | int, prefix: str = "bucket") -> List[
     return [f"{clean_prefix}_{idx:03d}" for idx in parse_buckets_spec(buckets_spec)]
 
 
+def build_train_pretrain_cmd(
+    config_rel: str = "logs/runtime_config.yaml",
+    max_steps: Optional[int] = None,
+) -> str:
+    """Build the `scripts/train_pretrain.py` command line with optional exact `--max-steps` cap."""
+    cmd = f"python3 scripts/train_pretrain.py --config {config_rel} $RESUME_ARGS"
+    if max_steps is not None:
+        steps = int(max_steps)
+        if steps <= 0:
+            raise ValueError(f"max_steps must be positive, got {max_steps}")
+        cmd = f"{cmd} --max-steps {steps}"
+    return cmd
+
+
 def normalize_ckpt_root_name(checkpoints_dir: str) -> str:
     """Normalize `train.checkpoints_dir` (stripping trailing `/` or `\\`) so HF patterns never contain `//`."""
     cleaned = str(checkpoints_dir or "").strip().rstrip("/\\")
@@ -462,7 +476,10 @@ def cmd_launch(
     resume_from: str = "auto",
     reset_cursor: bool = False,
     checkpoints_dir_override: Optional[str] = None,
+    max_steps: Optional[int] = None,
 ) -> None:
+    if max_steps is not None and int(max_steps) <= 0:
+        raise ValueError(f"max_steps must be positive, got {max_steps}")
     tar_b64 = build_repo_tarball_b64()
     clean_prefix = str(prefix or "bucket").strip() or "bucket"
     spec_or_idx = buckets_spec if buckets_spec is not None else bucket_idx
@@ -616,7 +633,7 @@ def pull_ckpts(ckpt_root_name: str, explicit_resume: str = ""):
     except Exception as e:
         print(f"[hf-sync] fresh start (no remote ckpt yet for {ckpt_root_name}): {e}", flush=True)
 
-    # Cross-stage explicit resume (e.g. checkpoints_1.3b_stage1a/stage1/stable_end)
+    # Cross-stage explicit resume (e.g. checkpoints_1.3b_stage1b/stage1/stable_end)
     if explicit_resume and explicit_resume.lower() not in ("auto", "none"):
         rel_p = explicit_resume.replace("\\", "/").lstrip("/")
         if not (WORK / rel_p).is_dir():
@@ -678,19 +695,21 @@ def push_latest_ckpt(ckpt_root_name: str, state: dict | None = None):
             return state
 
         if need_step_push:
-            api().upload_file(
-                path_or_fileobj=str(latest_json),
-                path_in_repo=f"{ckpt_root_name}/stage1/latest.json",
-                repo_id=CKPT_REPO,
-                repo_type="model",
-                commit_message=f"sync latest.json ({latest_name})",
-            )
+            # Upload the checkpoint folder BEFORE latest.json so an interrupted upload
+            # never leaves remote latest.json pointing to a missing/incomplete step dir.
             api().upload_folder(
                 repo_id=CKPT_REPO,
                 repo_type="model",
                 folder_path=str(s1_dir / latest_name),
                 path_in_repo=f"{ckpt_root_name}/stage1/{latest_name}",
                 commit_message=f"sync checkpoint {latest_name}",
+            )
+            api().upload_file(
+                path_or_fileobj=str(latest_json),
+                path_in_repo=f"{ckpt_root_name}/stage1/latest.json",
+                repo_id=CKPT_REPO,
+                repo_type="model",
+                commit_message=f"sync latest.json ({latest_name})",
             )
             state["last_pushed_step"] = latest_name
 
@@ -756,7 +775,7 @@ if missing:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=False)
 
 sys.path.insert(0, str(work / "scripts"))
-from colab_hub_train_ctl import build_bucket_pull_lines, normalize_ckpt_root_name, write_runtime_config
+from colab_hub_train_ctl import build_bucket_pull_lines, build_train_pretrain_cmd, normalize_ckpt_root_name, write_runtime_config
 import yaml
 
 bucket_indices = {json.dumps(bucket_indices)}
@@ -766,6 +785,8 @@ require_prepacked = {repr(bool(require_prepacked))}
 resume_from = {json.dumps(resume_from)}
 reset_cursor = {repr(bool(reset_cursor))}
 ckpt_override = {json.dumps(checkpoints_dir_override)}
+max_steps = {repr(int(max_steps) if max_steps is not None else None)}
+train_cmd = build_train_pretrain_cmd("logs/runtime_config.yaml", max_steps=max_steps)
 
 runtime_cfg_path, manifest_path = write_runtime_config(
     work_dir=work,
@@ -842,7 +863,7 @@ elif [ "{resume_from}" != "none" ] && [ -n "{resume_from}" ]; then
 fi
 
 # 6. Launch LoopMind-1.3B V1 Pretraining with generated runtime config
-python3 scripts/train_pretrain.py --config logs/runtime_config.yaml $RESUME_ARGS
+{{train_cmd}}
 ''', encoding="utf-8")
 os.chmod(runner_sh, 0o755)
 
@@ -1018,6 +1039,12 @@ def main() -> None:
         default=None,
         help="Optional override for train.checkpoints_dir in logs/runtime_config.yaml",
     )
+    p_launch.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional exact step cap passed to train_pretrain.py (e.g. 38150 for Stage 1A, 68647 for Stage 1B)",
+    )
     p_launch.add_argument("--sync-interval-min", type=int, default=60)
     p_launch.add_argument("--wait-retry-sec", type=int, default=300)
     p_launch.add_argument("--max-retries", type=int, default=12)
@@ -1056,6 +1083,7 @@ def main() -> None:
             resume_from=args.resume_from,
             reset_cursor=args.reset_cursor,
             checkpoints_dir_override=args.checkpoints_dir,
+            max_steps=args.max_steps,
         )
 
 

@@ -22,7 +22,7 @@ SPECIAL_TOKENS: List[str] = [
     "</think>",      # 7
 ]
 
-# 64 Future-Proof Atomic Special Tokens (appended at IDs 32768..32831 -> vocab_size=32832, 64-aligned)
+# 64 Future-Proof Atomic Special Tokens (appended at IDs 49088..49151 -> vocab_size=49152, 64-aligned)
 RESERVED_SPECIAL_TOKENS: List[str] = [
     # Tool / Function Calling & Agent (8)
     "<tool_call>",
@@ -300,7 +300,7 @@ def extend_tokenizer_with_reserved_tokens(
 
 def train_bilingual_tokenizer(
     texts: Iterable[str],
-    vocab_size: int = 32832,
+    vocab_size: int = 49152,
     min_frequency: int = 2,
     save_dir: Optional[str | Path] = None,
     include_reserved_specials: Optional[bool] = None,

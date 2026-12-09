@@ -24,6 +24,16 @@ import numpy as np
 
 VOCAB_SIZE = 49152
 
+# Canonical banned canned synthetic <think> phrases (kept in sync with scripts/prepare_posttrain.py)
+BANNED_CANNED_THINK_PHRASES = (
+    "这是基础常识，直接回复即可",
+    "当前时间属于实时信息",
+    "这个问题涉及具体的专有事实细节，我需要先调用",
+    "这个问题不需要实时联网检索，可直接作答",
+    "Combining both verified search snippets gives the exact answer:",
+    "综合两轮检索结果，两条事实线索已经闭环，确切答案是",
+)
+
 
 def count_bad_align_pair(
     ids: Sequence[int],
@@ -311,6 +321,34 @@ def check_no_readme_in_dir(target_dir: Path) -> Dict[str, Any]:
     return {"exists": True, "ok": len(forbidden) == 0, "forbidden_files": forbidden}
 
 
+def audit_raw_canned_think(path: Path) -> Dict[str, Any]:
+    """Verify a raw post-training JSONL exists, is non-empty, and contains zero banned canned `<think>` phrases."""
+    if not path.is_file():
+        return {"ok": False, "rows": 0, "canned_hits": 0, "error": "file missing"}
+    if path.stat().st_size == 0:
+        return {"ok": False, "rows": 0, "canned_hits": 0, "error": "file is empty"}
+    rows = 0
+    hits = 0
+    first_hit: Optional[str] = None
+    with path.open("r", encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, start=1):
+            if not raw.strip():
+                continue
+            rows += 1
+            for phrase in BANNED_CANNED_THINK_PHRASES:
+                if phrase in raw:
+                    hits += 1
+                    if first_hit is None:
+                        first_hit = f"line {line_no}: banned canned think phrase {phrase!r}"
+                    break
+    return {
+        "ok": rows > 0 and hits == 0,
+        "rows": rows,
+        "canned_hits": hits,
+        "error": first_hit if hits > 0 else (None if rows > 0 else "file has 0 rows"),
+    }
+
+
 def _check_manifest_counts(
     manifest_path: Path,
     file_results: Dict[str, Dict[str, Any]],
@@ -337,6 +375,10 @@ def _check_manifest_counts(
             actual = int(file_results[fname]["rows"])
             if expected != actual:
                 mismatches.append(f"{key}: manifest={expected} != actual={actual}")
+    if "canned_think_verified_zero" in m and m["canned_think_verified_zero"] is not True:
+        mismatches.append(
+            f"canned_think_verified_zero={m['canned_think_verified_zero']!r} (expected True)"
+        )
     return {"path": str(manifest_path), "ok": len(mismatches) == 0, "mismatches": mismatches}
 
 
@@ -368,6 +410,7 @@ def run_audit(root: Path, posttrain_rel: str = "data/posttrain") -> Dict[str, An
                     pretrain_results[f"data/{bdir.name}:val"] = audit_pretrain_split(bdir, "val")
 
     no_readme_check = check_no_readme_in_dir(pt_dir)
+    no_readme_open_cache = check_no_readme_in_dir(root / "data" / "open_cache")
     combined_by_name = {
         **{k.split("/")[-1]: v for k, v in jsonl_results.items()},
         **{k.split("/")[-1]: v for k, v in grpo_results.items()},
@@ -382,10 +425,8 @@ def run_audit(root: Path, posttrain_rel: str = "data/posttrain") -> Dict[str, An
         f"{posttrain_rel}/raw/dpo_train_raw.jsonl",
         f"{posttrain_rel}/raw/dpo_val_raw.jsonl",
     ]
-    raw_check = {
-        rel: {"ok": (root / rel).is_file() and (root / rel).stat().st_size > 0}
-        for rel in raw_required
-    }
+    raw_check = {rel: audit_raw_canned_think(root / rel) for rel in raw_required}
+    total_canned_hits = sum(int(v.get("canned_hits", 0)) for v in raw_check.values())
 
     total_bad_align = sum(int(v.get("bad_align", 0)) for v in jsonl_results.values())
     overall_ok = (
@@ -395,7 +436,9 @@ def run_audit(root: Path, posttrain_rel: str = "data/posttrain") -> Dict[str, An
         and all(v["ok"] for v in manifests.values())
         and all(v["ok"] for v in raw_check.values())
         and no_readme_check["ok"]
+        and no_readme_open_cache["ok"]
         and total_bad_align == 0
+        and total_canned_hits == 0
     )
 
     return {
@@ -404,12 +447,14 @@ def run_audit(root: Path, posttrain_rel: str = "data/posttrain") -> Dict[str, An
         "vocab_size": VOCAB_SIZE,
         "ok": overall_ok,
         "total_bad_align": total_bad_align,
+        "total_canned_think_hits": total_canned_hits,
         "jsonl": jsonl_results,
         "grpo": grpo_results,
         "pretrain": pretrain_results,
         "manifests": manifests,
         "raw": raw_check,
         "no_readme": no_readme_check,
+        "no_readme_open_cache": no_readme_open_cache,
     }
 
 

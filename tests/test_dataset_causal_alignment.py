@@ -526,6 +526,46 @@ def test_audit_datasets_passes_valid_and_fails_on_violations(tmp_path: Path) -> 
     (readme_bad_root / "data/posttrain/README.md").write_text("# Forbidden\n", encoding="utf-8")
     assert _run_script("audit_datasets.py", ["--root", str(readme_bad_root), "--strict"]).returncode != 0
 
+    # (d) Canned <think> phrase inside raw/sft_train_raw.jsonl -> caught by run_audit and --strict
+    canned_bad_root = tmp_path / "canned_bad"
+    _build_valid_audit_tree(canned_bad_root)
+    (canned_bad_root / "data/posttrain/raw/sft_train_raw.jsonl").write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "<think>\n这是基础常识，直接回复即可。\n</think>\n你好！"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    canned_rep = ad.run_audit(canned_bad_root)
+    assert canned_rep["ok"] is False
+    assert canned_rep["total_canned_think_hits"] == 1
+    assert _run_script("audit_datasets.py", ["--root", str(canned_bad_root), "--strict"]).returncode != 0
+
+    # (e) manifest canned_think_verified_zero=False -> caught
+    man_bad_root = tmp_path / "manifest_canned_bad"
+    _build_valid_audit_tree(man_bad_root)
+    man_path = man_bad_root / "data/posttrain/manifest.json"
+    man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+    man_obj["canned_think_verified_zero"] = False
+    man_path.write_text(json.dumps(man_obj), encoding="utf-8")
+    assert ad.run_audit(man_bad_root)["ok"] is False
+
+    # (f) README.md inside data/open_cache/ -> caught
+    cache_readme_root = tmp_path / "cache_readme_bad"
+    _build_valid_audit_tree(cache_readme_root)
+    (cache_readme_root / "data/open_cache/sub").mkdir(parents=True)
+    (cache_readme_root / "data/open_cache/sub/README.md").write_text("# Forbidden cache README\n", encoding="utf-8")
+    cache_rep = ad.run_audit(cache_readme_root)
+    assert cache_rep["ok"] is False
+    assert cache_rep["no_readme_open_cache"]["ok"] is False
+    assert _run_script("audit_datasets.py", ["--root", str(cache_readme_root), "--strict"]).returncode != 0
+
 
 def test_audit_datasets_rejects_bool_tokens_and_runs_u32_length_mismatch(tmp_path: Path) -> None:
     import audit_datasets as ad

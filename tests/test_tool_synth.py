@@ -52,7 +52,7 @@ def test_strip_thinking_for_history_parity() -> None:
         assert strip_thinking_for_history(s) == mm_strip_thinking(s)
 
 
-def test_v2_sft_scenarios_format_parity_and_multiturn_tiers() -> None:
+def test_sft_scenarios_format_parity_and_multiturn_tiers() -> None:
     tool_sys = build_tools_system_prompt()
     rows, stats = generate_tool_and_multiturn_sft(seed=42, scale=0.15)
     assert stats["exact_dup_rows"] == 0
@@ -270,7 +270,7 @@ def test_stitch_multiturn_sft_tiers_and_think_stripping() -> None:
     assert has_tools_on and has_tools_off
 
 
-def test_v2_fullchain_dpo_categories_and_round2_parity() -> None:
+def test_fullchain_dpo_categories_and_round2_parity() -> None:
     tool_sys = build_tools_system_prompt()
     rows, stats = generate_fullchain_dpo(seed=42, scale=0.25)
     assert stats["exact_dup_rows"] == 0
@@ -390,7 +390,7 @@ def test_full_scale_generation_counts_and_uniqueness() -> None:
     assert max(sent_counts.values()) <= 5, f"Repeated sentence inside <think>: {sent_counts.most_common(5)}"
 
 
-def test_v2_tool_rlvr_generator_and_verifiers() -> None:
+def test_tool_rlvr_generator_and_verifiers() -> None:
     tool_sys = build_tools_system_prompt()
     rows, stats = generate_tool_rlvr(seed=42, count=1000)
     assert len(rows) == 1000

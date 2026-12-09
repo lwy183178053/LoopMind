@@ -108,7 +108,7 @@ def test_normalize_openthoughts_text_strips_solution_tags() -> None:
     assert validate_think_block(unclosed)[0] is False
 
 
-def test_is_clean_v2_messages_scoping_brands_encoding_and_zh_en_guard() -> None:
+def test_is_clean_messages_scoping_brands_encoding_and_zh_en_guard() -> None:
     tool_sys = build_tools_system_prompt()
     assert is_clean_messages(
         [
@@ -199,7 +199,7 @@ def test_is_clean_v2_messages_scoping_brands_encoding_and_zh_en_guard() -> None:
     )
 
 
-def test_collect_v2_open_sft_offline_filters_multiturn_long_and_dedup(tmp_path: Path) -> None:
+def test_collect_open_sft_offline_filters_multiturn_long_and_dedup(tmp_path: Path) -> None:
     # Build 7-turn and 14-turn conversations for smoltalk priority checks
     msgs_7_turns: List[Dict[str, str]] = []
     for i in range(7):
@@ -304,7 +304,7 @@ def test_collect_v2_open_sft_offline_filters_multiturn_long_and_dedup(tmp_path: 
     assert ot_rows[0]["messages"][1]["content"].startswith("<think>\n")
 
 
-def test_collect_v2_open_dpo_offline_filters_and_dedup(tmp_path: Path) -> None:
+def test_collect_open_dpo_offline_filters_and_dedup(tmp_path: Path) -> None:
     offline: Dict[str, List[Dict[str, Any]]] = {
         "infinity_preference": [
             {
@@ -457,7 +457,7 @@ def test_simhash_near_dedup_tool_dialogue_and_no_readme(tmp_path: Path) -> None:
     assert not any(p.name.lower().startswith("readme") for p in cdir.rglob("*") if p.is_file())
 
 
-def test_collect_v2_grpo_rlvr_math_and_code_verification(tmp_path: Path) -> None:
+def test_collect_grpo_rlvr_math_and_code_verification(tmp_path: Path) -> None:
     assert DEFAULT_SFT_TARGETS["chinese_r1_distill"] >= 14000
     assert DEFAULT_SFT_TARGETS["openthoughts"] >= 7000
     assert DEFAULT_RLVR_TARGETS["math_gsm8k"] + DEFAULT_RLVR_TARGETS["math_lighteval"] >= 1600
