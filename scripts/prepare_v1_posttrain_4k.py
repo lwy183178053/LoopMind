@@ -280,6 +280,82 @@ def _build_builtin_3tool_dpo_seeds() -> List[Tuple[List[Dict[str, str]], str, st
     ]
 
 
+def _normalize_causal_shift(
+    inp: List[int],
+    lbl: List[int],
+    max_seq_len: int,
+) -> Optional[Tuple[List[int], List[int], bool]]:
+    """
+    Ensure `(input_ids, labels)` follows MyLLM's strict pre-shifted causal convention
+    (`labels[t] == input_ids[t+1]` for all valid assistant positions `labels[t] != -100`).
+    Auto-converts HuggingFace unshifted records (`labels[t] == input_ids[t]`) via `(inp[:-1], lbl[1:])`.
+    """
+    if len(inp) < 2 or len(inp) != len(lbl):
+        return None
+    valid_pos = [i for i, y in enumerate(lbl) if y != -100]
+    if not valid_pos:
+        return None
+    eq_same = sum(1 for i in valid_pos if inp[i] == lbl[i])
+    eq_next = sum(1 for i in valid_pos if i + 1 < len(inp) and inp[i + 1] == lbl[i])
+    was_unshifted = eq_same > eq_next and eq_same >= max(1, len(valid_pos) - 1)
+    if was_unshifted:
+        inp = inp[:-1]
+        lbl = lbl[1:]
+    inp = inp[:max_seq_len]
+    lbl = lbl[:max_seq_len]
+    if not inp or not any(y != -100 for y in lbl):
+        return None
+    # Post-condition invariant: every valid non-terminal label must match next-token input_ids
+    v2 = [i for i, y in enumerate(lbl) if y != -100 and i + 1 < len(inp)]
+    if v2:
+        aligned = sum(1 for i in v2 if inp[i + 1] == lbl[i])
+        if aligned < len(v2):
+            raise ValueError(f"Causal shift alignment mismatch after normalization: {aligned}/{len(v2)}")
+    return inp, lbl, was_unshifted
+
+
+def _normalize_sft_lines(lines: List[str], max_seq_len: int) -> Tuple[List[str], int]:
+    out: List[str] = []
+    n_fixed = 0
+    for ln in lines:
+        obj = json.loads(ln)
+        res = _normalize_causal_shift(list(obj["input_ids"]), list(obj["labels"]), max_seq_len)
+        if res is None:
+            continue
+        inp, lbl, fixed = res
+        if fixed:
+            n_fixed += 1
+        out.append(json.dumps({"input_ids": inp, "labels": lbl}, separators=(",", ":")))
+    return out, n_fixed
+
+
+def _normalize_dpo_lines(lines: List[str], max_seq_len: int) -> Tuple[List[str], int]:
+    out: List[str] = []
+    n_fixed = 0
+    for ln in lines:
+        obj = json.loads(ln)
+        c_res = _normalize_causal_shift(list(obj["chosen_input_ids"]), list(obj["chosen_labels"]), max_seq_len)
+        r_res = _normalize_causal_shift(list(obj["rejected_input_ids"]), list(obj["rejected_labels"]), max_seq_len)
+        if c_res is None or r_res is None:
+            continue
+        c_in, c_lb, c_fix = c_res
+        r_in, r_lb, r_fix = r_res
+        if c_fix or r_fix:
+            n_fixed += 1
+        out.append(
+            json.dumps(
+                {
+                    "chosen_input_ids": c_in,
+                    "chosen_labels": c_lb,
+                    "rejected_input_ids": r_in,
+                    "rejected_labels": r_lb,
+                },
+                separators=(",", ":"),
+            )
+        )
+    return out, n_fixed
+
+
 def _read_lines(path: Path) -> List[str]:
     if not path.is_file():
         return []
@@ -395,12 +471,14 @@ def main() -> None:
             ser = json.dumps(sample, separators=(",", ":"))
             builtin_tool_lines.extend([ser] * 16)
 
-    # 4. Read & balance all tokenized SFT splits
-    sft_gen_tr = _read_lines(p_sft_gen_tr)
-    sft_cot_tr = _sample_lines(_read_lines(p_cot_tr), args.cot_cap, rng)
-    sft_tools_tr = _sample_lines(_read_lines(p_tools_tr), args.tools_cap, rng)
-    sft_humor_tr = _read_lines(p_humor_tr)
-    sft_design_tr = _read_lines(p_design_tr) * 3  # 3x upsample high-craft HTML/CSS/JS UI
+    # 4. Read, normalize causal shift, and balance all tokenized SFT splits
+    sft_gen_tr, fix_sft_gen = _normalize_sft_lines(_read_lines(p_sft_gen_tr), args.max_seq_len)
+    sft_cot_tr, fix_sft_cot = _normalize_sft_lines(_sample_lines(_read_lines(p_cot_tr), args.cot_cap, rng), args.max_seq_len)
+    sft_tools_tr, fix_sft_tools = _normalize_sft_lines(_sample_lines(_read_lines(p_tools_tr), args.tools_cap, rng), args.max_seq_len)
+    sft_humor_tr, fix_sft_humor = _normalize_sft_lines(_read_lines(p_humor_tr), args.max_seq_len)
+    sft_design_base, fix_sft_design = _normalize_sft_lines(_read_lines(p_design_tr), args.max_seq_len)
+    sft_design_tr = sft_design_base * 3  # 3x upsample high-craft HTML/CSS/JS UI
+    sft_train_fixed_unshifted = fix_sft_gen + fix_sft_cot + fix_sft_tools + fix_sft_humor + fix_sft_design * 3
 
     sft_train_all = (
         sft_gen_tr
@@ -413,7 +491,7 @@ def main() -> None:
     )
     rng.shuffle(sft_train_all)
 
-    sft_val_all = (
+    sft_val_raw = (
         _sample_lines(_read_lines(p_sft_gen_va), 800, rng)
         + _sample_lines(_read_lines(p_cot_va), 800, rng)
         + _sample_lines(_read_lines(p_tools_va), 400, rng)
@@ -421,6 +499,7 @@ def main() -> None:
         + _read_lines(p_humor_va)[:200]
         + _read_lines(p_design_va)
     )
+    sft_val_all, sft_val_fixed_unshifted = _normalize_sft_lines(sft_val_raw, args.max_seq_len)
     rng.shuffle(sft_val_all)
 
     # Compute rich SFT diagnostics (think ratio, multi-turn ratio, avg length)
@@ -440,11 +519,13 @@ def main() -> None:
     (out_dir / "sft_train.jsonl").write_text("\n".join(sft_train_all) + "\n", encoding="utf-8")
     (out_dir / "sft_val.jsonl").write_text("\n".join(sft_val_all) + "\n", encoding="utf-8")
 
-    # 5. Assemble unified 4K DPO dataset
-    dpo_gen_tr = _read_lines(p_dpo_gen_tr)
-    dpo_gen_va = _read_lines(p_dpo_gen_va)
-    dpo_spec_tr = _read_lines(p_dpo_spec_tr) * 10
-    dpo_spec_va = _read_lines(p_dpo_spec_va)
+    # 5. Assemble & normalize unified 4K DPO dataset
+    dpo_gen_tr, fix_dpo_gen = _normalize_dpo_lines(_read_lines(p_dpo_gen_tr), args.max_seq_len)
+    dpo_gen_va, _ = _normalize_dpo_lines(_read_lines(p_dpo_gen_va), args.max_seq_len)
+    dpo_spec_base, fix_dpo_spec = _normalize_dpo_lines(_read_lines(p_dpo_spec_tr), args.max_seq_len)
+    dpo_spec_tr = dpo_spec_base * 10
+    dpo_spec_va, _ = _normalize_dpo_lines(_read_lines(p_dpo_spec_va), args.max_seq_len)
+    dpo_train_fixed_unshifted = fix_dpo_gen + fix_dpo_spec * 10
 
     search_dpo_lines: List[str] = []
     for ln in _read_lines(p_search_dpo_raw):
@@ -514,9 +595,12 @@ def main() -> None:
             "total_tokens": total_toks,
             "think_ratio": round(n_think / max(1, len(sft_train_all)), 4),
             "multiturn_or_tool_ratio": round(n_multiturn / max(1, len(sft_train_all)), 4),
+            "auto_shifted_train": sft_train_fixed_unshifted,
+            "auto_shifted_val": sft_val_fixed_unshifted,
         },
         "dpo_train_total": len(dpo_train_all),
         "dpo_val_total": len(dpo_val_all),
+        "dpo_auto_shifted_train": dpo_train_fixed_unshifted,
         "dpo_sources": {
             "general": len(dpo_gen_tr),
             "search_agent_20x": len(search_dpo_lines) * 20,

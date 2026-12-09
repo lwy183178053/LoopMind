@@ -1063,3 +1063,29 @@ def test_search_agent_sft_role_parity_and_dataset_integrity(monkeypatch: pytest.
             assert manifest.get("total_sft_samples") == 8596
             assert manifest.get("regime_counts") == regime_counts
 
+
+def test_prepare_v1_posttrain_4k_causal_shift_normalization() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "prepare_v1_posttrain_4k",
+        Path(__file__).resolve().parents[1] / "scripts" / "prepare_v1_posttrain_4k.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1) HF-style unshifted record (labels[t] == input_ids[t]) must be shifted to (inp[:-1], lbl[1:])
+    raw_ids = [3, 100, 200, 4, 3, 300, 400, 500, 4]
+    hf_lbls = [-100, -100, -100, -100, -100, 300, 400, 500, 4]
+    out_inp, out_lbl, was_unshifted = mod._normalize_causal_shift(raw_ids, hf_lbls, max_seq_len=64)
+    assert was_unshifted is True
+    assert out_inp == [3, 100, 200, 4, 3, 300, 400, 500]
+    assert out_lbl == [-100, -100, -100, -100, 300, 400, 500, 4]
+
+    # 2) Already MyLLM-shifted record must stay untouched (was_unshifted == False)
+    out2_inp, out2_lbl, was2 = mod._normalize_causal_shift(out_inp, out_lbl, max_seq_len=64)
+    assert was2 is False
+    assert out2_inp == out_inp
+    assert out2_lbl == out_lbl
+
