@@ -602,7 +602,7 @@ def test_doc_links_removed_stale_docs_and_meta_param_counts() -> None:
                 resolved = (doc_path.parent / target_path_str).resolve()
                 assert resolved.exists(), f"Broken link {target!r} in {doc_path}"
 
-    # 3) Exact meta-device deduplicated param counts for V0/V1 (324,447,543) and V2 (2,622,304,833)
+    # 3) Exact meta-device deduplicated param counts for V1 (324,447,543) and V2 (2,622,304,833)
     expected_counts = {
         "configs/default.yaml": 324_447_543,
         "configs/loopmind_325m_cloud_4k.yaml": 324_447_543,

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LoopMind · 灵环极简对话</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/styles.css?v=6" />
+  <link rel="stylesheet" href="/styles.css?v=7" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -223,14 +223,9 @@
         </div>
       </div>
 
-      <!-- Filter & Device Bar -->
-      <div class="modal-controls">
-        <div class="stage-filter-group" id="stage-filter-group">
-          <button class="filter-chip active" type="button" data-stage="all">全部</button>
-          <button class="filter-chip" type="button" data-stage="stage3">Stage 3</button>
-          <button class="filter-chip" type="button" data-stage="stage2">Stage 2</button>
-          <button class="filter-chip" type="button" data-stage="stage1">Stage 1</button>
-        </div>
+      <!-- Step 1: Select Model & Device -->
+      <div class="modal-section-bar">
+        <span class="modal-section-label">1. 选择模型</span>
         <div class="modal-controls-right">
           <select id="ckpt-device" class="device-select" aria-label="推理设备">
             <option value="cuda">CUDA (BF16)</option>
@@ -240,9 +235,16 @@
         </div>
       </div>
 
+      <div class="model-selector-group" id="model-selector-group" role="tablist" aria-label="模型选择"></div>
+
+      <!-- Step 2: Select Weight under Active Model -->
+      <div class="modal-section-bar modal-section-bar--weights">
+        <span id="ckpt-section-title" class="modal-section-label">2. 选择该模型下的权重</span>
+      </div>
+
       <!-- Checkpoint List -->
       <div id="ckpt-list" class="ckpt-list">
-        <div class="ckpt-empty">正在扫描本地 checkpoints 目录...</div>
+        <div class="ckpt-empty">正在扫描本地模型权重...</div>
       </div>
     </div>
   </div>
@@ -250,6 +252,6 @@
   <!-- Subtle Floating Toast -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/app.js?v=6"></script>
+  <script src="/app.js?v=7"></script>
 </body>
 </html>

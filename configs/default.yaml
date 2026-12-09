@@ -1,4 +1,4 @@
-# LoopMind-325M (灵环) — Default Local RTX 5070 (12 GB) Configuration
+# LoopMind-325M V1 (灵环) — Default Local RTX 5070 (12 GB) Configuration (Native 4K -> YaRN 2x 8K)
 # 10 Physical Layers / 28 Effective Layers (Prelude 2 + Core 6x4 Loops + Coda 2), d_model=1024
 # Total: 324.4M params | Active: 182.8M | Unrolled Equiv: 443.4M (matches Qwen3-0.6B geometry)
 
@@ -6,11 +6,13 @@ model:
   model_name: LoopMind-325M
   vocab_size: 32832
   d_model: 1024
-  max_seq_len: 1024
+  max_seq_len: 4096
   n_q_heads: 16
   n_kv_heads: 4
   head_dim: 64
-  rope_theta: 50000.0
+  rope_theta: 200000.0
+  yarn_factor: 1.0
+  yarn_original_max_position_embeddings: 4096
   n_prelude: 2
   n_coda: 2
   n_core_layers: 6
@@ -106,9 +108,9 @@ train:
   dtype: bfloat16
   device: cuda
   use_compile: false
-  checkpoints_dir: checkpoints
-  logs_dir: logs
-  keep_last_checkpoints: 2
+  checkpoints_dir: checkpoints_4k
+  logs_dir: logs/v1_posttrain_4k
+  keep_last_checkpoints: 1
   pretrain_micro_batch_size: 4
   pretrain_grad_accum_steps: 16
   pretrain_total_steps: 31250

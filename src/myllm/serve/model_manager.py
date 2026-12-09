@@ -515,109 +515,194 @@ class ModelManager:
                 "total_gb": 0.0,
             }
 
+    def _resolve_checkpoint_roots(
+        self,
+        checkpoints_dir: Optional[str | Path] = None,
+    ) -> List[Path]:
+        """Resolve local checkpoint roots to scan (supports both V1 and V2 roots in default workspace mode)."""
+        if checkpoints_dir is not None:
+            p = Path(checkpoints_dir)
+            return [p] if p.exists() else []
+
+        raw_cfg_root = Path(self.config.train.checkpoints_dir)
+        # Isolated test / explicit absolute directory outside known multi-model roots: scan only that root.
+        if raw_cfg_root.is_absolute():
+            return [raw_cfg_root] if raw_cfg_root.exists() else []
+
+        candidates: List[Path] = [raw_cfg_root]
+        for sibling_name in (
+            "checkpoints_4k",
+            "checkpoints_v2_64k",
+            "checkpoints_v2",
+            "checkpoints_v2_stage1b",
+            "checkpoints_v2_stage1a",
+            "checkpoints",
+        ):
+            candidates.append(Path(sibling_name))
+
+        roots: List[Path] = []
+        seen: set[str] = set()
+        for cand in candidates:
+            if not cand.is_dir():
+                continue
+            key = str(cand.resolve()).lower()
+            if key not in seen:
+                seen.add(key)
+                roots.append(cand)
+        return roots
+
     def list_checkpoints(
         self,
         checkpoints_dir: Optional[str | Path] = None,
         include_internal: bool = False,
     ) -> List[Dict[str, Any]]:
-        root = Path(checkpoints_dir or self.config.train.checkpoints_dir)
-        if not root.exists():
+        roots = self._resolve_checkpoint_roots(checkpoints_dir)
+        if not roots:
             return []
 
         items: List[Dict[str, Any]] = []
-        for stage_num in (1, 2, 3):
-            stage_name = f"stage{stage_num}"
-            stage_dir = root / stage_name
-            if not stage_dir.is_dir():
-                continue
-
-            latest_meta = _read_json(stage_dir / "latest.json") or {}
-            latest_rel = str(latest_meta.get("rel_path", "") or "")
-            latest_path_str = str(latest_meta.get("path", "") or latest_meta.get("checkpoint", ""))
-            latest_tail = (
-                [s for s in re.split(r"[\\/]+", latest_rel or latest_path_str) if s][-1]
-                if (latest_rel or latest_path_str)
-                else ""
-            )
-            latest_step = latest_meta.get("step") or latest_meta.get("global_step")
-
-            for entry in sorted(stage_dir.iterdir()):
-                if not entry.is_dir():
-                    continue
-                ename = entry.name
-                if ename.endswith(".tmp") or ename.endswith(".old") or ename.startswith("."):
-                    continue
-                is_internal = ename == "merged_sft_base"
-                if is_internal and not include_internal:
+        seen_paths: set[str] = set()
+        for root in roots:
+            for stage_num in (1, 2, 3):
+                stage_name = f"stage{stage_num}"
+                stage_dir = root / stage_name
+                if not stage_dir.is_dir():
                     continue
 
-                has_model = (entry / "model.safetensors").is_file()
-                has_adapter_sub = (entry / "adapter").is_dir() and (
-                    (entry / "adapter" / "adapter_config.json").is_file()
-                    or (entry / "adapter" / "adapter_model.safetensors").is_file()
+                latest_meta = _read_json(stage_dir / "latest.json") or {}
+                latest_rel = str(latest_meta.get("rel_path", "") or "")
+                latest_path_str = str(latest_meta.get("path", "") or latest_meta.get("checkpoint", ""))
+                latest_tail = (
+                    [s for s in re.split(r"[\\/]+", latest_rel or latest_path_str) if s][-1]
+                    if (latest_rel or latest_path_str)
+                    else ""
                 )
-                has_adapter_root = (entry / "adapter_config.json").is_file()
-                has_lora = has_adapter_sub or has_adapter_root
-                if not has_model and not has_lora:
-                    continue
+                latest_step = latest_meta.get("step") or latest_meta.get("global_step")
 
-                trainer_state = _read_json(entry / "trainer_state.json") or {}
-                base_ref_data = _read_json(entry / "base_ref.json")
-                base_ref: Optional[str] = None
-                if isinstance(base_ref_data, dict):
-                    for key in ("base_checkpoint", "base_path", "path", "stage1_checkpoint"):
-                        if base_ref_data.get(key):
-                            base_ref = str(base_ref_data[key])
-                            break
+                for entry in sorted(stage_dir.iterdir()):
+                    if not entry.is_dir():
+                        continue
+                    ename = entry.name
+                    if ename.endswith(".tmp") or ename.endswith(".old") or ename.startswith("."):
+                        continue
+                    is_internal = ename == "merged_sft_base"
+                    if is_internal and not include_internal:
+                        continue
 
-                step = trainer_state.get("global_step")
-                if step is None:
-                    step = _parse_step_from_name(ename)
+                    resolved_str = str(entry.resolve())
+                    if resolved_str.lower() in seen_paths:
+                        continue
 
-                mtime = entry.stat().st_mtime
-                ts_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+                    has_model = (entry / "model.safetensors").is_file()
+                    has_adapter_sub = (entry / "adapter").is_dir() and (
+                        (entry / "adapter" / "adapter_config.json").is_file()
+                        or (entry / "adapter" / "adapter_model.safetensors").is_file()
+                    )
+                    has_adapter_root = (entry / "adapter_config.json").is_file()
+                    has_lora = has_adapter_sub or has_adapter_root
+                    if not has_model and not has_lora:
+                        continue
 
-                metrics_summary: Dict[str, Any] = {}
-                for k in (
-                    "loss",
-                    "ce_loss",
-                    "best_val_loss",
-                    "val_loss",
-                    "expected_loops",
-                    "phase",
-                    "epoch",
-                ):
-                    if k in trainer_state and trainer_state[k] is not None:
-                        metrics_summary[k] = trainer_state[k]
-                if isinstance(trainer_state.get("last_metrics"), dict):
-                    for k, v in trainer_state["last_metrics"].items():
-                        metrics_summary.setdefault(k, v)
+                    seen_paths.add(resolved_str.lower())
+                    trainer_state = _read_json(entry / "trainer_state.json") or {}
+                    base_ref_data = _read_json(entry / "base_ref.json")
+                    base_ref: Optional[str] = None
+                    if isinstance(base_ref_data, dict):
+                        for key in ("base_checkpoint", "base_path", "path", "stage1_checkpoint"):
+                            if base_ref_data.get(key):
+                                base_ref = str(base_ref_data[key])
+                                break
 
-                is_final = ename == "final"
-                is_latest = bool(
-                    (latest_tail and latest_tail == ename)
-                    or (latest_step is not None and step == latest_step and not is_final)
-                )
+                    model_name = ""
+                    model_dim = 0
+                    model_seq = 0
+                    cfg_block = trainer_state.get("config")
+                    if isinstance(cfg_block, dict) and isinstance(cfg_block.get("model"), dict):
+                        m_blk = cfg_block["model"]
+                        model_name = str(m_blk.get("model_name") or "")
+                        model_dim = int(m_blk.get("d_model") or 0)
+                        model_seq = int(m_blk.get("max_seq_len") or 0)
+                    if not model_name:
+                        mc_meta = _read_json(entry / "model_config.json")
+                        if isinstance(mc_meta, dict):
+                            model_name = str(mc_meta.get("model_name") or "")
+                            model_dim = int(mc_meta.get("d_model") or model_dim)
+                            model_seq = int(mc_meta.get("max_seq_len") or model_seq)
+                    if not model_name:
+                        if "v2" in root.name.lower():
+                            model_name = "LoopMind-2.6B-v2"
+                        else:
+                            model_name = str(self.config.model.model_name or "LoopMind-325M")
 
-                items.append(
-                    {
-                        "id": f"{stage_name}/{ename}",
-                        "name": ename,
-                        "stage": stage_name,
-                        "stage_num": stage_num,
-                        "step": int(step) if step is not None else 0,
-                        "is_final": is_final,
-                        "is_latest": is_latest,
-                        "is_internal": is_internal,
-                        "timestamp": ts_iso,
-                        "mtime": mtime,
-                        "size_mb": _dir_size_mb(entry),
-                        "has_lora": has_lora,
-                        "base_ref": base_ref,
-                        "path": str(entry.resolve()),
-                        "metrics_summary": metrics_summary,
+                    if model_name == "LoopMind-2.6B-v2" or model_dim >= 2048:
+                        model_badge = "V2 · 2.6B · 64K→128K"
+                    elif model_name == "LoopMind-325M" and model_dim == 1024:
+                        model_badge = "V1 · 325M · 4K→8K"
+                    elif model_dim > 0 and model_seq > 0:
+                        model_badge = f"d={model_dim} · {model_seq} ctx"
+                    else:
+                        model_badge = root.name
+
+                    stage_label_map = {
+                        1: "Stage 1 · 预训练底座",
+                        2: "Stage 2 · SFT 微调版",
+                        3: "Stage 3 · DPO 对话版",
                     }
-                )
+                    stage_label = stage_label_map.get(stage_num, stage_name)
+
+                    step = trainer_state.get("global_step")
+                    if step is None:
+                        step = _parse_step_from_name(ename)
+
+                    mtime = entry.stat().st_mtime
+                    ts_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+
+                    metrics_summary: Dict[str, Any] = {}
+                    for k in (
+                        "loss",
+                        "ce_loss",
+                        "best_val_loss",
+                        "val_loss",
+                        "expected_loops",
+                        "phase",
+                        "epoch",
+                    ):
+                        if k in trainer_state and trainer_state[k] is not None:
+                            metrics_summary[k] = trainer_state[k]
+                    if isinstance(trainer_state.get("last_metrics"), dict):
+                        for k, v in trainer_state["last_metrics"].items():
+                            metrics_summary.setdefault(k, v)
+
+                    is_final = ename == "final"
+                    is_latest = bool(
+                        (latest_tail and latest_tail == ename)
+                        or (latest_step is not None and step == latest_step and not is_final)
+                    )
+
+                    items.append(
+                        {
+                            "id": f"{stage_name}/{ename}",
+                            "name": ename,
+                            "model_name": model_name,
+                            "model_group": model_name,
+                            "model_badge": model_badge,
+                            "root_name": root.name,
+                            "stage": stage_name,
+                            "stage_label": stage_label,
+                            "stage_num": stage_num,
+                            "step": int(step) if step is not None else 0,
+                            "is_final": is_final,
+                            "is_latest": is_latest,
+                            "is_internal": is_internal,
+                            "timestamp": ts_iso,
+                            "mtime": mtime,
+                            "size_mb": _dir_size_mb(entry),
+                            "has_lora": has_lora,
+                            "base_ref": base_ref,
+                            "path": resolved_str,
+                            "metrics_summary": metrics_summary,
+                        }
+                    )
 
         items.sort(
             key=lambda x: (x["stage_num"], 1 if x["is_final"] else 0, x["step"], x["mtime"]),

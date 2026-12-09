@@ -10,20 +10,21 @@
 
 ## 一、正式产品线定稿（零歧义）
 
-| 规格项 | **V0（临时验证线，待清除）** | **V1（`LoopMind-325M` 轻量正式版）** | **V2（`LoopMind-2.6B` 主力正式版）** |
-| :--- | :--- | :--- | :--- |
-| **状态** | 本地 RTX 5070 流程验证；**待 V1 完成后彻底移除** | AutoDL 5090 预训练收官中 | Colab G4/H100 24/7 接力主力线 |
-| **精确参数量** | `324,447,543`（激活 `182.8M`） | `324,447,543`（总参 `324.4M` / 激活 `182.8M`） | **`2,622,304,833`**（总参 **`2.62B`** / 单字唯一激活 **`0.95B`**） |
-| **结构与循环** | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `4 : 10 : 4 × 3 轮`（18 物理 / 18·28·38 等效；1A `active_loops=1` → 1B/1C `3 轮`） |
-| **宽度 / 注意力** | `d=1024`, 16Q/4KV (`hd=64`), QK-Norm | `d=1024`, 16Q/4KV (`hd=64`), QK-Norm | `d=2048`, 16Q/4KV (`hd=128`), QK-Norm + **Gated Attention** (`g_proj` `75.5M`) |
-| **MoE / Engram** | 1 共享 + 8 路由 Top-2；Engram `65K×128` | 1 共享 + 8 路由 Top-2 (`d_ff=1280`)；Engram `65,536×128` (`16.8M`) | 1 共享 (`1024`) + 24 路由 Top-4 (`1024`)；Engram `524,288×384` (**`403M`**, 占稀疏预算 **`21.1%`**) |
-| **词表与预留槽位** | `32,832`（`0..7` + `32768..32831`） | `32,832`（`0..7` 核心 + `32768..32831` 64 原子槽位） | **`49,152`**（`0..7` 核心 + `49088..49151` 64 原子槽位） |
-| **预训练预算与步数** | `~1.465B` 1K 底座 → 本地 Stage 2 (`3,500` 步) → Stage 3 (`600` 步) | 固定 **`3.15B`**（`48,000` 步）：1A `1K` (`22,500` 步, `~1.475B`, `stable_end@19,125`) → 1B `1K` (`19,125→42,000`, `~2.76B`) → 1C `4K` (`42,000→48,000`, `0.393B`) | 固定 **`22B`** 全不重样（`83,920` 步）：1A `0→10B` (`4K`, `active_loops=1`, `bucket_000..004`) → 1B `10→18B` (`4K`, `3-loop+MGAH`, `bucket_005..008`, `stable_end@68,670`) → 1C `18→22B` (`64K`, `bucket_64k_000..001`) |
-| **上下文（实训 → 外推）** | `1,024`（`rope_theta=50000.0`） | 原生 **`4,096 (4K)`** (`rope_theta=200000.0`, `yarn_original=4096`) → YaRN `2×` **`8,192 (8K)`** | 原生 **`65,536 (64K)`** (`rope_theta=2000000.0`, `yarn_original=65536`) → YaRN `2×` **`131,072 (128K)`** |
-| **关键开关约束** | `use_chunked_ce=false`, `use_flash_causal_only=false` | `use_chunked_ce=false`, `use_flash_causal_only=false` | `use_chunked_ce=true`（Stage 1 全程）；`use_flash_causal_only=true` **仅限 Stage 1C 64K**（SFT/DPO 强制 `false`） |
-| **后训练核心包** | 本地 Stage 2/3 验证 | 通用 + 6.7 万 CoT + 3.2 万 Tools + 搜索反思 + 特色品味 + DPO | 通用 + CoT + Tools + **搜索反思**（`web_search` `8,596` SFT + `20` DPO，`user` 角色 `<tool_response>`）+ 特色 UI (`2,535`) / 幽默 (`12,062`) + DPO |
-| **RTX 5070 12G 推理** | BF16 `~0.65 GB` | BF16 权重 `0.65 GB`，`8K` 总占 `~0.85 GB` | BF16 权重 **`5.24 GB`**，`64K` 总占 **`~7.5 GB`**，**`128K`** 总占 **`~9.7 GB`** |
-| **HF 私有仓库** | 本地 `checkpoints/` | `applewen/loopmind-325M-v1-dataset` | `applewen/loopmind-2.6B-v2-dataset` / `applewen/loopmind-2b-v2-ckpts` |
+| 规格项 | **V1（`LoopMind-325M` 轻量正式版）** | **V2（`LoopMind-2.6B` 主力正式版）** |
+| :--- | :--- | :--- |
+| **定位与状态** | 本地轻量主力版（AutoDL 5090 4K 底座已完成，后训练收官中） | 云端/本地主力大模型（Colab G4/H100 24/7 接力预训练） |
+| **精确参数量** | `324,447,543`（总参 `324.4M` / 激活 `182.8M`） | **`2,622,304,833`**（总参 **`2.62B`** / 单字唯一激活 **`0.95B`**） |
+| **结构与循环** | `2 : 6 : 2 × 4 轮`（10 物理 / 28 等效） | `4 : 10 : 4 × 3 轮`（18 物理 / 18·28·38 等效；1A `active_loops=1` → 1B/1C `3 轮`） |
+| **宽度 / 注意力** | `d=1024`, 16Q/4KV (`hd=64`), QK-Norm | `d=2048`, 16Q/4KV (`hd=128`), QK-Norm + **Gated Attention** (`g_proj` `75.5M`) |
+| **MoE / Engram** | 1 共享 + 8 路由 Top-2 (`d_ff=1280`)；Engram `65,536×128` (`16.8M`) | 1 共享 (`1024`) + 24 路由 Top-4 (`1024`)；Engram `524,288×384` (**`403M`**, 占稀疏预算 **`21.1%`**) |
+| **词表与预留槽位** | `32,832`（`0..7` 核心 + `32768..32831` 64 原子槽位） | **`49,152`**（`0..7` 核心 + `49088..49151` 64 原子槽位） |
+| **预训练预算与步数** | 固定 **`3.15B`**（`48,000` 步）：1A `1K` (`22,500` 步, `~1.475B`) → 1B `1K` (`19,125→42,000`, `~2.76B`) → 1C `4K` (`42,000→48,000`, `0.393B`, `val_ce=2.878`) | 固定 **`22B`** 全不重样（`83,920` 步）：1A `0→10B` (`4K`, `active_loops=1`, `bucket_000..004`) → 1B `10→18B` (`4K`, `3-loop+MGAH`, `bucket_005..008`, `stable_end@68,670`) → 1C `18→22B` (`64K`, `bucket_64k_000..001`) |
+| **上下文（实训 → 外推）** | 原生 **`4,096 (4K)`** (`rope_theta=200000.0`, `yarn_original=4096`) → YaRN `2×` **`8,192 (8K)`** | 原生 **`65,536 (64K)`** (`rope_theta=2000000.0`, `yarn_original=65536`) → YaRN `2×` **`131,072 (128K)`** |
+| **关键开关约束** | `use_chunked_ce=false`, `use_flash_causal_only=false` | `use_chunked_ce=true`（Stage 1 全程）；`use_flash_causal_only=true` **仅限 Stage 1C 64K**（SFT/DPO 强制 `false`） |
+| **后训练核心包** | 通用 + 4K CoT + 4K Tools + 搜索反思 + 内置三工具 + 幽默/UI + 4K DPO | 通用 + 长上下文 CoT + Tools + **搜索反思**（`web_search` `8,596` SFT + `20` DPO）+ 特色 UI / 幽默 + DPO |
+| **本机权重保留规范** | 仅保留精简 `checkpoints_4k/stage1/final` 底座与最终 SFT/DPO `final`（不留 `step_*` 中间态） | 仅保留精简最终 64K 底座与最终 SFT/DPO `final`（不留 `step_*` 中间态） |
+| **RTX 5070 12G 推理** | BF16 权重 `0.65 GB`，`8K` 总占 `~0.85 GB` | BF16 权重 **`5.24 GB`**，`64K` 总占 **`~7.5 GB`**，**`128K`** 总占 **`~9.7 GB`** |
+| **HF 仓库** | `applewen/loopmind-325M-v1-dataset` | `applewen/loopmind-2.6B-v2-dataset` / `applewen/loopmind-2b-v2-ckpts` |
 
 > **V2 精确参数分布（`2,622,304,833`）**：Embedding `100.7M` + Mini-Engram `403M` (`21.1%` 稀疏预算) + 18 层 Gated Attention `g_proj` `75.5M` + Dense 前后 8 层 `361M` + Core MoE 10 层 `1.68B`。  
 > **特殊 Token 规划（`src/myllm/data/tokenizer.py`）**：`0..7` 固定为 `<|pad|>`, `<|bos|>`, `<|eos|>`, `<|im_start|>`, `<|im_end|>`, `<|unk|>`, `<think>`, `</think>`；末尾 64 个预留原子槽位（V1 `32768..32831` / V2 `49088..49151`）覆盖 `<tool_call>` / `<tool_response>`、多模态视觉音频、搜索/代码 FIM 与文档引用符。
@@ -35,7 +36,7 @@
 ```text
 MyLLM/
 ├── src/myllm/   # 模型、训练（Pretrain/SFT/DPO）、数据清洗打包、FastAPI/OpenAI 推理核心库
-├── configs/     # V1 与 V2 固定 YAML 配置文件（V0 default/cloud 待 V1 结束后清理）
+├── configs/     # V1 与 V2 固定 YAML 配置文件与统一三档推理预设 `inference_presets.yaml`
 ├── scripts/     # 数据、训练、推理、EvalScope 评测与 Colab 调度脚本（见 scripts/README.md）
 ├── web/         # 零 CDN 本地 Web 对话页（独立思考开关、循环深度、raw/chat 防复读分离）
 ├── tests/       # 离线 CPU 单元测试（运行务必设 CUDA_VISIBLE_DEVICES="-1"）
@@ -59,17 +60,13 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python -m pytest -q -ra
 pip install -r requirements-cloud.txt
 pip install --no-deps -e .
 
-# Stage 0：拉取与清洗预训练/SFT 数据（32,832 词表）
-python scripts/prepare_data.py --config configs/loopmind_325m_cloud.yaml --stages pretrain sft
-
-# Stage 1A (1K) → 1B (3.0B 1K) → 1C (4K 扩窗退火，总计 3.15B)
-python scripts/train_pretrain.py --config configs/loopmind_325m_cloud.yaml --resume auto
-python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_3b.yaml --resume checkpoints/stage1/stable_end --reset-cursor --max-steps 42000
+# Stage 1B (3.0B 1K) → 1C (4K 扩窗退火，总计 3.15B)
+python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_3b.yaml --resume auto --max-steps 42000
 python scripts/train_pretrain.py --config configs/loopmind_325m_cloud_4k.yaml --resume checkpoints_3b/stage1/step_042000 --reset-cursor
 
-# Stage 2 SFT & Stage 3 DPO
-python scripts/train_sft.py --config configs/loopmind_325m_cloud_4k.yaml --resume auto
-python scripts/train_dpo.py --config configs/loopmind_325m_cloud_4k.yaml --resume auto
+# Stage 2 4K Super-SFT & Stage 3 4K DPO
+python scripts/train_sft.py --config configs/loopmind_325m_v1_posttrain_4k.yaml --resume auto
+python scripts/train_dpo.py --config configs/loopmind_325m_v1_posttrain_4k.yaml --resume auto
 ```
 
 ### 3. V2（`LoopMind-2.6B`）本机 CPU 打包 → HF Xet → Colab 训练
@@ -102,10 +99,11 @@ python scripts/eval_evalscope.py --config configs/loopmind_2b_v2_stage1c_64k.yam
 
 | 配置文件 | 适用版本 | 职责 |
 |---|---|---|
-| [`configs/default.yaml`](configs/default.yaml) | V0 (临时) / V1 本地 | 本地 RTX 5070 (12 GB) 后训练与推理默认配置（`max_seq_len: 1024`, `grad_checkpoint: true`） |
-| [`configs/loopmind_325m_cloud.yaml`](configs/loopmind_325m_cloud.yaml) | V1 (Stage 1A) / V0 源 | 云端 Stage 1A（1K, `22,500` 步, `~1.475B`, 保存 `stable_end@19,125`） |
+| [`configs/default.yaml`](configs/default.yaml) | V1 本地默认 | 本地 RTX 5070 (12 GB) V1 4K 推理与后训练默认配置（`checkpoints_dir: checkpoints_4k`） |
+| [`configs/inference_presets.yaml`](configs/inference_presets.yaml) | V1 + V2 统一 | V1 (`LoopMind-325M`) 与 V2 (`LoopMind-2.6B-v2`) 三档推理参数与上下文上限配置 |
 | [`configs/loopmind_325m_cloud_3b.yaml`](configs/loopmind_325m_cloud_3b.yaml) | V1 (Stage 1B) | 云端 Stage 1B（1K, `19,125→42,000` 步, 累计 `~2.76B`） |
 | [`configs/loopmind_325m_cloud_4k.yaml`](configs/loopmind_325m_cloud_4k.yaml) | V1 (Stage 1C) | 云端 Stage 1C（原生 **4K** 扩窗与退火收官 `42,000→48,000` 步, 总计 `~3.15B`; `yarn_original=4096`） |
+| [`configs/loopmind_325m_v1_posttrain_4k.yaml`](configs/loopmind_325m_v1_posttrain_4k.yaml) | V1 (Stage 2/3) | V1 云端 4K Super-SFT（步内动态打包）与 4K DPO 后训练配置 |
 | [`configs/loopmind_2b_v2_stage1a.yaml`](configs/loopmind_2b_v2_stage1a.yaml) | V2 (Stage 1A) | `0→10B` (`4K`, `active_loops: 1`, `bucket_000..004`, `use_chunked_ce: true`) |
 | [`configs/loopmind_2b_v2_stage1b.yaml`](configs/loopmind_2b_v2_stage1b.yaml) | V2 (Stage 1B) | `10B→18B` (`4K`, `3 轮 + MGAH`, `bucket_005..008`, `stable_end@68,670`) |
 | [`configs/loopmind_2b_v2_stage1c_64k.yaml`](configs/loopmind_2b_v2_stage1c_64k.yaml) | V2 (Stage 1C) | `18B→22B`（原生 **64K**, `bucket_64k_000..001`, `use_flash_causal_only: true`, `use_chunked_ce: true`, YaRN `2×→128K`） |

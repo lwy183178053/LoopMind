@@ -41,8 +41,7 @@
 
 ## 二、正式产品线与 V2（2.62B）架构/显存定稿
 
-- **V0（临时验证线）**：`LoopMind-325M`（`324,447,543` 参, `1K` `~1.465B` 底座 + 本地 RTX 5070 Stage 2 `3,500` 步 SFT → Stage 3 `600` 步 DPO），**仅作当前验证，待 V1 云端收官后彻底移除**。
-- **V1（`LoopMind-325M`）**：`324,447,543` 总参（`182.8M` 激活），`vocab=32,832`（`0..7` 核心 + `32768..32831` 64 原子槽位），固定 **`3.15B`** 预训练（`48,000` 步：1A `1K` → 1B `1K` → 1C `4K` `configs/loopmind_325m_cloud_4k.yaml`, `rope_theta=200000.0`, `yarn_original_max_position_embeddings=4096`）→ 固定 **YaRN `2×`** 外推 **`8K (8,192)`**；HF 数据仓 `applewen/loopmind-325M-v1-dataset`。
+- **V1（`LoopMind-325M`）**：`324,447,543` 总参（`182.8M` 激活），`vocab=32,832`（`0..7` 核心 + `32768..32831` 64 原子槽位），固定 **`3.15B`** 预训练（`48,000` 步：1A `1K` → 1B `1K` → 1C `4K` `configs/loopmind_325m_cloud_4k.yaml`, `rope_theta=200000.0`, `yarn_original_max_position_embeddings=4096`, `val_ce=2.878`）→ 固定 **YaRN `2×`** 外推 **`8K (8,192)`**；HF 数据仓 `applewen/loopmind-325M-v1-dataset`。
 - **V2（`LoopMind-2.6B`）**：精确 **`2,622,304,833`（`2.62B`）** 总参 / **`0.95B`** 单字唯一激活（`100.7M` Embedding + **`403M`** Engram `524K×384` 占稀疏预算 **`21.1%`** + **`75.5M`** 18 层 Gated Attention `g_proj` + `361M` Dense 8L + `1.68B` Core MoE 10L），`vocab=49,152`（`0..7` + `49088..49151`），固定 **`22B`** 全不重样预训练（`83,920` 步：1A `0→10B` `4K` `active_loops=1` → 1B `10→18B` `4K` `3 轮+MGAH`, `stable_end@68,670` → 1C `18→22B` 原生 **`64K`** `use_flash_causal_only: true` + `use_chunked_ce: true`, `rope_theta=2000000.0`）→ 固定 **YaRN `2×`** 外推 **`128K (131,072)`**。后训练含 Search-Agent（`web_search` `8,596` SFT + `20` DPO，`user` 角色 `<tool_response>`）与 Specialty UI/Humor（`use_flash_causal_only: false`）。
   - **V2 RTX 5070 12 GB 推理显存**：BF16 权重 **`5.24 GB`**；`64K`（KV `2.25 GB`）总占 **`~7.5 GB`**；`128K`（KV `4.50 GB`）总占 **`~9.7 GB`**（`reuse_loop0` 共享 18 物理层 KV 较 38 层省 `2.1×`）。
   - **架构取舍**：采纳 `QK-Norm` 与纯 `Gated Attention`（100% 兼容 FlashAttention-2，消除异常激活尖峰）；排除破坏原生 FlashAttention-2 的虚拟 Sink、与 AttnRes 重叠的 Prelude 重注入、以及易丢失长文多跳/工具定义的 SWA 滑窗注意力。

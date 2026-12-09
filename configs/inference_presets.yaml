@@ -43,57 +43,11 @@ default:
       max_new_tokens: 1024
 
 models:
-  # V0 临时验证模型（325M · 1.5B + 1K；已基于 checkpoints/stage3/final 实测标定；V1 完成后随 V0 一并删除）
-  LoopMind-325M-V0:
-    match:
-      model_name: LoopMind-325M
-      d_model: 1024
-      max_seq_len_lte: 1024
-    calibrated_on: "checkpoints/stage3/final"
-    native_context_length: 1024
-    max_context_length: 1024
-    yarn_factor: 1.0
-    presets:
-      low:
-        label: "快速"
-        summary: "约 3.3 轮循环，响应最快"
-        early_exit_threshold: 0.43
-        temperature: 0.55
-        top_p: 0.88
-        top_k: 40
-        repetition_penalty: 1.18
-        frequency_penalty: 0.20
-        no_repeat_ngram_size: 4
-        max_new_tokens: 256
-      medium:
-        label: "均衡"
-        summary: "约 3.7 轮循环，流畅均衡（默认）"
-        early_exit_threshold: 0.56
-        temperature: 0.65
-        top_p: 0.90
-        top_k: 50
-        repetition_penalty: 1.15
-        frequency_penalty: 0.15
-        no_repeat_ngram_size: 4
-        max_new_tokens: 512
-      high:
-        label: "深度"
-        summary: "约 4.0 轮深层循环，事实回忆更稳"
-        early_exit_threshold: 0.73
-        temperature: 0.55
-        top_p: 0.92
-        top_k: 50
-        repetition_penalty: 1.15
-        frequency_penalty: 0.15
-        no_repeat_ngram_size: 4
-        max_new_tokens: 512
-
   # V1 正式小模型（LoopMind-325M · 3.15B + 4K→8K；待 V1 Stage 3 DPO 完成后实测覆盖标定）
   LoopMind-325M:
     match:
       model_name: LoopMind-325M
       d_model: 1024
-      max_seq_len_gt: 1024
     calibrated_on: "pending_v1_dpo"
     native_context_length: 4096
     max_context_length: 8192

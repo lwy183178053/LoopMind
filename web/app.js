@@ -38,7 +38,7 @@
     showLoopBadges: false,
     activeStreams: new Map(), // sessionId -> { abortController, msg }
     isComposing: false,
-    stageFilter: "all",
+    selectedModelGroup: null,
     checkpoints: [],
     modelStatus: {
       loaded: false,
@@ -111,7 +111,8 @@
     modalVramText: $("modal-vram-text"),
     modalVramBar: $("modal-vram-bar"),
     btnUnloadModel: $("btn-unload-model"),
-    stageFilterGroup: $("stage-filter-group"),
+    modelSelectorGroup: $("model-selector-group"),
+    ckptSectionTitle: $("ckpt-section-title"),
     ckptDevice: $("ckpt-device"),
     btnRefreshCkpts: $("btn-refresh-ckpts"),
     ckptList: $("ckpt-list"),
@@ -1106,23 +1107,97 @@
     renderContextIndicator();
   }
 
-  function renderCheckpointList() {
-    const list = state.checkpoints.filter((c) => {
-      if (state.stageFilter === "all") return true;
-      return c.stage === state.stageFilter;
+  function getModelGroups() {
+    const map = new Map();
+    for (let i = 0; i < state.checkpoints.length; i++) {
+      const ckpt = state.checkpoints[i];
+      const key = String(ckpt.model_group || ckpt.model_name || "LoopMind");
+      if (!map.has(key)) {
+        map.set(key, {
+          key: key,
+          label: String(ckpt.model_name || key),
+          badge: String(ckpt.model_badge || ckpt.root_name || ""),
+          items: [],
+        });
+      }
+      map.get(key).items.push(ckpt);
+    }
+    const groups = Array.from(map.values());
+    groups.sort((a, b) => {
+      const rank = (k) => (k.includes("2.6B") ? 2 : (k.includes("325M") ? 1 : 0));
+      const diff = rank(b.key) - rank(a.key);
+      return diff !== 0 ? diff : a.key.localeCompare(b.key);
     });
+    return groups;
+  }
 
-    el.ckptList.innerHTML = "";
+  function renderCheckpointList() {
+    const groups = getModelGroups();
+    const loadedNorm = normalizePath(state.modelStatus.checkpoint_path);
 
-    if (list.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "ckpt-empty";
-      empty.textContent = "当前筛选条件下没有找到已保存的 Checkpoint";
-      el.ckptList.appendChild(empty);
+    if (groups.length === 0) {
+      state.selectedModelGroup = null;
+      if (el.modelSelectorGroup) {
+        el.modelSelectorGroup.innerHTML = '<div class="ckpt-empty" style="padding: 8px 0;">暂未检测到本地模型</div>';
+      }
+      if (el.ckptSectionTitle) {
+        el.ckptSectionTitle.textContent = "2. 选择该模型下的权重";
+      }
+      el.ckptList.innerHTML = '<div class="ckpt-empty">本地暂未发现已保存的模型权重</div>';
       return;
     }
 
-    const loadedNorm = normalizePath(state.modelStatus.checkpoint_path);
+    const exists = groups.some((g) => g.key === state.selectedModelGroup);
+    if (!exists) {
+      let preferred = groups[0].key;
+      if (state.modelStatus.loaded && loadedNorm) {
+        const hit = groups.find((g) => g.items.some((c) => normalizePath(c.path) === loadedNorm));
+        if (hit) preferred = hit.key;
+      }
+      state.selectedModelGroup = preferred;
+    }
+
+    if (el.modelSelectorGroup) {
+      el.modelSelectorGroup.innerHTML = "";
+      for (let i = 0; i < groups.length; i++) {
+        const grp = groups[i];
+        const isActive = grp.key === state.selectedModelGroup;
+        const tab = document.createElement("button");
+        tab.type = "button";
+        tab.className = "model-tab" + (isActive ? " active" : "");
+        tab.dataset.modelGroup = grp.key;
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-selected", isActive ? "true" : "false");
+
+        const top = document.createElement("div");
+        top.className = "model-tab-top";
+        const nameEl = document.createElement("span");
+        nameEl.className = "model-tab-name";
+        nameEl.textContent = grp.label;
+        const countEl = document.createElement("span");
+        countEl.className = "model-tab-count";
+        countEl.textContent = grp.items.length + " 个权重";
+        top.appendChild(nameEl);
+        top.appendChild(countEl);
+        tab.appendChild(top);
+
+        if (grp.badge) {
+          const sub = document.createElement("div");
+          sub.className = "model-tab-sub";
+          sub.textContent = grp.badge;
+          tab.appendChild(sub);
+        }
+        el.modelSelectorGroup.appendChild(tab);
+      }
+    }
+
+    const activeGroup = groups.find((g) => g.key === state.selectedModelGroup) || groups[0];
+    if (el.ckptSectionTitle) {
+      el.ckptSectionTitle.textContent = "2. 选择 " + activeGroup.label + " 下的具体权重";
+    }
+
+    const list = activeGroup.items;
+    el.ckptList.innerHTML = "";
 
     for (let i = 0; i < list.length; i++) {
       const ckpt = list[i];
@@ -1140,13 +1215,13 @@
 
       const idSpan = document.createElement("span");
       idSpan.className = "ckpt-id";
-      idSpan.textContent = ckpt.id;
+      idSpan.textContent = ckpt.stage_label || ckpt.id;
       titleRow.appendChild(idSpan);
 
-      const stageTag = document.createElement("span");
-      stageTag.className = "ckpt-tag";
-      stageTag.textContent = ckpt.stage;
-      titleRow.appendChild(stageTag);
+      const monoTag = document.createElement("span");
+      monoTag.className = "ckpt-id-mono";
+      monoTag.textContent = ckpt.id;
+      titleRow.appendChild(monoTag);
 
       if (ckpt.has_lora) {
         const loraTag = document.createElement("span");
@@ -1836,15 +1911,17 @@
 
     el.btnUnloadModel.addEventListener("click", handleUnloadModel);
 
-    el.stageFilterGroup.addEventListener("click", (e) => {
-      const chip = e.target.closest(".filter-chip");
-      if (!chip) return;
-      state.stageFilter = chip.dataset.stage || "all";
-      el.stageFilterGroup.querySelectorAll(".filter-chip").forEach((c) => {
-        c.classList.toggle("active", c === chip);
+    if (el.modelSelectorGroup) {
+      el.modelSelectorGroup.addEventListener("click", (e) => {
+        const tab = e.target.closest(".model-tab");
+        if (!tab) return;
+        const nextGroup = tab.dataset.modelGroup || null;
+        if (nextGroup && nextGroup !== state.selectedModelGroup) {
+          state.selectedModelGroup = nextGroup;
+          renderCheckpointList();
+        }
       });
-      renderCheckpointList();
-    });
+    }
 
     // Composer toggles (3-tier calibrated presets + Deep Think + Loop Depth)
     el.btnDeepThink.addEventListener("click", () => {

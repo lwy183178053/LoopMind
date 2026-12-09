@@ -179,6 +179,8 @@ def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path) -> None:
         assert "LoopMind" in r_html.text
         assert 'id="effort-segmented"' in r_html.text
         assert 'id="btn-tools"' in r_html.text
+        assert 'id="model-selector-group"' in r_html.text
+        assert 'id="stage-filter-group"' not in r_html.text
         assert 'data-effort="low"' in r_html.text
         assert 'data-effort="medium"' in r_html.text
         assert 'data-effort="high"' in r_html.text
@@ -227,6 +229,10 @@ def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
         assert "stage1/step_000010" in ids
         assert "stage2/final" in ids
         assert "stage3/merged_sft_base" not in ids
+        for c in ckpts:
+            assert c.get("model_group")
+            assert c.get("model_badge")
+            assert c.get("stage_label")
 
         r_ckpts_all = client.get("/api/checkpoints?include_internal=true")
         assert "stage3/merged_sft_base" in {c["id"] for c in r_ckpts_all.json()["checkpoints"]}
@@ -794,21 +800,18 @@ def test_web_and_openai_sampling_params_wiring_and_validation(tmp_path: Path) ->
 
 
 def test_unified_inference_presets_yaml_matching() -> None:
-    """Verify `configs/inference_presets.yaml` maps V0, V1, V2, and fallback models cleanly."""
+    """Verify `configs/inference_presets.yaml` maps V1, V2, and fallback models cleanly (V0 retired)."""
     from myllm.serve.model_manager import load_inference_presets_file, match_model_inference_presets
 
     doc = load_inference_presets_file()
-    v0 = match_model_inference_presets(ModelConfig(model_name="LoopMind-325M", d_model=1024, max_seq_len=1024), doc)
-    assert v0["profile_key"] == "LoopMind-325M-V0"
-    assert v0["max_context_length"] == 1024
-    assert v0["native_context_length"] == 1024
-    assert v0["presets"]["low"]["early_exit_threshold"] < v0["presets"]["medium"]["early_exit_threshold"] < v0["presets"]["high"]["early_exit_threshold"]
+    assert "LoopMind-325M-V0" not in (doc.get("models") or {})
 
     v1 = match_model_inference_presets(ModelConfig(model_name="LoopMind-325M", d_model=1024, max_seq_len=4096), doc)
     assert v1["profile_key"] == "LoopMind-325M"
     assert v1["native_context_length"] == 4096
     assert v1["max_context_length"] == 8192
     assert v1["yarn_factor"] == pytest.approx(2.0)
+    assert v1["presets"]["low"]["early_exit_threshold"] < v1["presets"]["medium"]["early_exit_threshold"] < v1["presets"]["high"]["early_exit_threshold"]
 
     v2 = match_model_inference_presets(ModelConfig(model_name="LoopMind-2.6B-v2", d_model=2048, max_seq_len=65536), doc)
     assert v2["profile_key"] == "LoopMind-2.6B-v2"
