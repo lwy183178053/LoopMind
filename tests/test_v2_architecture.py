@@ -10,6 +10,7 @@ import torch
 from myllm.config import ModelConfig, load_config
 from myllm.model import MyLLMLoopMoE
 from myllm.model.layers import RotaryEmbedding
+from myllm.model.moe import FineGrainedMoE
 from myllm.train.optim import MuonAdamW, is_engram_table_parameter, is_muon_parameter
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -621,3 +622,95 @@ def test_doc_links_removed_stale_docs_and_meta_param_counts() -> None:
                 seen.add(id(p))
                 total += p.numel()
         assert total == expected_params, f"{rel_cfg}: expected {expected_params:,}, got {total:,}"
+
+
+def test_moe_batched_bmm_parity_imbalance_fallback_and_lora_guard() -> None:
+    """Verify fused batched BMM MoE dispatch matches sparse loop (fwd + bwd), guards imbalance, and yields to LoRA."""
+    from peft import LoraConfig, get_peft_model
+
+    mcfg = ModelConfig(
+        vocab_size=256,
+        d_model=64,
+        max_seq_len=64,
+        n_q_heads=4,
+        n_kv_heads=2,
+        head_dim=16,
+        n_prelude=1,
+        n_coda=1,
+        n_core_layers=1,
+        n_loops=2,
+        d_ff_dense=128,
+        n_shared_experts=1,
+        d_ff_shared_expert=64,
+        n_routed_experts=8,
+        top_k=2,
+        d_ff_expert=64,
+        use_engram=False,
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+
+    torch.manual_seed(123)
+    moe = FineGrainedMoE(mcfg).to(device=device, dtype=dtype)
+    assert moe._can_use_batched_experts() is True
+
+    n_tok = 256
+    x_loop = torch.randn(n_tok, mcfg.d_model, device=device, dtype=dtype, requires_grad=True)
+    x_bmm = x_loop.detach().clone().requires_grad_(True)
+    logits = torch.randn(n_tok, mcfg.n_routed_experts, device=device) * 0.2
+    probs = torch.sigmoid(logits)
+    topk_idx = torch.topk(probs, k=mcfg.top_k, dim=-1).indices
+    raw_w = torch.gather(probs, -1, topk_idx)
+    weights = (raw_w / (raw_w.sum(-1, keepdim=True) + 1e-6)).to(dtype)
+
+    flat_e = topk_idx.reshape(-1)
+    counts = torch.bincount(flat_e, minlength=mcfg.n_routed_experts)
+    order = torch.argsort(flat_e)
+    sorted_e = flat_e[order]
+    tok_idx = order // mcfg.top_k
+    sw = weights.reshape(-1)[order].unsqueeze(-1)
+
+    y_loop = moe._dispatch_routed_loop(x_loop[tok_idx], tok_idx, sw, counts, x_loop)
+    y_loop.float().sum().backward()
+    gx_loop = x_loop.grad.detach().clone()
+    gw_loop = moe.routed_experts[0].gate_proj.weight.grad.detach().clone()
+    moe.zero_grad(set_to_none=True)
+
+    y_bmm = moe._dispatch_routed_bmm(x_bmm[tok_idx], sorted_e, tok_idx, sw, counts, x_bmm)
+    y_bmm.float().sum().backward()
+    gx_bmm = x_bmm.grad.detach().clone()
+    gw_bmm = moe.routed_experts[0].gate_proj.weight.grad.detach().clone()
+    moe.zero_grad(set_to_none=True)
+
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.testing.assert_close(y_bmm, y_loop, atol=atol, rtol=1e-2)
+    torch.testing.assert_close(gx_bmm, gx_loop, atol=atol, rtol=1e-2)
+    torch.testing.assert_close(gw_bmm, gw_loop, atol=0.1 if dtype == torch.bfloat16 else 1e-4, rtol=2e-2)
+
+    # Degenerate 100% single-expert collapse must trigger fallback cleanly without OOM or error
+    collapsed_idx = torch.zeros((n_tok, mcfg.top_k), dtype=torch.long, device=device)
+    collapsed_counts = torch.bincount(collapsed_idx.reshape(-1), minlength=mcfg.n_routed_experts)
+    c_order = torch.argsort(collapsed_idx.reshape(-1))
+    y_coll = moe._dispatch_routed_bmm(
+        x_bmm.detach()[c_order // mcfg.top_k],
+        collapsed_idx.reshape(-1)[c_order],
+        c_order // mcfg.top_k,
+        weights.reshape(-1)[c_order].unsqueeze(-1),
+        collapsed_counts,
+        x_bmm.detach(),
+    )
+    assert y_coll.shape == x_bmm.shape and torch.isfinite(y_coll).all()
+
+    # Wrapping routed_experts with PEFT all-linear LoRA must disable batched fast path cleanly
+    model = MyLLMLoopMoE(mcfg)
+    peft_m = get_peft_model(
+        model,
+        LoraConfig(
+            r=4,
+            lora_alpha=8,
+            target_modules=["q_proj", "gate_proj", "up_proj", "down_proj"],
+            exclude_modules=None,
+            bias="none",
+        ),
+    )
+    assert peft_m.base_model.model.core.layers[0].moe._can_use_batched_experts() is False

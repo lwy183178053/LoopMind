@@ -106,6 +106,21 @@ class FineGrainedMoE(nn.Module):
             out = out + expert(x_flat)
         return out
 
+    def _can_use_batched_experts(self) -> bool:
+        if self.n_routed_experts < 4:
+            return False
+        for e in self.routed_experts:
+            if (
+                type(e.gate_proj) is not nn.Linear
+                or type(e.up_proj) is not nn.Linear
+                or type(e.down_proj) is not nn.Linear
+                or e.gate_proj.bias is not None
+                or e.up_proj.bias is not None
+                or e.down_proj.bias is not None
+            ):
+                return False
+        return True
+
     @torch.compiler.disable
     def _dispatch_routed_loop(
         self,
@@ -130,6 +145,71 @@ class FineGrainedMoE(nn.Module):
                 offset += count
         return routed_out
 
+    @torch.compiler.disable
+    def _dispatch_routed_bmm(
+        self,
+        sorted_x: torch.Tensor,
+        sorted_exp_idx: torch.Tensor,
+        sorted_tok_idx: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        counts_all: torch.Tensor,
+        x_flat: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Fused Batched-GEMM MoE dispatch: collapses `3 * N_experts` tiny Python linear launches
+        into 2 batched `torch.bmm` calls (fused gate+up, then down) with exact autograd to every
+        individual expert weight. Automatically falls back to `_dispatch_routed_loop` if routing
+        imbalance exceeds 1.65x uniform capacity (prevents padding OOM on degenerate batches).
+        """
+        max_c = int(counts_all.max().item())
+        if max_c == 0:
+            return torch.zeros_like(x_flat)
+
+        avg_c = float(sorted_x.shape[0]) / float(self.n_routed_experts)
+        if max_c > int(avg_c * 1.65) + 64:
+            return self._dispatch_routed_loop(
+                sorted_x, sorted_tok_idx, sorted_weights, counts_all, x_flat
+            )
+
+        compute_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (x_flat.is_cuda and torch.is_autocast_enabled())
+            else sorted_x.dtype
+        )
+
+        cum = counts_all.cumsum(0)
+        starts = cum - counts_all
+        pos = torch.arange(sorted_x.shape[0], device=x_flat.device) - starts[sorted_exp_idx]
+
+        padded = torch.zeros(
+            (self.n_routed_experts, max_c, self.d_model),
+            device=x_flat.device,
+            dtype=compute_dtype,
+        )
+        padded[sorted_exp_idx, pos] = sorted_x.to(compute_dtype)
+
+        if (not self.training) and getattr(self, "_inference_packed", False) and hasattr(self, "_w_gate"):
+            w_gate = self._w_gate
+            w_up = self._w_up
+            w_down = self._w_down
+        else:
+            w_gate = torch.stack([e.gate_proj.weight for e in self.routed_experts], dim=0)
+            w_up = torch.stack([e.up_proj.weight for e in self.routed_experts], dim=0)
+            w_down = torch.stack([e.down_proj.weight for e in self.routed_experts], dim=0)
+
+        w_gu = torch.cat([w_gate, w_up], dim=1).to(compute_dtype)
+        w_down_c = w_down.to(compute_dtype)
+
+        gu = torch.bmm(padded, w_gu.transpose(1, 2))
+        g, u = gu.chunk(2, dim=-1)
+        act = F.silu(g) * u
+        y_pad = torch.bmm(act, w_down_c.transpose(1, 2))
+
+        y_sorted = (y_pad[sorted_exp_idx, pos] * sorted_weights.to(y_pad.dtype)).to(x_flat.dtype)
+        routed_out = torch.zeros_like(x_flat)
+        routed_out.index_add_(0, sorted_tok_idx, y_sorted)
+        return routed_out
+
     def _dispatch_routed_sparse(
         self,
         x_flat: torch.Tensor,
@@ -137,7 +217,7 @@ class FineGrainedMoE(nn.Module):
         weights: torch.Tensor,
         counts_all: torch.Tensor,
     ) -> torch.Tensor:
-        """Sparse Top-K expert dispatch (only runs selected 2/8 experts per token)."""
+        """Sparse Top-K expert dispatch (fused batched BMM on CUDA when balanced, else sparse loop)."""
         flat_exp_idx = topk_idx.reshape(-1)
         flat_weights = weights.reshape(-1).to(x_flat.dtype)
 
@@ -145,6 +225,12 @@ class FineGrainedMoE(nn.Module):
         sorted_tok_idx = order // self.top_k
         sorted_weights = flat_weights[order].unsqueeze(-1)
         sorted_x = x_flat[sorted_tok_idx]
+
+        if x_flat.is_cuda and sorted_x.shape[0] >= 256 and self._can_use_batched_experts():
+            sorted_exp_idx = flat_exp_idx[order]
+            return self._dispatch_routed_bmm(
+                sorted_x, sorted_exp_idx, sorted_tok_idx, sorted_weights, counts_all, x_flat
+            )
 
         return self._dispatch_routed_loop(
             sorted_x, sorted_tok_idx, sorted_weights, counts_all, x_flat
