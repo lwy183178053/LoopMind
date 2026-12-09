@@ -90,28 +90,28 @@ train:
 
   # Stage 2: 4K Super-SFT (General + 4K CoT + 4K Tools + Search-Agent + Built-in 3-Tools + Specialty + 10% 4K Replay)
   # Eff batch = 2 * 16 = 32 samples/step; intra-step length-sorted token-budget packing (16384 tok, max 32/mb)
-  # cuts micro-batches from 16 -> ~3.5/step (~2x faster on RTX 5090, worst-case 4x4096 = 19.2 GB VRAM).
+  # Plan A: 2000 steps = 64,000 curated 4K seqs (~0.40 epoch, sweet spot for 325M LoRA SFT).
   sft_micro_batch_size: 2
   sft_grad_accum_steps: 16
   sft_dynamic_token_budget: 16384
   sft_max_micro_batch_size: 32
-  sft_total_steps: 5000
+  sft_total_steps: 2000
   sft_warmup_steps: 200
   sft_lr: 0.0002
   sft_weight_decay: 0.01
   sft_min_lr_ratio: 0.05
   sft_grad_clip: 1.0
   sft_replay_ratio: 0.10
-  sft_eval_interval: 500
-  sft_save_interval: 1000
+  sft_eval_interval: 400
+  sft_save_interval: 500
   sft_log_interval: 20
 
   # Stage 3: 4K DPO (General + Anti-Hallucination Search-Agent + Specialty DPO)
-  # Eff batch = 2 * 8 = 16 pairs/step; 700 steps = 11,200 pairs (~1.23 epochs over ~9.1k curated DPO pairs)
+  # Eff batch = 2 * 8 = 16 pairs/step; Plan A: 450 steps = 7,200 curated DPO pairs (~0.80 epoch).
   dpo_micro_batch_size: 2
   dpo_grad_accum_steps: 8
-  dpo_total_steps: 700
-  dpo_warmup_steps: 50
+  dpo_total_steps: 450
+  dpo_warmup_steps: 40
   dpo_lr: 0.00002
   dpo_weight_decay: 0.01
   dpo_min_lr_ratio: 0.10
@@ -120,7 +120,7 @@ train:
   use_simpo: false
   simpo_gamma: 0.5
   dpo_eval_interval: 100
-  dpo_save_interval: 250
+  dpo_save_interval: 150
   dpo_log_interval: 10
 
   lora_r: 32
