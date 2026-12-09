@@ -223,7 +223,12 @@ def main() -> None:
     print("Calibrated thresholds:", dist_info["thresholds"])
 
     best_presets: Dict[str, Dict[str, Any]] = {}
-    max_tok_map = {"low": 256, "medium": 512, "high": 1024}
+    if int(info["max_seq_len"]) >= 32768:
+        max_tok_map = {"low": 4096, "medium": 8192, "high": 16384}
+    elif int(info["max_seq_len"]) >= 4096:
+        max_tok_map = {"low": 512, "medium": 1024, "high": 2048}
+    else:
+        max_tok_map = {"low": 256, "medium": 512, "high": 1024}
 
     for effort in ("low", "medium", "high"):
         thr = dist_info["thresholds"][effort]

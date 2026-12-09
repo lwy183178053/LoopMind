@@ -43,7 +43,7 @@ class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     reasoning_effort: Optional[str] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.99)
-    max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
+    max_new_tokens: Optional[int] = Field(default=None, ge=1, le=32768)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
@@ -64,7 +64,7 @@ class ChatRequest(BaseModel):
     enable_thinking: Optional[bool] = None
     enable_tools: Optional[bool] = None
     early_exit_threshold: Optional[float] = Field(default=None, ge=0.15, le=0.99)
-    max_new_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
+    max_new_tokens: Optional[int] = Field(default=None, ge=1, le=32768)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, ge=0.05, le=1.0)
     repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
