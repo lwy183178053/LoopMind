@@ -8,35 +8,35 @@ import yaml
 
 @dataclass
 class ModelConfig:
-    model_name: str = "LoopMind-325M"
-    vocab_size: int = 32832
-    d_model: int = 1024
-    max_seq_len: int = 1024
-    n_q_heads: int = 16
+    model_name: str = "LoopMind-1.3B"
+    vocab_size: int = 49152
+    d_model: int = 1536
+    max_seq_len: int = 65536
+    n_q_heads: int = 12
     n_kv_heads: int = 4
-    head_dim: int = 64
+    head_dim: int = 128
     use_qk_norm: bool = True
-    use_gated_attn: bool = False
-    rope_theta: float = 50000.0
+    use_gated_attn: bool = True
+    rope_theta: float = 2000000.0
     yarn_factor: float = 1.0
-    yarn_original_max_position_embeddings: int = 32768
+    yarn_original_max_position_embeddings: int = 65536
     yarn_beta_fast: float = 32.0
     yarn_beta_slow: float = 1.0
     n_prelude: int = 2
     n_coda: int = 2
-    n_core_layers: int = 6
-    n_loops: int = 4
+    n_core_layers: int = 8
+    n_loops: int = 3
     active_loops: Optional[int] = None
-    early_exit_threshold: float = 0.8
+    early_exit_threshold: float = 0.78
     loop_kv_mode: str = "reuse_loop0"
-    d_ff_dense: int = 2816
+    d_ff_dense: int = 4096
     n_shared_experts: int = 1
-    d_ff_shared_expert: Optional[int] = None
-    n_routed_experts: int = 8
+    d_ff_shared_expert: Optional[int] = 1024
+    n_routed_experts: int = 16
     top_k: int = 2
-    d_ff_expert: int = 1280
-    engram_buckets: int = 65536
-    engram_dim: int = 128
+    d_ff_expert: int = 1024
+    engram_buckets: int = 524288
+    engram_dim: int = 384
     engram_conv_kernel: int = 4
     rms_norm_eps: float = 1e-6
     tie_word_embeddings: bool = True
@@ -49,25 +49,25 @@ class ModelConfig:
     phase_a_kl_scale: float = 0.10
     # Memory-Guided Adaptive Halting (MGAH): couples Mini-Engram confidence -> ExitGate & per-token prior
     use_memory_guided_halting: bool = True
-    mgah_fast_prior: List[float] = field(default_factory=lambda: [0.65, 0.23, 0.08, 0.04])
-    mgah_deep_prior: List[float] = field(default_factory=lambda: [0.15, 0.20, 0.30, 0.35])
+    mgah_fast_prior: List[float] = field(default_factory=lambda: [0.70, 0.22, 0.08])
+    mgah_deep_prior: List[float] = field(default_factory=lambda: [0.15, 0.30, 0.55])
     mgah_ema_momentum: float = 0.02
     loop_independent_norm: bool = True
     loop_independent_router: bool = True
     loop_gated_update: bool = True
     residual_mode: str = "attnres"
-    init_mode: str = "fixed"
+    init_mode: str = "mup_depth_scaled"
     use_mtp: bool = False
     grad_checkpoint: bool = True
     coda_grad_checkpoint: bool = False
-    use_chunked_ce: bool = False
+    use_chunked_ce: bool = True
     ce_chunk_size: int = 2048
     use_flash_causal_only: bool = False
     # MoE balancing hyperparameters
     moe_bias_gamma: float = 0.001
     moe_aux_loss_weight: float = 1e-4
     moe_z_loss_weight: float = 1e-4
-    # Special token IDs (aligned with tokenizer)
+    # Special token IDs (aligned with 49,152-vocab tokenizer)
     pad_token_id: int = 0
     bos_token_id: int = 1
     eos_token_id: int = 2
@@ -86,19 +86,18 @@ class DataConfig:
     raw_dir: str = "data/raw"
     cleaned_dir: str = "data/cleaned"
     tokenizer_dir: str = "data/tokenizer"
-    processed_dir: str = "data/processed"
-    vocab_size: int = 32832
+    processed_dir: str = "data/posttrain"
+    vocab_size: int = 49152
     min_frequency: int = 2
-    max_seq_len: int = 1024
+    max_seq_len: int = 65536
     min_doc_chars: int = 80
     cjk_ratio_threshold: float = 0.15
     val_ratio: float = 0.02
     zh_en_balance_ratio: float = 0.85
-    tokenizer_sample_docs: int = 80000
+    tokenizer_sample_docs: int = 120000
     download_workers: int = 6
     download_timeout: int = 45
     download_retries: int = 5
-    # High-density Chinese-dominant ModelScope pretrain recipe (~2B clean tokens)
     fineweb_zh_shards: int = 240
     download_batch_shards: int = 24
     cleanup_intermediate_data: bool = True
@@ -109,9 +108,10 @@ class DataConfig:
     include_infinity_preference: bool = True
     include_zhihu_rlhf: bool = True
     infinity_instruct_max_samples: int = 80000
-    sft_max_seq_len: int = 1024
-    dpo_max_seq_len: int = 1024
-    replay_ratio: float = 0.10
+    sft_max_seq_len: int = 16384
+    grpo_max_prompt_len: int = 2048
+    dpo_max_seq_len: int = 4096
+    replay_ratio: float = 0.08
     # Contamination & quality filters + LoopMind identity injection
     filter_identity_and_refusals: bool = True
     enable_near_dedup: bool = True
@@ -128,7 +128,7 @@ class DataConfig:
 
 @dataclass
 class TrainConfig:
-    # General
+    # General (100% pure Full-Parameter training across all 4 stages)
     seed: int = 42
     dtype: str = "bfloat16"
     device: str = "cuda"
@@ -138,13 +138,13 @@ class TrainConfig:
     logs_dir: str = "logs"
     keep_last_checkpoints: int = 2
 
-    # Stage 1: Pretrain (Phase A 0..70% -> Phase B full LR 70..85% -> Phase B WSD Decay 85..100%)
-    pretrain_micro_batch_size: int = 4
-    pretrain_grad_accum_steps: int = 16
-    pretrain_total_steps: int = 31250
-    pretrain_warmup_steps: int = 500
-    pretrain_phase_a_ratio: float = 0.70
-    pretrain_decay_start_ratio: float = 0.85
+    # Stage 1: Full-Parameter Pretrain (Stage 1A 1-loop 4K -> Stage 1B 3-loop 4K -> Stage 1C 3-loop 64K WSD)
+    pretrain_micro_batch_size: int = 8
+    pretrain_grad_accum_steps: int = 8
+    pretrain_total_steps: int = 83920
+    pretrain_warmup_steps: int = 1000
+    pretrain_phase_a_ratio: float = 0.591
+    pretrain_decay_start_ratio: float = 0.818
     pretrain_save_stable_snapshot: bool = True
     pretrain_muon_lr: float = 3e-3
     pretrain_adamw_lr: float = 6e-4
@@ -152,36 +152,55 @@ class TrainConfig:
     pretrain_weight_decay: float = 0.01
     pretrain_min_lr_ratio: float = 0.05
     pretrain_grad_clip: float = 1.0
-    pretrain_eval_interval: int = 500
-    pretrain_eval_max_batches: int = 100
+    pretrain_eval_interval: int = 1000
+    pretrain_eval_max_batches: int = 50
     pretrain_save_interval: int = 1000
     pretrain_log_interval: int = 20
-    pretrain_probe_interval: int = 2000
-    phase_b_prior: List[float] = field(default_factory=lambda: [0.45, 0.27, 0.16, 0.12])
+    pretrain_probe_interval: int = 5000
+    phase_b_prior: List[float] = field(default_factory=lambda: [0.45, 0.33, 0.22])
 
-    # Stage 2: SFT (Full-Parameter default per SmolLM2/LIMA/Qwen3; set sft_use_lora=True for style transfer)
-    sft_use_lora: bool = False
-    sft_micro_batch_size: int = 4
-    sft_grad_accum_steps: int = 8
-    sft_dynamic_token_budget: int = 0
+    # Stage 2: Full-Parameter SFT (16K context, assistant-only loss + pretrain replay)
+    sft_micro_batch_size: int = 2
+    sft_grad_accum_steps: int = 16
+    sft_dynamic_token_budget: int = 32768
     sft_max_micro_batch_size: int = 16
-    sft_total_steps: int = 3500
-    sft_warmup_steps: int = 150
-    sft_lr: float = 3e-5
+    sft_total_steps: int = 6000
+    sft_warmup_steps: int = 200
+    sft_lr: float = 2e-5
     sft_weight_decay: float = 0.01
     sft_min_lr_ratio: float = 0.05
     sft_grad_clip: float = 1.0
-    sft_replay_ratio: float = 0.10
-    sft_eval_interval: int = 250
-    sft_save_interval: int = 500
+    sft_replay_ratio: float = 0.08
+    sft_eval_interval: int = 500
+    sft_save_interval: int = 1000
     sft_log_interval: int = 20
 
-    # Stage 3: all-linear LoRA + DPO / SimPO
+    # Stage 3: Full-Parameter GRPO / RLVR (verifiable Math + Python Code + Tool-Calling + <think> Format)
+    grpo_micro_batch_size: int = 2
+    grpo_grad_accum_steps: int = 8
+    grpo_group_size: int = 4
+    grpo_total_steps: int = 600
+    grpo_warmup_steps: int = 30
+    grpo_lr: float = 5e-6
+    grpo_weight_decay: float = 0.01
+    grpo_min_lr_ratio: float = 0.1
+    grpo_grad_clip: float = 1.0
+    grpo_kl_beta: float = 0.04
+    grpo_clip_eps: float = 0.2
+    grpo_max_new_tokens: int = 1024
+    grpo_temperature: float = 0.8
+    grpo_top_p: float = 0.95
+    grpo_format_reward_weight: float = 0.15
+    grpo_eval_interval: int = 100
+    grpo_save_interval: int = 150
+    grpo_log_interval: int = 10
+
+    # Stage 4: Full-Parameter DPO / SimPO (Preference Alignment & Multi-Turn Anti-Bleed)
     dpo_micro_batch_size: int = 2
     dpo_grad_accum_steps: int = 8
-    dpo_total_steps: int = 600
-    dpo_warmup_steps: int = 40
-    dpo_lr: float = 2e-5
+    dpo_total_steps: int = 800
+    dpo_warmup_steps: int = 50
+    dpo_lr: float = 5e-6
     dpo_weight_decay: float = 0.01
     dpo_min_lr_ratio: float = 0.1
     dpo_grad_clip: float = 1.0
@@ -191,24 +210,6 @@ class TrainConfig:
     dpo_eval_interval: int = 100
     dpo_save_interval: int = 200
     dpo_log_interval: int = 10
-
-    # LoRA config (all-linear by default per "LoRA Without Regret": Attention + Gated Attn + Dense/Shared/Routed MoE)
-    lora_r: int = 32
-    lora_alpha: int = 64
-    lora_dropout: float = 0.05
-    lora_target_modules: List[str] = field(
-        default_factory=lambda: [
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "g_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ]
-    )
-    lora_exclude_modules: Optional[str] = None
 
     # Probe prompts (Chinese-focused + bilingual sanity check)
     probe_prompts: List[str] = field(
@@ -229,15 +230,15 @@ class ServeConfig:
     port: int = 8000
     web_dir: str = "web"
     default_device: str = "cuda"
-    default_early_exit_threshold: float = 0.8
-    default_max_new_tokens: int = 256
-    default_temperature: float = 0.7
-    default_top_p: float = 0.9
-    default_repetition_penalty: float = 1.1
+    default_early_exit_threshold: float = 0.78
+    default_max_new_tokens: int = 8192
+    default_temperature: float = 0.65
+    default_top_p: float = 0.90
+    default_repetition_penalty: float = 1.12
     default_top_k: int = 50
     default_no_repeat_ngram_size: int = 0
     default_raw_no_repeat_ngram_size: int = 4
-    default_frequency_penalty: float = 0.0
+    default_frequency_penalty: float = 0.10
     default_repetition_window: int = 128
 
     def to_dict(self) -> Dict[str, Any]:

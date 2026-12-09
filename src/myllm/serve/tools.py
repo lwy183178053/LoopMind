@@ -2,8 +2,8 @@
 Built-in lightweight Agent Tools for LoopMind Web UI & Chat API.
 
 Keeps the schema deliberately compact (~200 tokens total across 3 high-value tools) so
-context overhead stays minimal on V1 (4K/8K) and negligible on V2 (64K/128K):
-  1. `web_search`        — Live web search matching V1/V2 Search-Agent training schema (`query`, `top_k`)
+context overhead stays minimal at 4K/8K and negligible across LoopMind-1.3B's 64K/128K context:
+  1. `web_search`        — Live web search matching LoopMind-1.3B Search-Agent training schema (`query`, `top_k`)
   2. `get_current_time`  — Exact local/timezone date, time, weekday, and unix timestamp
   3. `calculator`        — Safe Python AST math evaluator (no `eval()`)
 """

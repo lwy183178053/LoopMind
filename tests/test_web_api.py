@@ -8,8 +8,7 @@ from typing import Dict
 import pytest
 import torch
 from fastapi.testclient import TestClient
-from peft import LoraConfig, get_peft_model
-from safetensors.torch import save_file, save_model
+from safetensors.torch import save_model
 
 from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig
 from myllm.data.tokenizer import train_bilingual_tokenizer
@@ -100,49 +99,15 @@ def _create_stage1_and_stage2_checkpoints(cfg: AppConfig) -> Dict[str, Path]:
         encoding="utf-8",
     )
 
-    # Internal stage3 merged base (should be hidden from user checkpoint browser by default)
-    internal_dir = ckpt_root / "stage3" / "merged_sft_base"
-    internal_dir.mkdir(parents=True, exist_ok=True)
-    save_model(base_model, str(internal_dir / "model.safetensors"))
-
-    # Stage 2 LoRA checkpoint referencing Stage 1
+    # Stage 2 Full-Parameter SFT checkpoint
     s2_dir = ckpt_root / "stage2" / "final"
     s2_dir.mkdir(parents=True, exist_ok=True)
-    lora_cfg = LoraConfig(
-        r=4,
-        lora_alpha=8,
-        lora_dropout=0.0,
-        target_modules=cfg.train.lora_target_modules,
-        exclude_modules=cfg.train.lora_exclude_modules,
-    )
-    peft_model = get_peft_model(base_model, lora_cfg)
-    peft_model.save_pretrained(str(s2_dir / "adapter"))
-
-    loop_controls: Dict[str, torch.Tensor] = {}
-    for name, param in peft_model.named_parameters():
-        if any(
-            tok in name
-            for tok in (
-                "pre_attn_norms",
-                "post_attn_norms",
-                "pre_moe_norms",
-                "post_moe_norms",
-                "gate_a",
-                "gate_m",
-                "depth_queries",
-                "depth_norm",
-                "exit_gate",
-                "routers",
-            )
-        ):
-            loop_controls[name] = param.detach().cpu().contiguous()
-    for name, buf in peft_model.named_buffers():
-        if name.endswith("load_bias"):
-            loop_controls[name] = torch.full_like(buf, 0.75).cpu()
-    save_file(loop_controls, str(s2_dir / "loop_controls.safetensors"))
-    (s2_dir / "base_ref.json").write_text(
-        json.dumps({"base_checkpoint": str(s1_dir)}),
-        encoding="utf-8",
+    with torch.no_grad():
+        base_model.core.layers[0].moe.load_bias.fill_(0.75)
+    save_model(base_model, str(s2_dir / "model.safetensors"))
+    torch.save(
+        {"core.layers.0.moe.load_bias": base_model.core.layers[0].moe.load_bias.clone()},
+        str(s2_dir / "moe_biases.pt"),
     )
     (s2_dir / "trainer_state.json").write_text(
         json.dumps(
@@ -156,7 +121,27 @@ def _create_stage1_and_stage2_checkpoints(cfg: AppConfig) -> Dict[str, Path]:
         encoding="utf-8",
     )
 
-    return {"stage1": s1_dir, "stage2": s2_dir, "internal": internal_dir}
+    # Stage 4 Full-Parameter DPO checkpoint
+    s4_dir = ckpt_root / "stage4" / "final"
+    s4_dir.mkdir(parents=True, exist_ok=True)
+    save_model(base_model, str(s4_dir / "model.safetensors"))
+    torch.save(
+        {"core.layers.0.moe.load_bias": base_model.core.layers[0].moe.load_bias.clone()},
+        str(s4_dir / "moe_biases.pt"),
+    )
+    (s4_dir / "trainer_state.json").write_text(
+        json.dumps(
+            {
+                "stage": "stage4",
+                "global_step": 30,
+                "best_val_loss": 3.10,
+                "config": cfg.to_dict(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    return {"stage1": s1_dir, "stage2": s2_dir, "stage4": s4_dir}
 
 
 def test_zero_cdn_static_serving_and_loopmind_brand(tmp_path: Path) -> None:
@@ -221,21 +206,18 @@ def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
 
     app = create_app(config=cfg)
     with TestClient(app) as client:
-        # 1. Checkpoints list hides internal stage3/merged_sft_base
+        # 1. Checkpoints list discovers Stage 1, 2, and 4 full-parameter checkpoints
         r_ckpts = client.get("/api/checkpoints")
         assert r_ckpts.status_code == 200
         ckpts = r_ckpts.json()["checkpoints"]
         ids = {c["id"] for c in ckpts}
         assert "stage1/step_000010" in ids
         assert "stage2/final" in ids
-        assert "stage3/merged_sft_base" not in ids
+        assert "stage4/final" in ids
         for c in ckpts:
             assert c.get("model_group")
             assert c.get("model_badge")
             assert c.get("stage_label")
-
-        r_ckpts_all = client.get("/api/checkpoints?include_internal=true")
-        assert "stage3/merged_sft_base" in {c["id"] for c in r_ckpts_all.json()["checkpoints"]}
 
         # 2. Load Stage 1 checkpoint
         r_load = client.post(
@@ -245,7 +227,6 @@ def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
         assert r_load.status_code == 200, r_load.text
         load_data = r_load.json()
         assert load_data["loaded"] is True
-        assert load_data["has_lora"] is False
 
         if torch.cuda.is_available():
             assert load_data["vram"]["allocated_mb"] > 0.0
@@ -320,14 +301,14 @@ def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
         if torch.cuda.is_available():
             assert unload_data["vram_after"]["allocated_mb"] < unload_data["vram_before"]["allocated_mb"]
 
-        # 6. Load Stage 2 LoRA checkpoint via auto-resolved base_ref.json
+        # 6. Load Stage 2 Full-Parameter SFT checkpoint and verify FP32 load_bias restoration
         r_load2 = client.post(
             "/api/model/load",
             json={"checkpoint_path": str(paths["stage2"])},
         )
         assert r_load2.status_code == 200, r_load2.text
         load2 = r_load2.json()
-        assert load2["has_lora"] is True
+        assert load2["loaded"] is True
         mm: ModelManager = app.state.model_manager
         bufs = dict(mm.model.named_buffers())
         lb_key = [k for k in bufs if k.endswith("load_bias")][0]
@@ -339,25 +320,6 @@ def test_checkpoints_load_infer_and_unload_vram(tmp_path: Path) -> None:
         )
         assert r_chat2.status_code == 200
         assert client.post("/api/model/unload").status_code == 200
-
-
-def test_cross_platform_linux_base_ref_resolution(tmp_path: Path) -> None:
-    """Verify Linux AutoDL paths in base_ref.json resolve cleanly on Windows/other hosts."""
-    from myllm.serve.model_manager import _resolve_existing_path
-
-    ckpts = tmp_path / "checkpoints"
-    s1_final = ckpts / "stage1" / "final"
-    s2_final = ckpts / "stage2" / "final"
-    s3_merged = ckpts / "stage3" / "merged_sft_base"
-    s3_final = ckpts / "stage3" / "final"
-    for d in (s1_final, s2_final, s3_merged, s3_final):
-        d.mkdir(parents=True)
-
-    resolved_s1 = _resolve_existing_path("/root/autodl-tmp/MyLLM/checkpoints/stage1/final", s2_final)
-    assert resolved_s1 == s1_final.resolve()
-
-    resolved_s3 = _resolve_existing_path("/root/autodl-tmp/MyLLM/checkpoints/stage3/merged_sft_base", s3_final)
-    assert resolved_s3 == s3_merged.resolve()
 
 
 def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
@@ -394,14 +356,14 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         # 3. Calling before loading returns OpenAI-formatted error
         r_err = client.post(
             "/v1/chat/completions",
-            json={"model": "LoopMind-325M", "messages": [{"role": "user", "content": "hi"}]},
+            json={"model": "LoopMind-1.3B", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert r_err.status_code == 400
         assert r_err.json()["error"]["code"] == "model_not_loaded"
 
         r_err_resp = client.post(
             "/v1/responses",
-            json={"model": "LoopMind-325M", "input": "hi"},
+            json={"model": "LoopMind-1.3B", "input": "hi"},
         )
         assert r_err_resp.status_code == 400
         assert r_err_resp.json()["error"]["code"] == "model_not_loaded"
@@ -413,7 +375,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         r_cc = client.post(
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "messages": [
                     {"role": "system", "content": "You are LoopMind."},
                     {"role": "user", "content": [{"type": "text", "text": "Hello world"}]},
@@ -446,7 +408,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
             "POST",
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "messages": [{"role": "user", "content": "你好"}],
                 "max_tokens": 6,
                 "temperature": 0.0,
@@ -467,7 +429,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         r_rsp = client.post(
             "/v1/responses",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "instructions": "Be concise.",
                 "input": "Hello world",
                 "max_output_tokens": 6,
@@ -489,7 +451,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
             "POST",
             "/v1/responses",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "input": [{"role": "user", "content": [{"type": "input_text", "text": "你好"}]}],
                 "max_output_tokens": 6,
                 "temperature": 0.0,
@@ -506,7 +468,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         r_cmpl1 = client.post(
             "/v1/completions",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "prompt": "Hello world",
                 "max_tokens": 8192,
                 "temperature": 0.0,
@@ -522,7 +484,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         r_cmpl2 = client.post(
             "/v1/completions",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "prompt": "Hello world",
                 "max_tokens": 8192,
                 "temperature": 0.0,
@@ -538,7 +500,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
             "POST",
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "messages": [{"role": "user", "content": "Hello world"}],
                 "max_tokens": 20,
                 "temperature": 0.0,
@@ -552,7 +514,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         # Subsequent request must succeed immediately without hanging
         r_after = client.post(
             "/v1/completions",
-            json={"model": "LoopMind-325M", "prompt": "Hi", "max_tokens": 3, "temperature": 0.0},
+            json={"model": "LoopMind-1.3B", "prompt": "Hi", "max_tokens": 3, "temperature": 0.0},
         )
         assert r_after.status_code == 200
 
@@ -570,7 +532,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         r_low = client.post(
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "messages": [{"role": "user", "content": "你好"}],
                 "reasoning_effort": "low",
                 "enable_thinking": True,
@@ -588,7 +550,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         r_high = client.post(
             "/v1/responses",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "input": "你好",
                 "reasoning": {"effort": "high"},
                 "enable_thinking": False,
@@ -603,7 +565,7 @@ def test_openai_chat_completions_and_responses_api(tmp_path: Path) -> None:
         r_custom = client.post(
             "/v1/responses",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "input": "你好",
                 "reasoning": {"effort": "low"},
                 "early_exit_threshold": 0.67,
@@ -713,7 +675,7 @@ def test_web_and_openai_sampling_params_wiring_and_validation(tmp_path: Path) ->
         r_oai_chat = client.post(
             "/v1/chat/completions",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "messages": [{"role": "user", "content": "Hello"}],
                 "max_tokens": 4,
                 "top_k": 15,
@@ -726,7 +688,7 @@ def test_web_and_openai_sampling_params_wiring_and_validation(tmp_path: Path) ->
         r_oai_cmpl = client.post(
             "/v1/completions",
             json={
-                "model": "LoopMind-325M",
+                "model": "LoopMind-1.3B",
                 "prompt": "Hello world",
                 "max_tokens": 4,
                 "top_k": 15,
@@ -800,26 +762,26 @@ def test_web_and_openai_sampling_params_wiring_and_validation(tmp_path: Path) ->
 
 
 def test_unified_inference_presets_yaml_matching() -> None:
-    """Verify `configs/inference_presets.yaml` maps V1, V2, and fallback models cleanly (V0 retired)."""
+    """Verify `configs/inference_presets.yaml` maps LoopMind-1.3B (sole official V1) and fallback models cleanly."""
     from myllm.serve.model_manager import load_inference_presets_file, match_model_inference_presets
 
     doc = load_inference_presets_file()
-    assert "LoopMind-325M-V0" not in (doc.get("models") or {})
+    models_map = doc.get("models") or {}
+    assert "LoopMind-1.3B" in models_map
+    assert "LoopMind-325M" not in models_map
+    assert "LoopMind-2.6B-v2" not in models_map
 
-    v1 = match_model_inference_presets(ModelConfig(model_name="LoopMind-325M", d_model=1024, max_seq_len=4096), doc)
-    assert v1["profile_key"] == "LoopMind-325M"
-    assert v1["native_context_length"] == 4096
-    assert v1["max_context_length"] == 8192
+    v1 = match_model_inference_presets(ModelConfig(model_name="LoopMind-1.3B", d_model=1536, max_seq_len=65536), doc)
+    assert v1["profile_key"] == "LoopMind-1.3B"
+    assert v1["native_context_length"] == 65536
+    assert v1["max_context_length"] == 131072
     assert v1["yarn_factor"] == pytest.approx(2.0)
+    assert v1["presets"]["low"]["max_new_tokens"] == 4096
+    assert v1["presets"]["medium"]["max_new_tokens"] == 8192
+    assert v1["presets"]["high"]["max_new_tokens"] == 16384
     assert v1["presets"]["low"]["early_exit_threshold"] < v1["presets"]["medium"]["early_exit_threshold"] < v1["presets"]["high"]["early_exit_threshold"]
 
-    v2 = match_model_inference_presets(ModelConfig(model_name="LoopMind-2.6B-v2", d_model=2048, max_seq_len=65536), doc)
-    assert v2["profile_key"] == "LoopMind-2.6B-v2"
-    assert v2["native_context_length"] == 65536
-    assert v2["max_context_length"] == 131072
-    assert v2["yarn_factor"] == pytest.approx(2.0)
-
-    tiny = match_model_inference_presets(ModelConfig(model_name="LoopMind-325M", d_model=64, max_seq_len=64), doc)
+    tiny = match_model_inference_presets(ModelConfig(model_name="LoopMind-1.3B", d_model=64, max_seq_len=64), doc)
     assert tiny["profile_key"] == "default"
     assert tiny["presets"]["low"]["early_exit_threshold"] == pytest.approx(0.55)
     assert tiny["presets"]["medium"]["early_exit_threshold"] == pytest.approx(0.78)

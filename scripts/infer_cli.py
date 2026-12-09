@@ -29,13 +29,7 @@ def _parse_args() -> argparse.Namespace:
         "--checkpoint",
         type=str,
         required=True,
-        help="Path to Stage 1 base or Stage 2/3 adapter checkpoint directory",
-    )
-    parser.add_argument(
-        "--lora",
-        type=str,
-        default=None,
-        help="Optional explicit LoRA adapter directory",
+        help="Path to Stage 1/2/3/4 full-parameter checkpoint directory",
     )
     parser.add_argument(
         "--prompt",
@@ -144,12 +138,11 @@ def main() -> None:
     manager = ModelManager(cfg)
     info = manager.load_model(
         checkpoint_path=args.checkpoint,
-        lora_path=args.lora,
         device=args.device,
     )
     print(
         f"Loaded {info['checkpoint_path']} on {info['device']} ({info['dtype']}) | "
-        f"has_lora={info['has_lora']} | params={info['param_count']:,}"
+        f"params={info['param_count']:,}"
     )
 
     try:

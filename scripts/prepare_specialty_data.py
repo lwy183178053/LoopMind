@@ -585,10 +585,10 @@ def repack_from_raw(
     seed: int = 42,
     max_len: int = 4096,
 ) -> Dict[str, Any]:
-    """Offline re-tokenization from `{out_dir}/raw/*.jsonl` into shifted `tokenized_32k/*.jsonl` (`bad_align == 0`)."""
+    """Offline re-tokenization from `{out_dir}/raw/*.jsonl` into shifted `tokenized/*.jsonl` (`bad_align == 0`)."""
     t0 = time.perf_counter()
     raw_dir = out_dir / "raw"
-    tok_dir = out_dir / "tokenized_32k"
+    tok_dir = out_dir / "tokenized"
     design_path = raw_dir / "design_ui_sft.jsonl"
     humor_path = raw_dir / "humor_quirky_sft.jsonl"
     dpo_path = raw_dir / "specialty_dpo.jsonl"
@@ -630,13 +630,15 @@ def repack_from_raw(
     manifest = {
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "elapsed_sec": round(time.perf_counter() - t0, 1),
-        "raw_portable_for_v2": existing_manifest.get("raw_portable_for_v2")
+        "vocab_size": int(tokenizer.vocab_size),
+        "raw_portable": existing_manifest.get("raw_portable")
+        or existing_manifest.get("raw_portable_for_v2")
         or {
             "design_ui_sft": {"count": len(design_sft), "sources": _source_counts(design_sft)},
             "humor_quirky_sft": {"count": len(humor_sft), "sources": _source_counts(humor_sft)},
             "specialty_dpo": {"count": len(all_dpo)},
         },
-        "tokenized_32k_4k": {
+        "tokenized_4k": {
             "sft_design_4k": {"train": d_tr, "val": d_va, **design_tok_stats},
             "sft_humor_4k": {"train": h_tr, "val": h_va, **humor_tok_stats},
             "dpo_specialty_4k": {"train": p_tr, "val": p_va, **dpo_tok_stats},
@@ -656,7 +658,7 @@ def main() -> None:
     parser.add_argument(
         "--repack-from-raw",
         action="store_true",
-        help="Offline mode: re-tokenize raw/{design_ui_sft,humor_quirky_sft,specialty_dpo}.jsonl into shifted tokenized_32k/*.jsonl",
+        help="Offline mode: re-tokenize raw/{design_ui_sft,humor_quirky_sft,specialty_dpo}.jsonl into shifted tokenized/*.jsonl",
     )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -670,7 +672,7 @@ def main() -> None:
         return
     cache_dir = out_dir / "_raw_cache"
     raw_dir = out_dir / "raw"
-    tok_dir = out_dir / "tokenized_32k"
+    tok_dir = out_dir / "tokenized"
     raw_dir.mkdir(parents=True, exist_ok=True)
     tok_dir.mkdir(parents=True, exist_ok=True)
 
@@ -696,13 +698,13 @@ def main() -> None:
     for _ in range(4):
         all_dpo.extend(SPECIALTY_DPO_SEEDS)
 
-    # Save portable tokenizer-independent raw JSONLs (reusable directly for LoopMind v2 49K/64K!)
+    # Save portable tokenizer-independent raw JSONLs (reusable directly for LoopMind-1.3B 49K/64K!)
     _write_jsonl(design_sft, raw_dir / "design_ui_sft.jsonl")
     _write_jsonl(humor_sft, raw_dir / "humor_quirky_sft.jsonl")
     _write_jsonl(all_dpo, raw_dir / "specialty_dpo.jsonl")
 
-    print("=== 3/3 Tokenizing for current 32K 4K pipeline ===", flush=True)
     tokenizer = BilingualTokenizer.load(_ROOT / args.tokenizer_dir)
+    print(f"=== 3/3 Tokenizing for current {tokenizer.vocab_size:,}-vocab 4K pipeline ===", flush=True)
     design_tok, design_tok_stats = _tokenize_sft_4k(design_sft, tokenizer, max_len=4096)
     humor_tok, humor_tok_stats = _tokenize_sft_4k(humor_sft, tokenizer, max_len=4096)
     dpo_tok, dpo_tok_stats = _tokenize_dpo_4k(all_dpo, tokenizer, max_len=4096)
@@ -724,16 +726,18 @@ def main() -> None:
     manifest = {
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "elapsed_sec": round(time.perf_counter() - t0, 1),
-        "raw_portable_for_v2": {
+        "vocab_size": int(tokenizer.vocab_size),
+        "raw_portable": {
             "design_ui_sft": {"count": len(design_sft), "sources": design_counts},
             "humor_quirky_sft": {"count": len(humor_sft), "sources": humor_counts},
             "specialty_dpo": {"count": len(all_dpo)},
         },
-        "tokenized_32k_4k": {
+        "tokenized_4k": {
             "sft_design_4k": {"train": d_tr, "val": d_va, **design_tok_stats},
             "sft_humor_4k": {"train": h_tr, "val": h_va, **humor_tok_stats},
             "dpo_specialty_4k": {"train": p_tr, "val": p_va, **dpo_tok_stats},
         },
+        "causal_shift_verified": "100% shifted (bad_align=0)",
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 

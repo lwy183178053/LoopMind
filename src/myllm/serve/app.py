@@ -34,7 +34,6 @@ MAX_TOOL_ROUNDS = 4
 
 class LoadModelRequest(BaseModel):
     checkpoint_path: str
-    lora_path: Optional[str] = None
     device: Optional[str] = None
     tokenizer_dir: Optional[str] = None
 
@@ -180,7 +179,6 @@ def create_app(
             return await asyncio.to_thread(
                 mm.load_model,
                 req.checkpoint_path,
-                req.lora_path,
                 req.device,
                 req.tokenizer_dir,
             )

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-from peft import LoraConfig, get_peft_model
 
 from myllm.config import ModelConfig
 from myllm.model import (
@@ -47,14 +46,19 @@ def test_exact_param_count_and_config_contract():
     with torch.device("meta"):
         model = MyLLMLoopMoE(cfg)
 
-    total_params = sum(p.numel() for p in model.parameters())
-    assert 320_000_000 <= total_params <= 330_000_000, f"Unexpected LoopMind-325M params: {total_params}"
+    seen = set()
+    total_params = 0
+    for _, p in model.named_parameters():
+        if id(p) not in seen:
+            seen.add(id(p))
+            total_params += p.numel()
+    assert total_params == 1_302_395_957, f"Unexpected LoopMind-1.3B params: {total_params}"
     assert model.lm_head.weight is model.tok_embeddings.weight
     d = model.config.to_dict()
     assert isinstance(d, dict)
-    assert d["model_name"] == "LoopMind-325M"
-    assert d["vocab_size"] == 32832
-    assert d["d_model"] == 1024
+    assert d["model_name"] == "LoopMind-1.3B"
+    assert d["vocab_size"] == 49152
+    assert d["d_model"] == 1536
     assert d["n_prelude"] + d["n_core_layers"] * d["n_loops"] + d["n_coda"] == 28
 
 
@@ -296,46 +300,38 @@ def test_cross_doc_attention_and_label_isolation():
     )
 
 
-def test_compute_sequence_logprobs_and_peft_disable_adapter():
+def test_compute_sequence_and_token_logprobs_full_param():
     torch.manual_seed(7)
     cfg = _small_config()
-    base = MyLLMLoopMoE(cfg)
-    lora_cfg = LoraConfig(
-        r=4,
-        lora_alpha=8,
-        lora_dropout=0.0,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-        exclude_modules=".*routed_experts.*",
-    )
-    peft_model = get_peft_model(base, lora_cfg)
-
-    # Confirm routed_experts were excluded from LoRA
-    lora_param_names = [n for n, _ in peft_model.named_parameters() if "lora_" in n]
-    assert len(lora_param_names) > 0
-    assert not any("routed_experts" in n for n in lora_param_names)
+    model = MyLLMLoopMoE(cfg)
 
     input_ids = torch.randint(1, cfg.vocab_size, (2, 10))
     labels = input_ids.clone()
     labels[:, :4] = -100
 
-    peft_model.train()
-    seq_lp, counts, aux_stats = peft_model.compute_sequence_logprobs(input_ids, labels)
+    model.train()
+    tok_lp, valid_mask, aux_stats = model.compute_token_logprobs(input_ids, labels)
+    assert tok_lp.shape == (2, 10)
+    assert valid_mask.shape == (2, 10)
+    assert torch.equal(valid_mask.sum(dim=-1), torch.tensor([6, 6]))
+
+    seq_lp, counts, aux_stats2 = model.compute_sequence_logprobs(input_ids, labels)
     assert seq_lp.shape == (2,)
     assert torch.equal(counts, torch.tensor([6, 6]))
-    assert "expected_loops" in aux_stats
-    (-seq_lp.mean()).backward()
-    has_lora_grad = any(
-        p.grad is not None and p.grad.abs().sum() > 0
-        for n, p in peft_model.named_parameters()
-        if "lora_" in n
-    )
-    assert has_lora_grad
+    assert "expected_loops" in aux_stats and "expected_loops" in aux_stats2
+    torch.testing.assert_close(seq_lp, (tok_lp * valid_mask.float()).sum(dim=-1), atol=1e-5, rtol=1e-5)
 
-    # Verify disable_adapter() runs cleanly under no_grad
-    peft_model.eval()
-    with peft_model.disable_adapter():
-        with torch.no_grad():
-            ref_lp, ref_counts, _ = peft_model.compute_sequence_logprobs(input_ids, labels)
+    (-seq_lp.mean()).backward()
+    has_grad = any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for p in model.parameters()
+    )
+    assert has_grad
+
+    # Verify frozen eval reference parity under no_grad
+    model.eval()
+    with torch.no_grad():
+        ref_lp, ref_counts, _ = model.compute_sequence_logprobs(input_ids, labels)
     assert ref_lp.shape == (2,)
     assert torch.equal(ref_counts, torch.tensor([6, 6]))
 
@@ -358,11 +354,12 @@ def test_cuda_bf16_forward_backward_vram_under_10gb():
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
 
-    cfg = ModelConfig()  # Full LoopMind-325M (28 effective layers) with grad_checkpoint=True
+    # Full LoopMind-1.3B (28 effective layers) with grad_checkpoint + coda_grad_checkpoint on 12GB consumer GPU
+    cfg = ModelConfig(grad_checkpoint=True, coda_grad_checkpoint=True, use_chunked_ce=True, ce_chunk_size=1024)
     model = MyLLMLoopMoE(cfg).to(device=device, dtype=torch.bfloat16)
     model.train()
 
-    bsz, seq_len = 4, 1024
+    bsz, seq_len = 2, 1024
     input_ids = torch.randint(0, cfg.vocab_size, (bsz, seq_len), device=device)
     labels = torch.randint(0, cfg.vocab_size, (bsz, seq_len), device=device)
     labels[:, 511] = -100
@@ -397,7 +394,7 @@ def test_cuda_bf16_forward_backward_vram_under_10gb():
     model.update_load_bias()
 
     peak_vram_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
-    print(f"[CUDA BF16 B=4,T=1024] Peak VRAM: {peak_vram_gb:.2f} GB, Loss: {out.loss.item():.4f}")
+    print(f"[CUDA BF16 1.3B B={bsz},T={seq_len}] Peak VRAM: {peak_vram_gb:.2f} GB, Loss: {out.loss.item():.4f}")
     assert peak_vram_gb < 10.0, f"Peak VRAM {peak_vram_gb:.2f} GB exceeded 10.0 GB limit"
     assert model.tok_embeddings.weight.grad is not None
     assert torch.isfinite(model.tok_embeddings.weight.grad).all()
@@ -450,8 +447,8 @@ def test_active_token_sparse_early_exit_prefill_and_batched_decode_exactness():
 
     # Give exit_gate diverse logits across tokens so some exit at Loop 1 and others run deeper
     with torch.no_grad():
-        model.core.exit_gate.exit_proj.weight.mul_(5.0)
-        model.core.exit_gate.exit_proj.bias.fill_(0.2)
+        model.core.exit_gate.exit_proj.weight.normal_(0.0, 2.0)
+        model.core.exit_gate.exit_proj.bias.fill_(0.0)
 
     # 1. Prefill (B=1, T=16) with partial early exit
     inp_pre = torch.randint(10, cfg.vocab_size, (1, 16))
@@ -520,12 +517,8 @@ def test_memory_guided_adaptive_halting_stopgrad_and_equivalence():
     1. Stop-gradient isolation: KL / memory-bypass gradients never leak into MiniEngram.
     2. Dynamic prior modulation: high-confidence memory tokens get faster priors than low-confidence ones.
     3. Exact Train == Inference, Prefill == Decode, and Active-Token Sparse exactness with non-zero exit_mem_proj.
-    4. grad_checkpoint=True parity and LoRA loop-control unfreezing.
+    4. grad_checkpoint=True parity.
     """
-    from myllm.train.lora_utils import is_loop_control_name
-
-    assert is_loop_control_name("core.exit_gate.exit_mem_proj.weight")
-
     torch.manual_seed(404)
     cfg = _small_config(
         n_core_layers=6,

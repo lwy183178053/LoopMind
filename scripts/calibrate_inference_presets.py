@@ -2,7 +2,7 @@
 """
 LoopMind Inference Preset Calibrator (`low` / `medium` / `high`).
 
-Empirically benchmarks a finished Stage 3 DPO (or Stage 2 SFT) checkpoint across a bilingual
+Empirically benchmarks a finished Stage 4 DPO (or Stage 3 GRPO / Stage 2 SFT) checkpoint across a bilingual
 single-turn + multi-turn prompt suite to measure:
   1. Per-token cumulative early-exit probability (`cum_p`) quantiles across all loop depths.
   2. Actual generation quality metrics (distinct-2/3 diversity, within-turn & cross-turn n-gram
@@ -28,7 +28,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from myllm.config import load_config
 from myllm.serve.model_manager import ModelManager
-from myllm.train.lora_utils import unwrap_model
+from myllm.train.weights import unwrap_model
 
 BENCHMARK_CONVERSATIONS: List[List[Dict[str, str]]] = [
     [{"role": "user", "content": "你好，简单介绍一下你自己。"}],
@@ -205,7 +205,7 @@ def evaluate_profile(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Empirically calibrate low/medium/high presets for a LoopMind checkpoint.")
-    parser.add_argument("--checkpoint", required=True, help="Path to Stage 3 DPO (or Stage 2 SFT) checkpoint.")
+    parser.add_argument("--checkpoint", required=True, help="Path to Stage 4 DPO (or Stage 3 GRPO / Stage 2 SFT) checkpoint.")
     parser.add_argument("--config", default="configs/default.yaml", help="App config path.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--max-new-tokens", type=int, default=128)

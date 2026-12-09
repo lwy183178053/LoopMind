@@ -47,7 +47,6 @@
       step: null,
       device: null,
       dtype: null,
-      has_lora: false,
       vram: null,
     },
     loadingCkptPath: null,
@@ -1148,10 +1147,9 @@
     el.sidebarModelLabel.textContent = loaded ? label : "未加载权重";
     if (loaded) {
       const devStr = (st.device || "cuda").toUpperCase();
-      const loraStr = st.has_lora ? " · LoRA" : "";
       const maxCtx = Number(st.max_context_length || st.max_seq_len || 0);
       const ctxStr = maxCtx > 0 ? (" · " + formatTokenCount(maxCtx, true)) : "";
-      el.sidebarModelSub.textContent = devStr + " · " + (st.dtype || "bf16") + loraStr + ctxStr;
+      el.sidebarModelSub.textContent = devStr + " · " + (st.dtype || "bf16") + ctxStr;
     } else {
       el.sidebarModelSub.textContent = "点击选择本地 Checkpoint";
     }
@@ -1164,7 +1162,7 @@
     el.modalStatusDot.classList.toggle("loaded", loaded);
     el.modalStatusDot.classList.toggle("unloaded", !loaded);
     el.modalLoadedName.textContent = loaded
-      ? (label + (st.has_lora ? " (+LoRA)" : "") + " · " + (st.device || "").toUpperCase())
+      ? (label + " · " + (st.device || "").toUpperCase())
       : "尚未加载推理模型";
     el.btnUnloadModel.disabled = !loaded || Boolean(state.loadingCkptPath);
 
@@ -1200,7 +1198,7 @@
     }
     const groups = Array.from(map.values());
     groups.sort((a, b) => {
-      const rank = (k) => (k.includes("2.6B") ? 2 : (k.includes("325M") ? 1 : 0));
+      const rank = (k) => (k.includes("1.3B") ? 2 : 0);
       const diff = rank(b.key) - rank(a.key);
       return diff !== 0 ? diff : a.key.localeCompare(b.key);
     });
@@ -1299,13 +1297,6 @@
       monoTag.textContent = ckpt.id;
       titleRow.appendChild(monoTag);
 
-      if (ckpt.has_lora) {
-        const loraTag = document.createElement("span");
-        loraTag.className = "ckpt-tag lora";
-        loraTag.textContent = "LoRA";
-        titleRow.appendChild(loraTag);
-      }
-
       if (ckpt.is_final) {
         const finalTag = document.createElement("span");
         finalTag.className = "ckpt-tag final";
@@ -1354,7 +1345,10 @@
       if (showHint) {
         showToast("已加载纯底座权重，已自动切至「底座续写」模式");
       }
-    } else if (st === "stage2" || st === "stage3" || st === "2" || st === "3") {
+    } else if (
+      st === "stage2" || st === "stage3" || st === "stage4" ||
+      st === "2" || st === "3" || st === "4"
+    ) {
       setChatMode("chat");
     }
   }

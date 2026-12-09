@@ -20,7 +20,6 @@ _MUON_EXCLUDE_SUBSTRINGS = (
     "attnres",
     "exit_proj",
     "exit_gate",
-    "lora_",
 )
 
 
@@ -51,7 +50,7 @@ def partition_parameters(
 
     - Muon: 2D hidden matrix weights in Prelude / Core (Attn, SharedExpert, RoutedExperts) / Coda.
     - AdamW: All remaining trainable parameters (embeddings, lm_head, engram, norms, gates,
-      routers, attnres vectors, exit_proj, conv1d, biases, LoRA adapters, etc.).
+      routers, attnres vectors, exit_proj, conv1d, biases, etc.).
     """
     if isinstance(model_or_params, nn.Module):
         named_iter = model_or_params.named_parameters()

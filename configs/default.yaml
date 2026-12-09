@@ -1,31 +1,39 @@
-# LoopMind-325M V1 (灵环) — Default Local RTX 5070 (12 GB) Configuration (Native 4K -> YaRN 2x 8K)
-# 10 Physical Layers / 28 Effective Layers (Prelude 2 + Core 6x4 Loops + Coda 2), d_model=1024
-# Total: 324.4M params | Active: 182.8M | Unrolled Equiv: 443.4M (matches Qwen3-0.6B geometry)
+# LoopMind-1.3B (灵环 V1 唯一正式版) — Default Local / Serving & 4-Stage Pipeline Config
+# Architecture: Prelude 2 + Core 8 x 3 Loops + Coda 2 (12 / 20 / 28 equiv layers), d_model=1536, 12Q/4KV (hd=128)
+# Exact Params: 1,302,395,957 (1,302.4M total | 371.3M active 1-loop | 737.8M effective 3-loop | 2.43 GiB BF16)
+# Context: Native 64K (rope_theta=2,000,000) -> YaRN 2x 128K | Max output: 16K (4K/8K/16K presets)
+# Training: 100% Pure Full-Parameter across Stage 1 (Pretrain 22B) -> Stage 2 (SFT 16K) -> Stage 3 (GRPO) -> Stage 4 (DPO)
 
 model:
-  model_name: LoopMind-325M
-  vocab_size: 32832
-  d_model: 1024
-  max_seq_len: 4096
-  n_q_heads: 16
+  model_name: LoopMind-1.3B
+  vocab_size: 49152
+  d_model: 1536
+  max_seq_len: 65536
+  n_q_heads: 12
   n_kv_heads: 4
-  head_dim: 64
-  rope_theta: 200000.0
+  head_dim: 128
+  use_qk_norm: true
+  use_gated_attn: true
+  rope_theta: 2000000.0
   yarn_factor: 1.0
-  yarn_original_max_position_embeddings: 4096
+  yarn_original_max_position_embeddings: 65536
+  yarn_beta_fast: 32.0
+  yarn_beta_slow: 1.0
   n_prelude: 2
+  n_core_layers: 8
   n_coda: 2
-  n_core_layers: 6
-  n_loops: 4
-  early_exit_threshold: 0.8
+  n_loops: 3
+  active_loops: null
+  early_exit_threshold: 0.78
   loop_kv_mode: reuse_loop0
-  d_ff_dense: 2816
+  d_ff_dense: 4096
   n_shared_experts: 1
-  n_routed_experts: 8
+  d_ff_shared_expert: 1024
+  n_routed_experts: 16
   top_k: 2
-  d_ff_expert: 1280
-  engram_buckets: 65536
-  engram_dim: 128
+  d_ff_expert: 1024
+  engram_buckets: 524288
+  engram_dim: 384
   engram_conv_kernel: 4
   rms_norm_eps: 1.0e-06
   tie_word_embeddings: true
@@ -37,22 +45,25 @@ model:
   phase_a_kl_scale: 0.10
   use_memory_guided_halting: true
   mgah_fast_prior:
-    - 0.65
-    - 0.23
+    - 0.70
+    - 0.22
     - 0.08
-    - 0.04
   mgah_deep_prior:
     - 0.15
-    - 0.20
     - 0.30
-    - 0.35
+    - 0.55
   mgah_ema_momentum: 0.02
   loop_independent_norm: true
   loop_independent_router: true
   loop_gated_update: true
   residual_mode: attnres
+  init_mode: mup_depth_scaled
   use_mtp: false
   grad_checkpoint: true
+  coda_grad_checkpoint: false
+  use_chunked_ce: true
+  ce_chunk_size: 2048
+  use_flash_causal_only: false
   moe_bias_gamma: 0.001
   moe_aux_loss_weight: 0.0001
   moe_z_loss_weight: 0.0001
@@ -69,38 +80,13 @@ data:
   raw_dir: data/raw
   cleaned_dir: data/cleaned
   tokenizer_dir: data/tokenizer
-  processed_dir: data/processed
-  vocab_size: 32832
-  min_frequency: 2
-  max_seq_len: 1024
-  min_doc_chars: 80
-  cjk_ratio_threshold: 0.15
-  val_ratio: 0.02
-  zh_en_balance_ratio: 0.85
-  tokenizer_sample_docs: 80000
-  download_workers: 6
-  download_timeout: 45
-  download_retries: 5
-  fineweb_zh_shards: 240
-  download_batch_shards: 24
-  cleanup_intermediate_data: true
-  include_cosmopedia_openstax: true
-  include_cosmopedia_wikihow: true
-  include_wikitext: false
-  include_hh_rlhf_cn: false
-  include_infinity_preference: true
-  include_zhihu_rlhf: true
-  infinity_instruct_max_samples: 80000
-  sft_max_seq_len: 1024
-  dpo_max_seq_len: 1024
-  replay_ratio: 0.1
-  filter_identity_and_refusals: true
-  enable_near_dedup: true
-  max_repetition_ratio: 0.25
-  include_loopmind_identity: true
-  identity_repeat_count: 3
-  model_brand_name: LoopMind
-  model_brand_zh: 灵环
+  processed_dir: data/posttrain
+  vocab_size: 49152
+  max_seq_len: 65536
+  sft_max_seq_len: 16384
+  grpo_max_prompt_len: 2048
+  dpo_max_seq_len: 4096
+  replay_ratio: 0.08
   seed: 42
 
 train:
@@ -108,15 +94,16 @@ train:
   dtype: bfloat16
   device: cuda
   use_compile: false
-  checkpoints_dir: checkpoints_4k
-  logs_dir: logs/v1_posttrain_4k
-  keep_last_checkpoints: 1
-  pretrain_micro_batch_size: 4
-  pretrain_grad_accum_steps: 16
-  pretrain_total_steps: 31250
-  pretrain_warmup_steps: 500
-  pretrain_phase_a_ratio: 0.70
-  pretrain_decay_start_ratio: 0.85
+  use_bf16_weights: false
+  checkpoints_dir: checkpoints
+  logs_dir: logs
+  keep_last_checkpoints: 2
+  pretrain_micro_batch_size: 8
+  pretrain_grad_accum_steps: 8
+  pretrain_total_steps: 83920
+  pretrain_warmup_steps: 1000
+  pretrain_phase_a_ratio: 0.591
+  pretrain_decay_start_ratio: 0.818
   pretrain_save_stable_snapshot: true
   pretrain_muon_lr: 0.003
   pretrain_adamw_lr: 0.0006
@@ -124,36 +111,54 @@ train:
   pretrain_weight_decay: 0.01
   pretrain_min_lr_ratio: 0.05
   pretrain_grad_clip: 1.0
-  pretrain_eval_interval: 500
-  pretrain_eval_max_batches: 100
+  pretrain_eval_interval: 1000
+  pretrain_eval_max_batches: 50
   pretrain_save_interval: 1000
   pretrain_log_interval: 20
-  pretrain_probe_interval: 2000
+  pretrain_probe_interval: 5000
   phase_b_prior:
     - 0.45
-    - 0.27
-    - 0.16
-    - 0.12
-  sft_use_lora: false
-  sft_micro_batch_size: 4
-  sft_grad_accum_steps: 8
-  sft_total_steps: 3500
-  sft_warmup_steps: 150
-  sft_lr: 0.00003
+    - 0.33
+    - 0.22
+  sft_micro_batch_size: 2
+  sft_grad_accum_steps: 16
+  sft_dynamic_token_budget: 32768
+  sft_max_micro_batch_size: 16
+  sft_total_steps: 6000
+  sft_warmup_steps: 200
+  sft_lr: 0.00002
   sft_weight_decay: 0.01
   sft_min_lr_ratio: 0.05
   sft_grad_clip: 1.0
-  sft_replay_ratio: 0.1
-  sft_eval_interval: 250
-  sft_save_interval: 500
+  sft_replay_ratio: 0.08
+  sft_eval_interval: 500
+  sft_save_interval: 1000
   sft_log_interval: 20
+  grpo_micro_batch_size: 2
+  grpo_grad_accum_steps: 8
+  grpo_group_size: 4
+  grpo_total_steps: 600
+  grpo_warmup_steps: 30
+  grpo_lr: 0.000005
+  grpo_weight_decay: 0.01
+  grpo_min_lr_ratio: 0.10
+  grpo_grad_clip: 1.0
+  grpo_kl_beta: 0.04
+  grpo_clip_eps: 0.2
+  grpo_max_new_tokens: 1024
+  grpo_temperature: 0.8
+  grpo_top_p: 0.95
+  grpo_format_reward_weight: 0.15
+  grpo_eval_interval: 100
+  grpo_save_interval: 150
+  grpo_log_interval: 10
   dpo_micro_batch_size: 2
   dpo_grad_accum_steps: 8
-  dpo_total_steps: 600
-  dpo_warmup_steps: 40
-  dpo_lr: 0.00002
+  dpo_total_steps: 800
+  dpo_warmup_steps: 50
+  dpo_lr: 0.000005
   dpo_weight_decay: 0.01
-  dpo_min_lr_ratio: 0.1
+  dpo_min_lr_ratio: 0.10
   dpo_grad_clip: 1.0
   dpo_beta: 0.1
   use_simpo: false
@@ -161,19 +166,6 @@ train:
   dpo_eval_interval: 100
   dpo_save_interval: 200
   dpo_log_interval: 10
-  lora_r: 32
-  lora_alpha: 64
-  lora_dropout: 0.05
-  lora_target_modules:
-    - q_proj
-    - k_proj
-    - v_proj
-    - o_proj
-    - g_proj
-    - gate_proj
-    - up_proj
-    - down_proj
-  lora_exclude_modules: null
   probe_prompts:
     - 请解释什么是机器学习中的注意力机制。
     - 写一个Python函数判断一个正整数是否为质数。
@@ -184,8 +176,13 @@ serve:
   port: 8000
   web_dir: web
   default_device: cuda
-  default_early_exit_threshold: 0.8
-  default_max_new_tokens: 256
-  default_temperature: 0.7
-  default_top_p: 0.9
-  default_repetition_penalty: 1.1
+  default_early_exit_threshold: 0.78
+  default_max_new_tokens: 8192
+  default_temperature: 0.65
+  default_top_p: 0.90
+  default_repetition_penalty: 1.12
+  default_top_k: 50
+  default_no_repeat_ngram_size: 0
+  default_raw_no_repeat_ngram_size: 4
+  default_frequency_penalty: 0.10
+  default_repetition_window: 128

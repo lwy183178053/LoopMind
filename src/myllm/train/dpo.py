@@ -17,15 +17,6 @@ from ..data.dpo_dataset import DPODataset, dpo_collate_fn
 from ..data.tokenizer import BilingualTokenizer
 from ..model import MyLLMLoopMoE
 from .checkpoint import CheckpointManager, CursorDataLoader
-from .controller import TrainingController
-from .lora_utils import (
-    apply_lora_to_model,
-    ensure_fp32_moe_biases,
-    load_base_safetensors,
-    load_moe_bias_state_dict,
-    merge_sft_into_base,
-    unwrap_model,
-)
 from .common import (
     append_jsonl as _append_jsonl,
     configure_cuda_backend,
@@ -33,7 +24,15 @@ from .common import (
     resolve_device_and_dtype as _resolve_device_and_dtype,
     seed_everything as _seed_everything,
 )
+from .controller import TrainingController
 from .scheduler import WSDScheduler
+from .sft import build_full_param_groups
+from .weights import (
+    ensure_fp32_moe_biases,
+    load_base_safetensors,
+    load_moe_bias_state_dict,
+    unwrap_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +50,7 @@ def _guard_flash_causal_only(mcfg: Any, model: Optional[torch.nn.Module] = None)
             targets.append(cfg_obj)
     if any(bool(getattr(t, "use_flash_causal_only", False)) for t in targets):
         msg = (
-            "[DPO] Disabling `use_flash_causal_only=True` inherited from Stage 1C pretrain "
+            "[DPO] Disabling `use_flash_causal_only=True` inherited from pretrain "
             "config/checkpoint so padding and `doc_ids` attention masks are never bypassed."
         )
         logger.warning(msg)
@@ -62,12 +61,11 @@ def _guard_flash_causal_only(mcfg: Any, model: Optional[torch.nn.Module] = None)
 
 class DPOTrainer:
     """
-    Stage 3 LoRA + DPO / SimPO Trainer.
+    Stage 4 Pure Full-Parameter DPO / SimPO Trainer.
 
-    Non-destructively merges Stage 2 into a fresh copy of Stage 1 at
-    `checkpoints/stage3/merged_sft_base/`, mounts a fresh PEFT LoRA adapter, and computes
-    reference log-probs via `with model.disable_adapter(): torch.no_grad():` (zero extra VRAM),
-    or length-normalized SimPO when `config.train.use_simpo=True`.
+    Loads full weights from Stage 3 (GRPO) or Stage 2 (Full-SFT), unfreezes 100% of parameters,
+    and computes exact reference log-probs via a frozen BF16 reference model (when `use_simpo=False`)
+    or length-normalized reference-free SimPO (when `use_simpo=True`).
     """
 
     def __init__(
@@ -75,7 +73,8 @@ class DPOTrainer:
         config: AppConfig,
         controller: Optional[TrainingController] = None,
         resume: Optional[str] = None,
-        stage1_checkpoint: Optional[str] = None,
+        base_checkpoint: Optional[str] = None,
+        stage3_checkpoint: Optional[str] = None,
         stage2_checkpoint: Optional[str] = None,
         max_steps: Optional[int] = None,
         train_dataset: Optional[Dataset] = None,
@@ -103,99 +102,93 @@ class DPOTrainer:
 
         self.ckpt_mgr = CheckpointManager(
             self.tcfg.checkpoints_dir,
-            stage=3,
+            stage=4,
             keep_last=self.tcfg.keep_last_checkpoints,
         )
         resume_dir = self.ckpt_mgr.resolve_resume(resume)
+        resume_has_weights = (resume_dir is not None) and (resume_dir / "model.safetensors").exists()
 
-        merged_base_dir = Path(self.tcfg.checkpoints_dir) / "stage3" / "merged_sft_base"
-        base_ckpt_str: Optional[str] = None
-        if resume_dir is not None and (resume_dir / "base_ref.json").exists():
-            ref_data = json.loads((resume_dir / "base_ref.json").read_text(encoding="utf-8"))
-            for cand in (
-                ref_data.get("base_checkpoint"),
-                (
-                    str(Path(self.tcfg.checkpoints_dir) / ref_data["rel_base_checkpoint"])
-                    if ref_data.get("rel_base_checkpoint")
-                    else None
-                ),
-            ):
-                if cand and (Path(cand) / "model.safetensors").exists():
-                    base_ckpt_str = cand
-                    break
+        base_ckpt_str: Optional[str] = base_checkpoint or stage3_checkpoint or stage2_checkpoint
+        if base_ckpt_str is None and resume_has_weights:
+            ts_path = resume_dir / "trainer_state.json"
+            if ts_path.exists():
+                try:
+                    ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
+                    orig_base = ts_data.get("base_checkpoint")
+                    if isinstance(orig_base, str) and orig_base.strip():
+                        if (Path(orig_base.strip()) / "model.safetensors").exists():
+                            base_ckpt_str = orig_base.strip()
+                except Exception:
+                    pass
 
         if base_ckpt_str is None:
-            if resume_dir is not None and (merged_base_dir / "model.safetensors").exists():
-                base_ckpt_str = str(merged_base_dir)
-            else:
-                if stage1_checkpoint is None:
-                    s1_mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=1)
-                    stage1_checkpoint = (
-                        str(s1_mgr.final_dir)
-                        if s1_mgr.final_dir.is_dir()
-                        else str(s1_mgr.resolve_latest() or "")
-                    )
-                if stage2_checkpoint is None:
-                    s2_mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=2)
-                    stage2_checkpoint = (
-                        str(s2_mgr.final_dir)
-                        if s2_mgr.final_dir.is_dir()
-                        else str(s2_mgr.resolve_latest() or "")
-                    )
-                s2_path = Path(stage2_checkpoint)
-                if not stage2_checkpoint or not s2_path.is_dir():
-                    raise FileNotFoundError(f"Stage 2 checkpoint not found: {stage2_checkpoint}")
+            for prev_stage in (3, 2):
+                mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=prev_stage)
+                cand = mgr.final_dir if mgr.final_dir.is_dir() else mgr.resolve_latest()
+                if cand is not None and (cand / "model.safetensors").is_file():
+                    base_ckpt_str = str(cand)
+                    break
 
-                s2_has_full_weights = (s2_path / "model.safetensors").is_file()
-                s2_has_lora = (s2_path / "adapter").is_dir() or (s2_path / "adapter_config.json").is_file()
-                if s2_has_full_weights and not s2_has_lora:
-                    # Stage 2 was Full-Parameter SFT: directly use stage2/final as immutable DPO base (no duplicate merge!)
-                    base_ckpt_str = str(s2_path)
-                else:
-                    if not stage1_checkpoint or not Path(stage1_checkpoint).is_dir():
-                        raise FileNotFoundError(f"Stage 1 checkpoint not found: {stage1_checkpoint}")
-                    merge_sft_into_base(
-                        stage1_ckpt_dir=stage1_checkpoint,
-                        stage2_ckpt_dir=stage2_checkpoint,
-                        out_dir=merged_base_dir,
-                        config=self.config,
-                    )
-                    base_ckpt_str = str(merged_base_dir)
+        if base_ckpt_str is None and resume_has_weights:
+            base_ckpt_str = str(resume_dir)
 
-        self.base_checkpoint = base_ckpt_str
+        if base_ckpt_str is None or not (Path(base_ckpt_str) / "model.safetensors").is_file():
+            raise FileNotFoundError(
+                f"Base checkpoint (Stage 3 GRPO or Stage 2 SFT model.safetensors) not found: {base_ckpt_str}"
+            )
+        self.base_checkpoint = str(Path(base_ckpt_str))
 
         master_dtype = torch.float32 if self.use_amp else self.dtype
-        base_model = MyLLMLoopMoE(self.mcfg)
-        load_base_safetensors(
-            base_model,
-            Path(self.base_checkpoint) / "model.safetensors",
-            target_device=self.device,
-            target_dtype=master_dtype,
-        )
-        bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
-        if bias_file.exists():
-            load_moe_bias_state_dict(
-                base_model,
-                torch.load(bias_file, map_location="cpu", weights_only=True),
+        self.model = MyLLMLoopMoE(self.mcfg)
+        if not resume_has_weights:
+            load_base_safetensors(
+                self.model,
+                Path(self.base_checkpoint) / "model.safetensors",
+                target_device=self.device,
+                target_dtype=master_dtype,
             )
+            bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
+            if bias_file.exists():
+                load_moe_bias_state_dict(
+                    self.model,
+                    torch.load(bias_file, map_location="cpu", weights_only=True),
+                )
 
-        # Keep loop controls frozen in Stage 3 so disable_adapter() gives an exact reference model
-        self.model = apply_lora_to_model(
-            base_model,
-            self.tcfg,
-            is_trainable=True,
-            unfreeze_controls=False,
-        )
         _guard_flash_causal_only(self.mcfg, self.model)
         self.model.to(device=self.device, dtype=master_dtype)
+        if self.mcfg.tie_word_embeddings:
+            self.model.tie_weights()
         ensure_fp32_moe_biases(self.model)
 
-        self._trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        # Frozen reference model for full-parameter DPO (skipped in SimPO mode)
+        self.ref_model: Optional[MyLLMLoopMoE] = None
+        if not bool(self.tcfg.use_simpo):
+            ref_dtype = self.dtype if self.device.type == "cuda" else torch.float32
+            self.ref_model = MyLLMLoopMoE(self.mcfg)
+            load_base_safetensors(
+                self.ref_model,
+                Path(self.base_checkpoint) / "model.safetensors",
+                target_device=self.device,
+                target_dtype=ref_dtype,
+            )
+            bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
+            if bias_file.exists():
+                load_moe_bias_state_dict(
+                    self.ref_model,
+                    torch.load(bias_file, map_location="cpu", weights_only=True),
+                )
+            _guard_flash_causal_only(self.mcfg, self.ref_model)
+            self.ref_model.eval()
+            for p in self.ref_model.parameters():
+                p.requires_grad_(False)
+
+        param_groups, self._trainable_params = build_full_param_groups(
+            self.model, weight_decay=float(self.tcfg.dpo_weight_decay)
+        )
         self.optimizer = torch.optim.AdamW(
-            self._trainable_params,
+            param_groups,
             lr=float(self.tcfg.dpo_lr),
             betas=(0.9, 0.95),
-            weight_decay=float(self.tcfg.dpo_weight_decay),
         )
         self.scheduler = WSDScheduler(
             self.optimizer,
@@ -207,7 +200,7 @@ class DPOTrainer:
 
         self.logs_dir = Path(self.tcfg.logs_dir)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
-        self.log_path = self.logs_dir / "metrics_stage3.jsonl"
+        self.log_path = self.logs_dir / "metrics_stage4.jsonl"
 
         self.global_step: int = 0
         self.epoch: int = 0
@@ -302,17 +295,17 @@ class DPOTrainer:
             c_rew = (beta * c_avg).detach()
             r_rew = (beta * r_avg).detach()
         else:
-            with self.model.disable_adapter():
-                with torch.no_grad():
-                    with torch.amp.autocast(
-                        device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
-                    ):
-                        ref_c_lp, _, _ = self.model.compute_sequence_logprobs(
-                            c_ids, c_lbl, attention_mask=c_mask
-                        )
-                        ref_r_lp, _, _ = self.model.compute_sequence_logprobs(
-                            r_ids, r_lbl, attention_mask=r_mask
-                        )
+            assert self.ref_model is not None
+            with torch.no_grad():
+                with torch.amp.autocast(
+                    device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
+                ):
+                    ref_c_lp, _, _ = self.ref_model.compute_sequence_logprobs(
+                        c_ids, c_lbl, attention_mask=c_mask
+                    )
+                    ref_r_lp, _, _ = self.ref_model.compute_sequence_logprobs(
+                        r_ids, r_lbl, attention_mask=r_mask
+                    )
             pi_logratios = pol_c_lp - pol_r_lp
             ref_logratios = ref_c_lp - ref_r_lp
             loss = -F.logsigmoid(beta * (pi_logratios - ref_logratios)).mean()
@@ -394,7 +387,7 @@ class DPOTrainer:
         phase = self._phase_name()
         self.controller.set_state(
             "running",
-            stage=3,
+            stage=4,
             phase=phase,
             global_step=self.global_step,
             total_steps=self.schedule_total_steps,
@@ -454,9 +447,8 @@ class DPOTrainer:
 
                 torch.nn.utils.clip_grad_norm_(self._trainable_params, float(self.tcfg.dpo_grad_clip))
                 self.optimizer.step()
-                # Keep base load_bias strictly frozen during Stage 3 so disable_adapter() reference stays immutable
                 with torch.no_grad():
-                    unwrap_model(self.model).reset_load_bias_accum()
+                    unwrap_model(self.model).update_load_bias()
 
                 self.global_step += 1
                 self.scheduler.step(self.global_step)
@@ -467,7 +459,7 @@ class DPOTrainer:
 
                 inv_acc = 1.0 / float(accum_steps)
                 metrics: Dict[str, Any] = {
-                    "stage": 3,
+                    "stage": 4,
                     "step": self.global_step,
                     "total_steps": self.schedule_total_steps,
                     "epoch": self.epoch,
@@ -511,7 +503,7 @@ class DPOTrainer:
                     self._save_checkpoint(is_final=False)
                 self.controller.set_state(
                     "stopped",
-                    stage=3,
+                    stage=4,
                     global_step=self.global_step,
                     total_steps=self.schedule_total_steps,
                 )
@@ -525,14 +517,14 @@ class DPOTrainer:
                         self.ckpt_mgr.mark_final(step_d)
                 self.controller.set_state(
                     "completed",
-                    stage=3,
+                    stage=4,
                     global_step=self.global_step,
                     total_steps=self.schedule_total_steps,
                 )
         except Exception as exc:
             self.controller.set_state(
                 "error",
-                stage=3,
+                stage=4,
                 global_step=self.global_step,
                 total_steps=self.schedule_total_steps,
                 error=str(exc),
@@ -540,7 +532,7 @@ class DPOTrainer:
             raise
 
         return {
-            "stage": 3,
+            "stage": 4,
             "global_step": self.global_step,
             "stopped": stopped,
             "best_val_loss": self.best_val_loss,

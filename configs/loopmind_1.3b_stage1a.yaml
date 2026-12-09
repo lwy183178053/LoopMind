@@ -1,15 +1,16 @@
-# LoopMind v2 (灵环 2B) — Stage 1A: 1-Loop Straight-Through High-Speed Pretrain (0 -> 10B tokens)
-# Total params: ~2.62B (incl. 75.5M Gated Attention g_proj) | Active unique/token: ~0.95B | Engram: 524,288 x 384 (~403M)
-# Strategy: GLM-5.4 style `active_loops: 1` runs all 18 physical layers straight-through at ~30% higher
-# throughput while keeping ALL 3-loop parameters allocated in state_dict for seamless Stage 1B resume.
-# Batch: 4 x 16 x 4096 = 262,144 tokens/step -> 38,150 steps ~= 10.0B tokens (WSD plateau 1.0x LR).
+# LoopMind-1.3B (灵环 V1) — Stage 1A: 1-Loop Straight-Through High-Speed Pretrain (0 -> 10B tokens)
+# Exact params: 1,302,395,957 (1.30B total | 371.3M active 1-loop | 737.8M effective 3-loop | 2.43 GiB BF16)
+# Strategy: `active_loops: 1` runs all 12 physical layers straight-through at maximum throughput while
+# keeping ALL 3-loop parameters allocated in state_dict for seamless Stage 1B resume.
+# Batch: 16 x 4 x 4096 = 262,144 tokens/step -> 38,150 steps ~= 10.0B tokens (WSD plateau 1.0x LR).
+# 96G Blackwell tuning: `grad_checkpoint: false`, `use_bf16_weights: true`, `use_compile: true`, fused BMM MoE.
 
 model:
-  model_name: LoopMind-2.6B-v2
+  model_name: LoopMind-1.3B
   vocab_size: 49152
-  d_model: 2048
+  d_model: 1536
   max_seq_len: 4096
-  n_q_heads: 16
+  n_q_heads: 12
   n_kv_heads: 4
   head_dim: 128
   use_qk_norm: true
@@ -19,18 +20,18 @@ model:
   yarn_original_max_position_embeddings: 65536
   yarn_beta_fast: 32.0
   yarn_beta_slow: 1.0
-  n_prelude: 4
-  n_core_layers: 10
-  n_coda: 4
+  n_prelude: 2
+  n_core_layers: 8
+  n_coda: 2
   n_loops: 3
   active_loops: 1
   early_exit_threshold: 0.78
   loop_kv_mode: reuse_loop0
-  d_ff_dense: 5632
+  d_ff_dense: 4096
   n_shared_experts: 1
   d_ff_shared_expert: 1024
-  n_routed_experts: 24
-  top_k: 4
+  n_routed_experts: 16
+  top_k: 2
   d_ff_expert: 1024
   engram_buckets: 524288
   engram_dim: 384
@@ -60,9 +61,10 @@ model:
   init_mode: mup_depth_scaled
   use_mtp: false
   grad_checkpoint: false
-  coda_grad_checkpoint: false
+  coda_grad_checkpoint: true
   use_chunked_ce: true
-  ce_chunk_size: 2048
+  ce_chunk_size: 4096
+  use_flash_causal_only: true
   moe_bias_gamma: 0.001
   moe_aux_loss_weight: 0.0001
   moe_z_loss_weight: 0.0001
@@ -76,12 +78,10 @@ model:
   think_end_token_id: 7
 
 data:
-  raw_dir: data_v2/raw
-  cleaned_dir: data_v2/cleaned
-  tokenizer_dir: data_v2/tokenizer
-  # Supports single bucket (`data_v2/bucket_000`), multi-bucket manifest (`data_v2/buckets_stage1a.json`),
-  # comma-separated dirs, or root dir (`data_v2`). Overridden dynamically via `logs_v2/runtime_config.yaml` on Colab.
-  processed_dir: data_v2/bucket_000
+  raw_dir: data/raw
+  cleaned_dir: data/cleaned
+  tokenizer_dir: data/tokenizer
+  processed_dir: data/bucket_000
   vocab_size: 49152
   max_seq_len: 4096
   seed: 42
@@ -92,15 +92,15 @@ train:
   device: cuda
   use_compile: true
   use_bf16_weights: true
-  checkpoints_dir: checkpoints_v2_stage1a
-  logs_dir: logs_v2/stage1a
+  checkpoints_dir: checkpoints_1.3b_stage1a
+  logs_dir: logs/stage1a
   keep_last_checkpoints: 2
-  pretrain_micro_batch_size: 4
-  pretrain_grad_accum_steps: 16
+  pretrain_micro_batch_size: 16
+  pretrain_grad_accum_steps: 4
   pretrain_total_steps: 83920
   pretrain_warmup_steps: 1000
   pretrain_phase_a_ratio: 0.591
-  pretrain_decay_start_ratio: 0.858
+  pretrain_decay_start_ratio: 0.818
   pretrain_save_stable_snapshot: false
   pretrain_muon_lr: 0.003
   pretrain_adamw_lr: 0.0006
@@ -110,8 +110,8 @@ train:
   pretrain_grad_clip: 1.0
   pretrain_eval_interval: 1000
   pretrain_eval_max_batches: 50
-  pretrain_save_interval: 1000
-  pretrain_log_interval: 20
+  pretrain_save_interval: 500
+  pretrain_log_interval: 10
   pretrain_probe_interval: 5000
   phase_b_prior:
     - 0.45
@@ -128,7 +128,7 @@ serve:
   web_dir: web
   default_device: cuda
   default_early_exit_threshold: 0.78
-  default_max_new_tokens: 256
-  default_temperature: 0.7
-  default_top_p: 0.9
-  default_repetition_penalty: 1.1
+  default_max_new_tokens: 4096
+  default_temperature: 0.65
+  default_top_p: 0.90
+  default_repetition_penalty: 1.12

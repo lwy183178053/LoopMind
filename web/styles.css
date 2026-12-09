@@ -1825,12 +1825,6 @@ select {
   border-color: #a7f3d0;
 }
 
-.ckpt-tag.lora {
-  background: #eef2ff;
-  color: #4338ca;
-  border-color: #c7d2fe;
-}
-
 .ckpt-meta {
   margin-top: 4px;
   font-size: 12px;

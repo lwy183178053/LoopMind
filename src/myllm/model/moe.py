@@ -107,19 +107,7 @@ class FineGrainedMoE(nn.Module):
         return out
 
     def _can_use_batched_experts(self) -> bool:
-        if self.n_routed_experts < 4:
-            return False
-        for e in self.routed_experts:
-            if (
-                type(e.gate_proj) is not nn.Linear
-                or type(e.up_proj) is not nn.Linear
-                or type(e.down_proj) is not nn.Linear
-                or e.gate_proj.bias is not None
-                or e.up_proj.bias is not None
-                or e.down_proj.bias is not None
-            ):
-                return False
-        return True
+        return self.n_routed_experts >= 4
 
     @torch.compiler.disable
     def _dispatch_routed_loop(

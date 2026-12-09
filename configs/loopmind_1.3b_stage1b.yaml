@@ -1,37 +1,36 @@
-# LoopMind-2.6B (V2) — Stage 1C: 原生 64K 长上下文扩窗 + WSD 退火收官 (18B -> 22B tokens)
-# 续训起点: Stage 1B `stable_end` (step 68,670, full LR) -> 全新未见 64K 长文/代码/数学桶 (`bucket_64k_000..001`, 4B tokens)
-# 核心配置: `max_seq_len: 65536`, `rope_theta: 2000000.0`, `use_flash_causal_only: true` (O(T) FlashAttention-2 零掩码),
-#           `use_chunked_ce: true` (logits 显存 12.9GB -> 0.4GB), `grad_checkpoint: true`, `coda_grad_checkpoint: true`
-# 批次: 1 x 4 x 65536 = 262,144 tokens/step -> steps 68,670 -> 83,920 (4.0B tokens, WSD 余弦衰减至 0.05x LR)
-# 推理固定外推: `yarn_factor: 2.0` + `yarn_original_max_position_embeddings: 65536` -> 无损 2x 外推至 128K (131,072)
+# LoopMind-1.3B (灵环 V1) — Stage 1B: 3-Loop Activation + MGAH Joint Pretrain (10B -> 18B tokens)
+# Resumes directly from Stage 1A checkpoint (`--resume checkpoints_1.3b_stage1a/stage1/step_038150 --reset-cursor`)
+# with `active_loops: null` (unlocks all 3 loops: 12 / 20 / 28 effective layers, smooth gate opening).
+# Steps 38,150 -> 49,597: Phase A-Loop (uniform anchor + aux exit); Steps 49,597 -> 68,647: Phase B-MGAH!
+# Saves `stable_end` snapshot at exact step 68,647 (`int(round(83920 * 0.818))`, ~18.0B tokens) ready for Stage 1C 64K WSD decay.
 
 model:
-  model_name: LoopMind-2.6B-v2
+  model_name: LoopMind-1.3B
   vocab_size: 49152
-  d_model: 2048
-  max_seq_len: 65536
-  n_q_heads: 16
+  d_model: 1536
+  max_seq_len: 4096
+  n_q_heads: 12
   n_kv_heads: 4
   head_dim: 128
   use_qk_norm: true
   use_gated_attn: true
-  rope_theta: 2000000.0
+  rope_theta: 100000.0
   yarn_factor: 1.0
   yarn_original_max_position_embeddings: 65536
   yarn_beta_fast: 32.0
   yarn_beta_slow: 1.0
-  n_prelude: 4
-  n_core_layers: 10
-  n_coda: 4
+  n_prelude: 2
+  n_core_layers: 8
+  n_coda: 2
   n_loops: 3
   active_loops: null
   early_exit_threshold: 0.78
   loop_kv_mode: reuse_loop0
-  d_ff_dense: 5632
+  d_ff_dense: 4096
   n_shared_experts: 1
   d_ff_shared_expert: 1024
-  n_routed_experts: 24
-  top_k: 4
+  n_routed_experts: 16
+  top_k: 2
   d_ff_expert: 1024
   engram_buckets: 524288
   engram_dim: 384
@@ -60,10 +59,10 @@ model:
   residual_mode: attnres
   init_mode: mup_depth_scaled
   use_mtp: false
-  grad_checkpoint: true
+  grad_checkpoint: false
   coda_grad_checkpoint: true
   use_chunked_ce: true
-  ce_chunk_size: 2048
+  ce_chunk_size: 4096
   use_flash_causal_only: true
   moe_bias_gamma: 0.001
   moe_aux_loss_weight: 0.0001
@@ -78,12 +77,12 @@ model:
   think_end_token_id: 7
 
 data:
-  raw_dir: data_v2/raw
-  cleaned_dir: data_v2/cleaned
-  tokenizer_dir: data_v2/tokenizer
-  processed_dir: data_v2/bucket_64k_000,data_v2/bucket_64k_001
+  raw_dir: data/raw
+  cleaned_dir: data/cleaned
+  tokenizer_dir: data/tokenizer
+  processed_dir: data/bucket_005
   vocab_size: 49152
-  max_seq_len: 65536
+  max_seq_len: 4096
   seed: 42
 
 train:
@@ -92,27 +91,27 @@ train:
   device: cuda
   use_compile: true
   use_bf16_weights: true
-  checkpoints_dir: checkpoints_v2_64k
-  logs_dir: logs_v2/stage1c_64k
+  checkpoints_dir: checkpoints_1.3b_stage1b
+  logs_dir: logs/stage1b
   keep_last_checkpoints: 2
-  pretrain_micro_batch_size: 1
-  pretrain_grad_accum_steps: 4
+  pretrain_micro_batch_size: 4
+  pretrain_grad_accum_steps: 16
   pretrain_total_steps: 83920
   pretrain_warmup_steps: 1000
   pretrain_phase_a_ratio: 0.591
   pretrain_decay_start_ratio: 0.818
-  pretrain_save_stable_snapshot: false
+  pretrain_save_stable_snapshot: true
   pretrain_muon_lr: 0.003
   pretrain_adamw_lr: 0.0006
   pretrain_engram_lr_mult: 4.0
   pretrain_weight_decay: 0.01
   pretrain_min_lr_ratio: 0.05
   pretrain_grad_clip: 1.0
-  pretrain_eval_interval: 500
-  pretrain_eval_max_batches: 16
+  pretrain_eval_interval: 1000
+  pretrain_eval_max_batches: 50
   pretrain_save_interval: 500
   pretrain_log_interval: 10
-  pretrain_probe_interval: 2000
+  pretrain_probe_interval: 4000
   phase_b_prior:
     - 0.45
     - 0.33
@@ -128,7 +127,7 @@ serve:
   web_dir: web
   default_device: cuda
   default_early_exit_threshold: 0.78
-  default_max_new_tokens: 256
-  default_temperature: 0.7
-  default_top_p: 0.9
-  default_repetition_penalty: 1.1
+  default_max_new_tokens: 4096
+  default_temperature: 0.65
+  default_top_p: 0.90
+  default_repetition_penalty: 1.12

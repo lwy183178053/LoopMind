@@ -80,17 +80,23 @@ def _train_small_test_tokenizer(save_dir: Path | None = None) -> BilingualTokeni
     )
 
 
-def test_config_and_peft_compat(tmp_path: Path) -> None:
+def test_config_roundtrip_and_loopmind_1_3b_defaults(tmp_path: Path) -> None:
     cfg = load_config("configs/default.yaml")
     d = cfg.model.to_dict()
     assert isinstance(d, dict)
-    assert d["model_name"] == "LoopMind-325M"
-    assert d["vocab_size"] == 32832
-    assert d["d_model"] == 1024
-    assert d["n_core_layers"] == 6
-    assert d["n_loops"] == 4
+    assert d["model_name"] == "LoopMind-1.3B"
+    assert d["vocab_size"] == 49152
+    assert d["d_model"] == 1536
+    assert d["n_q_heads"] == 12
+    assert d["n_kv_heads"] == 4
+    assert d["head_dim"] == 128
+    assert d["n_prelude"] == 2
+    assert d["n_core_layers"] == 8
+    assert d["n_coda"] == 2
+    assert d["n_loops"] == 3
     assert d["use_engram"] is True
     assert d["use_moe"] is True
+    assert d["use_gated_attn"] is True
     assert d["use_early_exit"] is True
     assert d["loop_kv_mode"] == "reuse_loop0"
     assert d["residual_mode"] == "attnres"
@@ -98,18 +104,22 @@ def test_config_and_peft_compat(tmp_path: Path) -> None:
     assert cfg.data.zh_en_balance_ratio == pytest.approx(0.85)
     assert cfg.data.include_loopmind_identity is True
 
+    # Ensure zero LoRA / PEFT fields remain in TrainConfig
+    train_dict = cfg.train.to_dict()
+    assert not any("lora" in k.lower() for k in train_dict)
+
     out_yaml = tmp_path / "cfg.yaml"
     save_config(cfg, out_yaml)
     reloaded = load_config(out_yaml)
     assert reloaded.to_dict() == cfg.to_dict()
 
-    cloud_cfg = load_config("configs/loopmind_325m_cloud_4k.yaml")
-    assert cloud_cfg.model.max_seq_len == 4096
-    assert cloud_cfg.model.rope_theta == pytest.approx(200000.0)
+    cloud_cfg = load_config("configs/loopmind_1.3b_stage1c_64k.yaml")
+    assert cloud_cfg.model.max_seq_len == 65536
+    assert cloud_cfg.model.rope_theta == pytest.approx(2000000.0)
     assert cloud_cfg.model.grad_checkpoint is True
     assert cloud_cfg.model.coda_grad_checkpoint is True
     assert cloud_cfg.train.use_bf16_weights is True
-    assert cloud_cfg.train.pretrain_total_steps == 48000
+    assert cloud_cfg.train.pretrain_total_steps == 83920
     assert cloud_cfg.train.pretrain_engram_lr_mult == pytest.approx(4.0)
 
 
@@ -1064,28 +1074,34 @@ def test_search_agent_sft_role_parity_and_dataset_integrity(monkeypatch: pytest.
             assert manifest.get("regime_counts") == regime_counts
 
 
-def test_prepare_v1_posttrain_4k_causal_shift_normalization() -> None:
+def test_prepare_posttrain_causal_shift_and_canned_think_guard() -> None:
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
-        "prepare_v1_posttrain_4k",
-        Path(__file__).resolve().parents[1] / "scripts" / "prepare_v1_posttrain_4k.py",
+        "prepare_posttrain",
+        Path(__file__).resolve().parents[1] / "scripts" / "prepare_posttrain.py",
     )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    # 1) HF-style unshifted record (labels[t] == input_ids[t]) must be shifted to (inp[:-1], lbl[1:])
+    # 1) Unshifted HF-style record (labels[t] == input_ids[t]) MUST fail causal-shift check
     raw_ids = [3, 100, 200, 4, 3, 300, 400, 500, 4]
     hf_lbls = [-100, -100, -100, -100, -100, 300, 400, 500, 4]
-    out_inp, out_lbl, was_unshifted = mod._normalize_causal_shift(raw_ids, hf_lbls, max_seq_len=64)
-    assert was_unshifted is True
-    assert out_inp == [3, 100, 200, 4, 3, 300, 400, 500]
-    assert out_lbl == [-100, -100, -100, -100, 300, 400, 500, 4]
+    assert mod._count_bad_align(raw_ids, hf_lbls) > 0
 
-    # 2) Already MyLLM-shifted record must stay untouched (was_unshifted == False)
-    out2_inp, out2_lbl, was2 = mod._normalize_causal_shift(out_inp, out_lbl, max_seq_len=64)
-    assert was2 is False
-    assert out2_inp == out_inp
-    assert out2_lbl == out_lbl
+    # 2) Properly pre-shifted record (labels[t] == input_ids[t+1]) MUST pass with bad_align == 0
+    shifted_inp = raw_ids[:-1]
+    shifted_lbl = hf_lbls[1:]
+    assert mod._count_bad_align(shifted_inp, shifted_lbl) == 0
+
+    # 3) Canned <think> template phrases must be detected & stripped
+    assert mod._has_banned_canned_think("<think>这是基础常识，直接回复即可。</think>\n地球是行星。")
+    cleaned_msgs = mod._strip_canned_think_in_messages(
+        [
+            {"role": "user", "content": "地球绕太阳公转多久？"},
+            {"role": "assistant", "content": "<think>这个问题不需要实时联网检索，可直接作答。</think>\n地球公转约365天。"},
+        ]
+    )
+    assert "<think>" not in cleaned_msgs[-1]["content"] and "地球公转约365天" in cleaned_msgs[-1]["content"]
 

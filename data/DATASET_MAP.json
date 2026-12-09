@@ -1,38 +1,23 @@
 {
-  "schema_version": 1,
-  "description": "Canonical local data/ + data_v2/ layout and HuggingFace stage-to-dataset mapping for LoopMind V1 and V2.",
+  "schema_version": 2,
+  "description": "Canonical local data/ layout and HuggingFace 4-stage dataset mapping for LoopMind-1.3B (sole official V1, pure full-parameter training).",
   "policy": {
-    "v0_retired": true,
+    "sole_official_version": "LoopMind-1.3B (V1)",
+    "pure_full_parameter": true,
     "causal_shift_invariant": "labels[t] == input_ids[t+1] (bad_align == 0)",
+    "zero_canned_think_templates": true,
     "zero_secrets": true,
-    "v2_no_readme_rule": "applewen/loopmind-2.6B-v2-dataset (public) and local data_v2/ MUST NOT contain any README.md file."
+    "no_readme_rule": "Public HF repos applewen/loopmind-2.6B-v2-dataset & applewen/loopmind-2b-v2-ckpts and local data/posttrain/ MUST NOT contain any README.md file."
   },
-  "windows_symlinks": [
-    {
-      "link": "data/v1_clean_sft_4k/pretrain_train_tokens.bin",
-      "target": "data/expansion/pretrain_4k/pretrain_train_tokens.bin",
-      "purpose": "Zero-copy 8% 4K pretrain replay for local RTX 5070 V1 Stage 2 Full-SFT",
-      "hf_upload_policy": "Excluded from stage2_clean_sft_4k/ upload; recorded as replay_4k_source='stage1c_4k/' in stage_dataset_manifest.json"
-    },
-    {
-      "link": "data/v1_clean_sft_4k/pretrain_train_doc_ids.bin",
-      "target": "data/expansion/pretrain_4k/pretrain_train_doc_ids.bin",
-      "purpose": "Zero-copy 8% 4K pretrain replay doc IDs for V1 Stage 2 Full-SFT",
-      "hf_upload_policy": "Excluded from stage2_clean_sft_4k/ upload; recorded as replay_4k_source='stage1c_4k/' in stage_dataset_manifest.json"
-    },
-    {
-      "link": "data/v1_clean_sft_4k/pretrain_train_meta.json",
-      "target": "data/expansion/pretrain_4k/pretrain_train_meta.json",
-      "purpose": "Zero-copy 8% 4K pretrain replay metadata for V1 Stage 2 Full-SFT",
-      "hf_upload_policy": "Excluded from stage2_clean_sft_4k/ upload; recorded as replay_4k_source='stage1c_4k/' in stage_dataset_manifest.json"
-    }
-  ],
   "v1": {
-    "model_name": "LoopMind-325M",
-    "vocab_size": 32832,
+    "model_name": "LoopMind-1.3B",
+    "exact_params": 1302395957,
+    "vocab_size": 49152,
     "tokenizer_dir": "data/tokenizer",
-    "hf_repo": "applewen/loopmind-325M-v1-dataset",
-    "private": true,
+    "hf_repo": "applewen/loopmind-2.6B-v2-dataset",
+    "hf_ckpt_repo": "applewen/loopmind-2b-v2-ckpts",
+    "private": false,
+    "no_readme": true,
     "stages": {
       "tokenizer": {
         "local_path": "data/tokenizer/",
@@ -40,73 +25,74 @@
         "files": [
           "tokenizer.json",
           "tokenizer_config.json"
-        ]
+        ],
+        "live_untouched": true
       },
       "stage1a": {
-        "name": "Stage 1A (1K Pretrain)",
-        "config": "configs/loopmind_325m_cloud_3b.yaml",
-        "local_path": "data/processed/",
-        "hf_path": "stage1a_1k/",
-        "format": "uint16_dense",
-        "seq_len": 1024,
-        "files": [
-          "pretrain_train_tokens.bin",
-          "pretrain_train_doc_ids.bin",
-          "pretrain_train_meta.json",
-          "pretrain_val_tokens.bin",
-          "pretrain_val_doc_ids.bin",
-          "pretrain_val_meta.json"
-        ]
+        "name": "Stage 1A (4K 1-Loop Pretrain, 0->10B)",
+        "config": "configs/loopmind_1.3b_stage1a.yaml",
+        "local_path": "data/bucket_000..004",
+        "hf_path": "buckets/bucket_000..004",
+        "format": "runs_u32",
+        "seq_len": 4096,
+        "live_untouched": true
       },
       "stage1b": {
-        "name": "Stage 1B (1K Expansion Pretrain)",
-        "config": "configs/loopmind_325m_cloud_3b.yaml",
-        "local_path": "data/expansion/pretrain_1k/",
-        "hf_path": "stage1b_1k/",
-        "format": "uint16_dense",
-        "seq_len": 1024
+        "name": "Stage 1B (4K 3-Loop + MGAH Pretrain, 10B->18B)",
+        "config": "configs/loopmind_1.3b_stage1b.yaml",
+        "local_path": "data/bucket_005..008",
+        "hf_path": "buckets/bucket_005..008",
+        "format": "runs_u32",
+        "seq_len": 4096,
+        "live_untouched": true
       },
       "stage1c": {
-        "name": "Stage 1C (4K Context Extension Pretrain)",
-        "config": "configs/loopmind_325m_cloud_4k.yaml",
-        "local_path": "data/expansion/pretrain_4k/",
-        "hf_path": "stage1c_4k/",
-        "format": "uint16_dense",
-        "seq_len": 4096,
-        "read_only_live": true
+        "name": "Stage 1C (Native 64K WSD Decay Pretrain, 18B->22B)",
+        "config": "configs/loopmind_1.3b_stage1c_64k.yaml",
+        "local_path": "data/bucket_64k_000..001",
+        "hf_path": "buckets/bucket_64k_000..001",
+        "format": "runs_u32",
+        "seq_len": 65536,
+        "live_untouched": true
       },
       "stage2": {
-        "name": "Stage 2 (Clean Full-Parameter SFT 4K)",
-        "config": "configs/loopmind_325m_v1_posttrain_4k.yaml",
-        "local_path": "data/v1_clean_sft_4k/",
-        "hf_path": "stage2_clean_sft_4k/",
-        "explicit_files": [
+        "name": "Stage 2 (Full-Parameter SFT, 16K)",
+        "config": "configs/loopmind_1.3b_posttrain.yaml",
+        "local_path": "data/posttrain/",
+        "hf_path": "posttrain/",
+        "sft_max_seq_len": 16384,
+        "files": [
           "sft_train.jsonl",
           "sft_val.jsonl",
+          "raw/sft_train_raw.jsonl",
+          "raw/sft_val_raw.jsonl",
           "manifest.json"
-        ],
-        "replay_4k_source": "stage1c_4k/",
-        "read_only_live": true
+        ]
       },
       "stage3": {
-        "name": "Stage 3 (Clean all-linear LoRA DPO 4K)",
-        "config": "configs/loopmind_325m_v1_posttrain_4k.yaml",
-        "local_path": "data/v1_clean_sft_4k/",
-        "hf_path": "stage3_clean_dpo_4k/",
-        "explicit_files": [
-          "dpo_train.jsonl",
-          "dpo_val.jsonl"
-        ],
-        "read_only_live": true
+        "name": "Stage 3 (Full-Parameter GRPO / RLVR)",
+        "config": "configs/loopmind_1.3b_posttrain.yaml",
+        "local_path": "data/posttrain/",
+        "hf_path": "posttrain/",
+        "files": [
+          "grpo_train.jsonl",
+          "grpo_val.jsonl",
+          "manifest.json"
+        ]
       },
-      "auxiliary": {
-        "name": "Auxiliary Shifted CoT, Tools & Specialty (32K vocab)",
-        "local_paths": [
-          "data/expansion/cot/",
-          "data/expansion/tools/",
-          "data/specialty/tokenized_32k/"
-        ],
-        "hf_path": "auxiliary_shifted/"
+      "stage4": {
+        "name": "Stage 4 (Full-Parameter DPO / SimPO, 4K)",
+        "config": "configs/loopmind_1.3b_posttrain.yaml",
+        "local_path": "data/posttrain/",
+        "hf_path": "posttrain/",
+        "dpo_max_seq_len": 4096,
+        "files": [
+          "dpo_train.jsonl",
+          "dpo_val.jsonl",
+          "raw/dpo_train_raw.jsonl",
+          "raw/dpo_val_raw.jsonl",
+          "manifest.json"
+        ]
       }
     },
     "shared_raw_sources": {
@@ -128,76 +114,6 @@
           "manifest.json"
         ],
         "tokenizer_agnostic": true
-      }
-    }
-  },
-  "v2": {
-    "model_name": "LoopMind-2.6B-v2",
-    "vocab_size": 49152,
-    "tokenizer_dir": "data_v2/tokenizer",
-    "hf_repo": "applewen/loopmind-2.6B-v2-dataset",
-    "private": false,
-    "no_readme": true,
-    "stages": {
-      "tokenizer": {
-        "local_path": "data_v2/tokenizer/",
-        "hf_path": "tokenizer/",
-        "live_untouched": true
-      },
-      "stage1a": {
-        "name": "Stage 1A (4K 1-Loop, 0->10B)",
-        "config": "configs/loopmind_2b_v2_stage1a.yaml",
-        "local_path": "data_v2/bucket_000..004",
-        "hf_path": "buckets/bucket_000..004",
-        "format": "runs_u32",
-        "seq_len": 4096,
-        "live_untouched": true
-      },
-      "stage1b": {
-        "name": "Stage 1B (4K 3-Loop + MGAH, 10B->18B)",
-        "config": "configs/loopmind_2b_v2_stage1b.yaml",
-        "local_path": "data_v2/bucket_005..008",
-        "hf_path": "buckets/bucket_005..008",
-        "format": "runs_u32",
-        "seq_len": 4096,
-        "live_untouched": true
-      },
-      "stage1c": {
-        "name": "Stage 1C (64K WSD Decay, 18B->22B)",
-        "config": "configs/loopmind_2b_v2_stage1c_64k.yaml",
-        "local_path": "data_v2/bucket_64k_000..001",
-        "hf_path": "buckets/bucket_64k_000..001",
-        "format": "runs_u32",
-        "seq_len": 65536,
-        "live_untouched": true
-      },
-      "stage2": {
-        "name": "Stage 2 (Clean Full-Parameter SFT)",
-        "config": "configs/loopmind_2b_v2_posttrain.yaml",
-        "local_path": "data_v2/v2_posttrain_clean/",
-        "hf_path": "posttrain/",
-        "sft_max_seq_len": 8192,
-        "files": [
-          "sft_train.jsonl",
-          "sft_val.jsonl",
-          "raw/sft_train_raw.jsonl",
-          "raw/sft_val_raw.jsonl",
-          "manifest.json"
-        ]
-      },
-      "stage3": {
-        "name": "Stage 3 (Clean all-linear LoRA DPO)",
-        "config": "configs/loopmind_2b_v2_posttrain.yaml",
-        "local_path": "data_v2/v2_posttrain_clean/",
-        "hf_path": "posttrain/",
-        "dpo_max_seq_len": 4096,
-        "files": [
-          "dpo_train.jsonl",
-          "dpo_val.jsonl",
-          "raw/dpo_train_raw.jsonl",
-          "raw/dpo_val_raw.jsonl",
-          "manifest.json"
-        ]
       }
     }
   }

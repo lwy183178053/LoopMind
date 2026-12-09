@@ -9,8 +9,6 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
-from peft import PeftModel, set_peft_model_state_dict
-from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import save_model as safetensors_save_model
 import torch
 import torch.nn as nn
@@ -18,13 +16,11 @@ from torch.optim import Optimizer
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from ..config import AppConfig
-from .lora_utils import (
+from .weights import (
     ensure_fp32_moe_biases,
     get_moe_bias_state_dict,
     load_base_safetensors,
-    load_loop_controls,
     load_moe_bias_state_dict,
-    save_loop_controls,
     unwrap_model,
 )
 
@@ -102,9 +98,10 @@ def _atomic_swap_dir(tmp_dir: Path, dst_dir: Path) -> None:
 
 class CheckpointManager:
     """
-    Windows-safe atomic checkpoint manager for Stage 1 (full model), Stage 2 (LoRA SFT),
-    and Stage 3 (LoRA DPO/SimPO), preserving weights, loop controls, optimizer, scheduler,
-    dataset cursor, MoE dynamic bias buffers, RNG states, and metrics history.
+    Windows-safe atomic full-parameter checkpoint manager for all 4 LoopMind stages:
+    Stage 1 (Pretrain), Stage 2 (Full-SFT), Stage 3 (Full-GRPO/RLVR), and Stage 4 (Full-DPO/SimPO).
+    Preserves `model.safetensors`, MoE dynamic bias buffers, optimizer, scheduler,
+    dataset cursor, RNG states, and metrics history.
     """
 
     def __init__(
@@ -216,35 +213,9 @@ class CheckpointManager:
         _rmtree_retry(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        is_peft = isinstance(model, PeftModel) or hasattr(model, "peft_config")
-        if is_peft:
-            model.save_pretrained(str(tmp_dir / "adapter"))
-            save_loop_controls(model, tmp_dir / "loop_controls.safetensors")
-            rel_base = ""
-            if base_checkpoint:
-                try:
-                    rel_base = Path(base_checkpoint).resolve().relative_to(
-                        self.checkpoints_root.resolve()
-                    ).as_posix()
-                except ValueError:
-                    parts = [p for p in Path(base_checkpoint).parts[-2:] if p]
-                    rel_base = "/".join(parts)
-            _atomic_write_text(
-                tmp_dir / "base_ref.json",
-                json.dumps(
-                    {
-                        "base_checkpoint": str(base_checkpoint) if base_checkpoint else "",
-                        "rel_base_checkpoint": rel_base,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                ),
-            )
-        else:
-            base = unwrap_model(model)
-            safetensors_save_model(base, str(tmp_dir / "model.safetensors"))
-
-        torch.save(get_moe_bias_state_dict(model), tmp_dir / "moe_biases.pt")
+        base = unwrap_model(model)
+        safetensors_save_model(base, str(tmp_dir / "model.safetensors"))
+        torch.save(get_moe_bias_state_dict(base), tmp_dir / "moe_biases.pt")
 
         if optimizer is not None:
             torch.save(optimizer.state_dict(), tmp_dir / "optimizer.pt")
@@ -261,7 +232,6 @@ class CheckpointManager:
             "phase": str(phase),
             "best_val_loss": float(best_val_loss) if best_val_loss is not None else None,
             "timestamp": time.time(),
-            "is_peft": bool(is_peft),
             "base_checkpoint": str(base_checkpoint) if base_checkpoint else None,
             "config": config.to_dict() if config is not None else None,
         }
@@ -333,40 +303,24 @@ class CheckpointManager:
         if not cdir.is_dir():
             raise FileNotFoundError(f"Checkpoint directory not found: {cdir}")
 
-        is_peft = isinstance(model, PeftModel) or hasattr(model, "peft_config")
-        if is_peft:
-            adapter_dir = cdir / "adapter"
-            if not adapter_dir.is_dir():
-                raise FileNotFoundError(f"PEFT adapter directory not found in {cdir}")
-            adapter_weights = adapter_dir / "adapter_model.safetensors"
-            if adapter_weights.exists():
-                sd = safetensors_load_file(str(adapter_weights), device="cpu")
-                set_peft_model_state_dict(model, sd)
-            else:
-                bin_weights = adapter_dir / "adapter_model.bin"
-                if bin_weights.exists():
-                    sd = torch.load(bin_weights, map_location="cpu", weights_only=True)
-                    set_peft_model_state_dict(model, sd)
-            loop_ctrl = cdir / "loop_controls.safetensors"
-            if loop_ctrl.exists():
-                load_loop_controls(model, loop_ctrl)
-        else:
-            model_path = cdir / "model.safetensors"
-            if model_path.exists():
-                base_m = unwrap_model(model)
-                cur_dtype = next(base_m.parameters()).dtype
-                load_base_safetensors(
-                    base_m,
-                    model_path,
-                    target_device=device,
-                    target_dtype=cur_dtype,
-                )
+        model_path = cdir / "model.safetensors"
+        if not model_path.exists():
+            raise FileNotFoundError(f"model.safetensors not found in checkpoint directory: {cdir}")
+
+        base_m = unwrap_model(model)
+        cur_dtype = next(base_m.parameters()).dtype
+        load_base_safetensors(
+            base_m,
+            model_path,
+            target_device=device,
+            target_dtype=cur_dtype,
+        )
 
         bias_path = cdir / "moe_biases.pt"
         if bias_path.exists():
             biases = torch.load(bias_path, map_location="cpu", weights_only=True)
-            load_moe_bias_state_dict(model, biases)
-        ensure_fp32_moe_biases(model)
+            load_moe_bias_state_dict(base_m, biases)
+        ensure_fp32_moe_biases(base_m)
 
         if optimizer is not None:
             opt_path = cdir / "optimizer.pt"
@@ -428,7 +382,7 @@ class CursorDataLoader:
         self,
         dataset: Dataset,
         batch_size: int,
-        collate_fn: Callable[[Sequence[Any]], Dict[str, torch.Tensor]],
+        collate_fn: Callable[[Sequence[Any]], Dict[str, Any]],
         seed: int = 42,
         epoch: int = 0,
         cursor: int = 0,
@@ -441,7 +395,7 @@ class CursorDataLoader:
         self.epoch = int(epoch)
         self.cursor = int(cursor)
         self.shuffle = bool(shuffle)
-        self._iter: Optional[Iterator[Dict[str, torch.Tensor]]] = None
+        self._iter: Optional[Iterator[Dict[str, Any]]] = None
         self._build_epoch_loader()
 
     def _epoch_indices(self, epoch: int) -> List[int]:
@@ -476,7 +430,7 @@ class CursorDataLoader:
         self.cursor = int(cursor)
         self._build_epoch_loader()
 
-    def next_batch(self) -> Tuple[Dict[str, torch.Tensor], int, int]:
+    def next_batch(self) -> Tuple[Dict[str, Any], int, int]:
         assert self._iter is not None
         try:
             batch = next(self._iter)
@@ -486,12 +440,14 @@ class CursorDataLoader:
             self._build_epoch_loader()
             batch = next(self._iter)
 
-        first_tensor = next(iter(batch.values()))
-        bsz = int(first_tensor.shape[0])
+        first_val = next(iter(batch.values()))
+        if isinstance(first_val, torch.Tensor):
+            bsz = int(first_val.shape[0])
+        else:
+            bsz = len(first_val)
         self.cursor += bsz
         if self.cursor >= len(self.dataset):
             self.epoch += 1
             self.cursor = 0
             self._build_epoch_loader()
         return batch, self.epoch, self.cursor
-

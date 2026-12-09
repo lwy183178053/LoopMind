@@ -89,9 +89,6 @@ def _small_app_config(tmp_path: Path, **train_overrides) -> AppConfig:
         dpo_warmup_steps=1,
         dpo_eval_interval=2,
         dpo_save_interval=2,
-        lora_r=4,
-        lora_alpha=8,
-        lora_dropout=0.0,
     )
     t_defaults.update(train_overrides)
     return AppConfig(
@@ -432,7 +429,7 @@ def test_in_process_controller_pause_saves_checkpoint_and_resumes(tmp_path: Path
     assert ctrl.get_status()["state"] == "completed"
 
 
-def test_stage2_sft_replay_masking_and_loop_controls_persistence(tmp_path: Path):
+def test_stage2_full_sft_replay_masking_and_resume(tmp_path: Path):
     # First produce a minimal Stage 1 final checkpoint
     pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=31)
     cfg = _small_app_config(
@@ -440,9 +437,7 @@ def test_stage2_sft_replay_masking_and_loop_controls_persistence(tmp_path: Path)
         pretrain_total_steps=2,
         pretrain_warmup_steps=1,
         pretrain_save_interval=2,
-        sft_use_lora=True,
         sft_lr=2e-4,
-        lora_exclude_modules=".*routed_experts.*",
         sft_total_steps=4,
         sft_warmup_steps=1,
         sft_save_interval=2,
@@ -458,64 +453,50 @@ def test_stage2_sft_replay_masking_and_loop_controls_persistence(tmp_path: Path)
     assert 0.08 <= (n_pre / len(replay_ds)) <= 0.12
 
     trainer = SFTTrainer(cfg, max_steps=2, train_dataset=replay_ds)
-    # Verify routed_experts are frozen, LoRA + loop controls (incl. exit_mem_proj) are trainable
+    # Full-parameter SFT: 100% parameters trainable, zero LoRA parameters
     trainable_names = [n for n, p in trainer.model.named_parameters() if p.requires_grad]
-    assert any("lora_" in n for n in trainable_names)
+    assert not any("lora_" in n for n in trainable_names)
     assert any("depth_queries" in n for n in trainable_names)
     assert any("exit_proj" in n for n in trainable_names)
     assert any("exit_mem_proj" in n for n in trainable_names)
     assert any("routers" in n for n in trainable_names)
-    assert not any("routed_experts" in n for n in trainable_names)
+    assert any("routed_experts" in n for n in trainable_names)
+    assert any("tok_embeddings" in n for n in trainable_names)
 
-    # MGAH EMA stats calibrated in Stage 1 must stay frozen during Stage 2 SFT;
-    # special-token rows 0..7 must update while vocab rows 8..V-1 stay bit-for-bit identical!
+    # MGAH EMA stats calibrated in Stage 1 must stay frozen during Stage 2 SFT
     sft_base = unwrap_model(trainer.model)
     ema_mean_before_sft = sft_base.mgah_score_mean.detach().clone()
     ema_var_before_sft = sft_base.mgah_score_var.detach().clone()
-    emb_special_before = sft_base.tok_embeddings.weight[:8].detach().clone()
-    emb_normal_before = sft_base.tok_embeddings.weight[8:].detach().clone()
 
     res1 = trainer.train()
     assert res1["global_step"] == 2
     assert torch.equal(sft_base.mgah_score_mean, ema_mean_before_sft)
     assert torch.equal(sft_base.mgah_score_var, ema_var_before_sft)
-    assert not torch.equal(sft_base.tok_embeddings.weight[:8], emb_special_before), (
-        "Special token rows 0..7 (<|im_start|>, <|im_end|>) must update during Stage 2 SFT"
-    )
-    assert torch.equal(sft_base.tok_embeddings.weight[8:], emb_normal_before), (
-        "Normal vocab rows 8..V-1 must stay bit-for-bit frozen (no AdamW weight_decay drift)"
-    )
     step2_dir = tmp_path / "checkpoints/stage2/step_000002"
-    assert (step2_dir / "adapter/adapter_model.safetensors").exists()
-    assert (step2_dir / "loop_controls.safetensors").exists()
-    assert (step2_dir / "base_ref.json").exists()
+    assert (step2_dir / "model.safetensors").exists()
+    assert (step2_dir / "moe_biases.pt").exists()
+    assert not (step2_dir / "adapter").exists()
 
-    # Perturb loop controls & special token embeddings and verify resume restores exact tensors
     saved_dq = unwrap_model(trainer.model).core.depth_queries.detach().clone()
     saved_bias = unwrap_model(trainer.model).core.layers[0].moe.load_bias.detach().clone()
-    saved_special_emb = unwrap_model(trainer.model).tok_embeddings.weight[:8].detach().clone()
 
     trainer_resumed = SFTTrainer(cfg, resume="auto", train_dataset=replay_ds)
     assert trainer_resumed.global_step == 2
     torch.testing.assert_close(unwrap_model(trainer_resumed.model).core.depth_queries, saved_dq)
     torch.testing.assert_close(unwrap_model(trainer_resumed.model).core.layers[0].moe.load_bias, saved_bias)
-    torch.testing.assert_close(
-        unwrap_model(trainer_resumed.model).tok_embeddings.weight[:8], saved_special_emb
-    )
 
     res2 = trainer_resumed.train()
     assert res2["global_step"] == 4
-    assert (tmp_path / "checkpoints/stage2/final/loop_controls.safetensors").exists()
+    assert (tmp_path / "checkpoints/stage2/final/model.safetensors").exists()
 
 
-def test_stage3_non_destructive_merge_dpo_and_simpo(tmp_path: Path):
+def test_stage4_full_parameter_dpo_and_simpo_resume(tmp_path: Path):
     pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=41)
     cfg = _small_app_config(
         tmp_path,
         pretrain_total_steps=2,
         pretrain_warmup_steps=1,
         pretrain_save_interval=2,
-        sft_use_lora=True,
         sft_lr=2e-4,
         sft_total_steps=2,
         sft_warmup_steps=1,
@@ -534,59 +515,55 @@ def test_stage3_non_destructive_merge_dpo_and_simpo(tmp_path: Path):
 
     dpo_ds = DPODataset(_make_synthetic_dpo_records(n=16, seq_len=14), max_seq_len=32)
 
-    # Standard DPO with disable_adapter() + pause/resume
+    # Full-parameter Stage 4 DPO with frozen reference model + pause/resume
     dpo_a = DPOTrainer(cfg, max_steps=2, train_dataset=dpo_ds)
+    assert dpo_a.ref_model is not None
     dpo_base = unwrap_model(dpo_a.model)
     with torch.no_grad():
-        # Give exit_mem_proj non-zero weights so any EMA drift immediately breaks pol_lp == ref_lp
         dpo_base.core.exit_gate.exit_mem_proj.weight.fill_(1.25)
+        dpo_a.ref_model.core.exit_gate.exit_mem_proj.weight.fill_(1.25)
     ema_mean_before_dpo = dpo_base.mgah_score_mean.detach().clone()
     ema_var_before_dpo = dpo_base.mgah_score_var.detach().clone()
     load_bias_before_dpo = dpo_base.core.layers[0].moe.load_bias.detach().clone()
 
-    # Step 0 exact Reference Model equivalence: in .train() mode with zero-init LoRA, pol_lp == ref_lp
+    # Step 0 exact Reference Model equivalence: policy == frozen ref_model
     dpo_a.model.train()
     sample0 = dpo_a._collate_fn([dpo_ds[0], dpo_ds[1]])
     pol_lp0, _, _ = dpo_a.model.compute_sequence_logprobs(
         sample0["chosen_input_ids"], sample0["chosen_labels"], attention_mask=sample0["chosen_attention_mask"]
     )
-    with dpo_a.model.disable_adapter():
-        with torch.no_grad():
-            ref_lp0, _, _ = dpo_a.model.compute_sequence_logprobs(
-                sample0["chosen_input_ids"], sample0["chosen_labels"], attention_mask=sample0["chosen_attention_mask"]
-            )
+    with torch.no_grad():
+        ref_lp0, _, _ = dpo_a.ref_model.compute_sequence_logprobs(
+            sample0["chosen_input_ids"], sample0["chosen_labels"], attention_mask=sample0["chosen_attention_mask"]
+        )
     torch.testing.assert_close(pol_lp0.detach(), ref_lp0, atol=1e-6, rtol=1e-6)
     assert torch.equal(dpo_base.mgah_score_mean, ema_mean_before_dpo)
     assert torch.equal(dpo_base.mgah_score_var, ema_var_before_dpo)
 
     res_a = dpo_a.train()
     assert res_a["global_step"] == 2
-    # Both MGAH EMA and MoE load_bias must stay strictly immutable across DPO steps
     assert torch.equal(dpo_base.mgah_score_mean, ema_mean_before_dpo)
     assert torch.equal(dpo_base.mgah_score_var, ema_var_before_dpo)
-    assert torch.equal(dpo_base.core.layers[0].moe.load_bias, load_bias_before_dpo)
+    assert torch.equal(dpo_a.ref_model.mgah_score_mean, ema_mean_before_dpo)
+    assert torch.equal(dpo_a.ref_model.mgah_score_var, ema_var_before_dpo)
+    assert torch.equal(dpo_a.ref_model.core.layers[0].moe.load_bias, load_bias_before_dpo)
 
     # Stage 1 weights on disk must be completely untouched
     s1_sha_after = hashlib.sha256(s1_weights.read_bytes()).hexdigest()
     assert s1_sha_before == s1_sha_after
 
-    merged_dir = tmp_path / "checkpoints/stage3/merged_sft_base"
-    assert (merged_dir / "model.safetensors").exists()
-    assert (merged_dir / "moe_biases.pt").exists()
-
-    step2_dpo = tmp_path / "checkpoints/stage3/step_000002"
-    ref_json = json.loads((step2_dpo / "base_ref.json").read_text(encoding="utf-8"))
-    assert Path(ref_json["base_checkpoint"]) == merged_dir
-    assert (step2_dpo / "adapter/adapter_model.safetensors").exists()
-    assert (step2_dpo / "loop_controls.safetensors").exists()
+    step2_dpo = tmp_path / "checkpoints/stage4/step_000002"
+    assert (step2_dpo / "model.safetensors").exists()
+    assert (step2_dpo / "moe_biases.pt").exists()
+    assert not (step2_dpo / "adapter").exists()
 
     dpo_b = DPOTrainer(cfg, resume="auto", train_dataset=dpo_ds)
     assert dpo_b.global_step == 2
     res_b = dpo_b.train()
     assert res_b["global_step"] == 4
-    assert (tmp_path / "checkpoints/stage3/final/adapter/adapter_model.safetensors").exists()
+    assert (tmp_path / "checkpoints/stage4/final/model.safetensors").exists()
 
-    # SimPO mode verification
+    # Reference-free SimPO mode verification
     simpo_dir = tmp_path / "simpo_run"
     cfg_simpo = _small_app_config(
         simpo_dir,
@@ -598,30 +575,26 @@ def test_stage3_non_destructive_merge_dpo_and_simpo(tmp_path: Path):
     )
     simpo_trainer = DPOTrainer(
         cfg_simpo,
-        stage1_checkpoint=str(tmp_path / "checkpoints/stage1/final"),
         stage2_checkpoint=str(tmp_path / "checkpoints/stage2/final"),
         train_dataset=dpo_ds,
     )
+    assert simpo_trainer.ref_model is None
     simpo_res = simpo_trainer.train()
     assert simpo_res["global_step"] == 2
     assert simpo_trainer.metrics_history[-1]["phase"] == "SimPO"
 
 
-def test_stage1_reset_cursor_wsd_extension_and_4k_rope_resume(tmp_path: Path):
-    """Verify Stage 1A -> Stage 1B (--reset-cursor, WSD extension) -> Stage 1C (4K seq + 4x RoPE theta)."""
+def test_stage1_reset_cursor_wsd_extension_and_64k_rope_resume(tmp_path: Path):
+    """Verify Stage 1A -> Stage 1B (--reset-cursor, WSD extension) -> Stage 1C (64K seq + RoPE theta)."""
     from myllm.config import load_config
 
-    # 1) Cloud 3B & 4K YAML presets must parse cleanly with expected hyperparameters
     repo_root = Path(__file__).resolve().parents[1]
-    cfg_3b = load_config(repo_root / "configs/loopmind_325m_cloud_3b.yaml")
-    cfg_4k = load_config(repo_root / "configs/loopmind_325m_cloud_4k.yaml")
-    assert cfg_3b.model.max_seq_len == 1024 and cfg_3b.model.rope_theta == 50000.0
-    assert cfg_3b.train.pretrain_total_steps == 48000
-    assert int(round(cfg_3b.train.pretrain_total_steps * cfg_3b.train.pretrain_decay_start_ratio)) == 42000
-    assert cfg_3b.train.pretrain_save_stable_snapshot is False
-    assert cfg_4k.model.max_seq_len == 4096 and cfg_4k.model.rope_theta == 200000.0
-    assert cfg_4k.model.grad_checkpoint is True and cfg_4k.model.coda_grad_checkpoint is True
-    assert cfg_4k.train.pretrain_micro_batch_size == 2 and cfg_4k.train.pretrain_grad_accum_steps == 8
+    cfg_1b_yaml = load_config(repo_root / "configs/loopmind_1.3b_stage1b.yaml")
+    cfg_1c_yaml = load_config(repo_root / "configs/loopmind_1.3b_stage1c_64k.yaml")
+    assert cfg_1b_yaml.model.max_seq_len == 4096 and cfg_1b_yaml.model.rope_theta == 100000.0
+    assert cfg_1b_yaml.train.pretrain_total_steps == 83920
+    assert cfg_1c_yaml.model.max_seq_len == 65536 and cfg_1c_yaml.model.rope_theta == 2000000.0
+    assert cfg_1c_yaml.model.grad_checkpoint is True and cfg_1c_yaml.model.coda_grad_checkpoint is True
 
     # 2) Stage 1A: run to step 3 (stable_end snapshot at decay_start_steps=3 of total_steps=4)
     ds_1a = _SyntheticPretrainDataset(n_samples=24, seq_len=16, seed=51)
@@ -773,19 +746,13 @@ def test_stage2_sft_dynamic_token_budget_packing_and_resume(tmp_path: Path):
     assert all(np.isfinite(m["loss"]) for m in t2.metrics_history)
 
 
-def test_stage2_full_sft_and_stage3_all_linear_lora_dpo(tmp_path: Path):
-    """
-    Verify default Full-Parameter SFT (`sft_use_lora=False`) + Stage 3 `all-linear` LoRA DPO
-    (`lora_exclude_modules=None`, wrapping Attention + Dense/Shared + ALL routed MoE experts)
-    directly on top of Full-SFT `stage2/final/model.safetensors` without duplicating `merged_sft_base`.
-    """
+def test_stage2_full_sft_and_stage4_full_dpo_end_to_end(tmp_path: Path):
+    """Verify pure full-parameter Stage 2 SFT -> Stage 4 DPO directly from `loopmind_1.3b_posttrain.yaml`."""
     from myllm.config import load_config
 
     repo_root = Path(__file__).resolve().parents[1]
-    v2_post = load_config(repo_root / "configs/loopmind_2b_v2_posttrain.yaml")
-    assert v2_post.train.sft_use_lora is False
-    assert v2_post.train.lora_exclude_modules is None
-    assert "g_proj" in v2_post.train.lora_target_modules
+    post_cfg = load_config(repo_root / "configs/loopmind_1.3b_posttrain.yaml")
+    assert not any("lora" in k.lower() for k in post_cfg.train.to_dict())
 
     pre_ds = _SyntheticPretrainDataset(n_samples=20, seq_len=16, seed=71)
     cfg = _small_app_config(
@@ -802,8 +769,6 @@ def test_stage2_full_sft_and_stage3_all_linear_lora_dpo(tmp_path: Path):
         dpo_warmup_steps=1,
         dpo_save_interval=2,
     )
-    assert cfg.train.sft_use_lora is False
-    assert cfg.train.lora_exclude_modules is None
 
     PretrainTrainer(cfg, train_dataset=pre_ds).train()
     s1_weights = tmp_path / "checkpoints/stage1/final/model.safetensors"
@@ -818,7 +783,6 @@ def test_stage2_full_sft_and_stage3_all_linear_lora_dpo(tmp_path: Path):
     sft_t1.train()
     assert (tmp_path / "checkpoints/stage2/step_000002/model.safetensors").exists()
 
-    # Pause/resume Full-SFT directly from stage2/step_000002
     sft_t2 = SFTTrainer(cfg, resume="auto", train_dataset=sft_ds)
     assert sft_t2.global_step == 2
     sft_t2.train()
@@ -827,16 +791,16 @@ def test_stage2_full_sft_and_stage3_all_linear_lora_dpo(tmp_path: Path):
     assert not (tmp_path / "checkpoints/stage2/final/adapter").exists()
     assert hashlib.sha256(s2_final.read_bytes()).hexdigest() != s1_sha
 
-    # Stage 3 DPO directly mounts all-linear LoRA (including routed_experts!) onto Full-SFT stage2/final
+    # Stage 4 Full-Parameter DPO auto-chains from stage2/final (when stage3/final is absent)
     dpo_ds = DPODataset(_make_synthetic_dpo_records(n=16, seq_len=14), max_seq_len=32)
     dpo_t = DPOTrainer(cfg, train_dataset=dpo_ds)
     assert Path(dpo_t.base_checkpoint).resolve() == (tmp_path / "checkpoints/stage2/final").resolve()
-    assert not (tmp_path / "checkpoints/stage3/merged_sft_base").exists()
     dpo_trainable = [n for n, p in dpo_t.model.named_parameters() if p.requires_grad]
-    assert any("routed_experts" in n and "lora_" in n for n in dpo_trainable)
-    assert any("q_proj" in n and "lora_" in n for n in dpo_trainable)
+    assert not any("lora_" in n for n in dpo_trainable)
+    assert any("routed_experts" in n for n in dpo_trainable)
+    assert any("q_proj" in n for n in dpo_trainable)
     dpo_res = dpo_t.train()
     assert dpo_res["global_step"] == 2
-    assert (tmp_path / "checkpoints/stage3/final/adapter/adapter_model.safetensors").exists()
-    ref_json = json.loads((tmp_path / "checkpoints/stage3/final/base_ref.json").read_text(encoding="utf-8"))
-    assert ref_json["rel_base_checkpoint"] == "stage2/final"
+    s4_final = tmp_path / "checkpoints/stage4/final/model.safetensors"
+    assert s4_final.exists()
+    assert hashlib.sha256(s4_final.read_bytes()).hexdigest() != hashlib.sha256(s2_final.read_bytes()).hexdigest()

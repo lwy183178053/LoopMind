@@ -19,20 +19,17 @@ if TYPE_CHECKING:
 
 
 def _unwrap_model(model: Any) -> Any:
-    """Return the underlying `MyLLMLoopMoE` module from a `PeftModel` or wrapper without importing `peft`."""
+    """Return the underlying `MyLLMLoopMoE` module from wrapper containers."""
     cur = model
-    if hasattr(cur, "get_base_model"):
-        try:
-            cur = cur.get_base_model()
-        except Exception:
-            pass
+    if hasattr(cur, "_orig_mod"):
+        cur = cur._orig_mod
     while hasattr(cur, "model") and not hasattr(cur, "tok_embeddings"):
         cur = cur.model
     return cur
 
 
 def _ensure_fp32_moe_biases(model: Any) -> None:
-    """Keep MoE `load_bias` and MGAH EMA buffers in FP32 without importing `peft`."""
+    """Keep MoE `load_bias` and MGAH EMA buffers in FP32."""
     import torch
 
     base = _unwrap_model(model)
@@ -59,10 +56,10 @@ _BUILTIN_DEFAULT_PRESETS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.55,
         "top_p": 0.88,
         "top_k": 40,
-        "repetition_penalty": 1.15,
-        "frequency_penalty": 0.15,
-        "no_repeat_ngram_size": 4,
-        "max_new_tokens": 256,
+        "repetition_penalty": 1.12,
+        "frequency_penalty": 0.10,
+        "no_repeat_ngram_size": 0,
+        "max_new_tokens": 4096,
     },
     "medium": {
         "label": "均衡",
@@ -71,22 +68,22 @@ _BUILTIN_DEFAULT_PRESETS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.65,
         "top_p": 0.90,
         "top_k": 50,
-        "repetition_penalty": 1.15,
-        "frequency_penalty": 0.15,
-        "no_repeat_ngram_size": 4,
-        "max_new_tokens": 512,
+        "repetition_penalty": 1.12,
+        "frequency_penalty": 0.10,
+        "no_repeat_ngram_size": 0,
+        "max_new_tokens": 8192,
     },
     "high": {
         "label": "深度",
         "summary": "优先质量与深层循环思考",
         "early_exit_threshold": 0.92,
-        "temperature": 0.55,
+        "temperature": 0.60,
         "top_p": 0.92,
         "top_k": 50,
-        "repetition_penalty": 1.15,
-        "frequency_penalty": 0.15,
-        "no_repeat_ngram_size": 4,
-        "max_new_tokens": 1024,
+        "repetition_penalty": 1.10,
+        "frequency_penalty": 0.10,
+        "no_repeat_ngram_size": 0,
+        "max_new_tokens": 16384,
     },
 }
 
@@ -393,7 +390,7 @@ class _IncrementalVisibleDecoder:
 
 
 class ModelManager:
-    """Thread-safe checkpoint browser, model/LoRA loader, VRAM unloader, and inference engine."""
+    """Thread-safe checkpoint browser, full-parameter model loader, VRAM unloader, and inference engine."""
 
     def __init__(self, config: Optional[AppConfig] = None, presets_path: Optional[str | Path] = None) -> None:
         self.config = config or AppConfig()
@@ -519,24 +516,22 @@ class ModelManager:
         self,
         checkpoints_dir: Optional[str | Path] = None,
     ) -> List[Path]:
-        """Resolve local checkpoint roots to scan (supports both V1 and V2 roots in default workspace mode)."""
+        """Resolve local checkpoint roots to scan."""
         if checkpoints_dir is not None:
             p = Path(checkpoints_dir)
             return [p] if p.exists() else []
 
         raw_cfg_root = Path(self.config.train.checkpoints_dir)
-        # Isolated test / explicit absolute directory outside known multi-model roots: scan only that root.
+        # Isolated test / explicit absolute directory: scan only that root.
         if raw_cfg_root.is_absolute():
             return [raw_cfg_root] if raw_cfg_root.exists() else []
 
         candidates: List[Path] = [raw_cfg_root]
         for sibling_name in (
-            "checkpoints_4k",
-            "checkpoints_v2_64k",
-            "checkpoints_v2",
-            "checkpoints_v2_stage1b",
-            "checkpoints_v2_stage1a",
             "checkpoints",
+            "checkpoints_1.3b_64k",
+            "checkpoints_1.3b_stage1b",
+            "checkpoints_1.3b_stage1a",
         ):
             candidates.append(Path(sibling_name))
 
@@ -563,7 +558,7 @@ class ModelManager:
         items: List[Dict[str, Any]] = []
         seen_paths: set[str] = set()
         for root in roots:
-            for stage_num in (1, 2, 3):
+            for stage_num in (1, 2, 3, 4):
                 stage_name = f"stage{stage_num}"
                 stage_dir = root / stage_name
                 if not stage_dir.is_dir():
@@ -585,33 +580,16 @@ class ModelManager:
                     ename = entry.name
                     if ename.endswith(".tmp") or ename.endswith(".old") or ename.startswith("."):
                         continue
-                    is_internal = ename == "merged_sft_base"
-                    if is_internal and not include_internal:
-                        continue
 
                     resolved_str = str(entry.resolve())
                     if resolved_str.lower() in seen_paths:
                         continue
 
-                    has_model = (entry / "model.safetensors").is_file()
-                    has_adapter_sub = (entry / "adapter").is_dir() and (
-                        (entry / "adapter" / "adapter_config.json").is_file()
-                        or (entry / "adapter" / "adapter_model.safetensors").is_file()
-                    )
-                    has_adapter_root = (entry / "adapter_config.json").is_file()
-                    has_lora = has_adapter_sub or has_adapter_root
-                    if not has_model and not has_lora:
+                    if not (entry / "model.safetensors").is_file():
                         continue
 
                     seen_paths.add(resolved_str.lower())
                     trainer_state = _read_json(entry / "trainer_state.json") or {}
-                    base_ref_data = _read_json(entry / "base_ref.json")
-                    base_ref: Optional[str] = None
-                    if isinstance(base_ref_data, dict):
-                        for key in ("base_checkpoint", "base_path", "path", "stage1_checkpoint"):
-                            if base_ref_data.get(key):
-                                base_ref = str(base_ref_data[key])
-                                break
 
                     model_name = ""
                     model_dim = 0
@@ -629,15 +607,10 @@ class ModelManager:
                             model_dim = int(mc_meta.get("d_model") or model_dim)
                             model_seq = int(mc_meta.get("max_seq_len") or model_seq)
                     if not model_name:
-                        if "v2" in root.name.lower():
-                            model_name = "LoopMind-2.6B-v2"
-                        else:
-                            model_name = str(self.config.model.model_name or "LoopMind-325M")
+                        model_name = str(self.config.model.model_name or "LoopMind-1.3B")
 
-                    if model_name == "LoopMind-2.6B-v2" or model_dim >= 2048:
-                        model_badge = "V2 · 2.6B · 64K→128K"
-                    elif model_name == "LoopMind-325M" and model_dim == 1024:
-                        model_badge = "V1 · 325M · 4K→8K"
+                    if model_name == "LoopMind-1.3B" or model_dim == 1536:
+                        model_badge = "V1 · 1.3B · 64K→128K"
                     elif model_dim > 0 and model_seq > 0:
                         model_badge = f"d={model_dim} · {model_seq} ctx"
                     else:
@@ -645,8 +618,9 @@ class ModelManager:
 
                     stage_label_map = {
                         1: "Stage 1 · 预训练底座",
-                        2: "Stage 2 · SFT 微调版",
-                        3: "Stage 3 · DPO 对话版",
+                        2: "Stage 2 · Full-SFT 微调版",
+                        3: "Stage 3 · GRPO 推理增强版",
+                        4: "Stage 4 · DPO 对话正式版",
                     }
                     stage_label = stage_label_map.get(stage_num, stage_name)
 
@@ -663,6 +637,8 @@ class ModelManager:
                         "ce_loss",
                         "best_val_loss",
                         "val_loss",
+                        "mean_reward",
+                        "pass_rate",
                         "expected_loops",
                         "phase",
                         "epoch",
@@ -693,12 +669,10 @@ class ModelManager:
                             "step": int(step) if step is not None else 0,
                             "is_final": is_final,
                             "is_latest": is_latest,
-                            "is_internal": is_internal,
+                            "is_internal": False,
                             "timestamp": ts_iso,
                             "mtime": mtime,
                             "size_mb": _dir_size_mb(entry),
-                            "has_lora": has_lora,
-                            "base_ref": base_ref,
                             "path": resolved_str,
                             "metrics_summary": metrics_summary,
                         }
@@ -713,27 +687,24 @@ class ModelManager:
     @staticmethod
     def _extract_model_config(
         ckpt_dir: Path,
-        base_dir: Path,
         fallback: ModelConfig,
     ) -> Tuple[ModelConfig, Optional[str]]:
         tokenizer_override: Optional[str] = None
-        for cand_dir in (ckpt_dir, base_dir):
-            ts = _read_json(cand_dir / "trainer_state.json")
-            if isinstance(ts, dict):
-                cfg_dict = ts.get("config")
-                if isinstance(cfg_dict, dict):
-                    data_dict = cfg_dict.get("data")
-                    if isinstance(data_dict, dict) and data_dict.get("tokenizer_dir"):
-                        tokenizer_override = str(data_dict["tokenizer_dir"])
-                    model_dict = cfg_dict.get("model")
-                    if isinstance(model_dict, dict):
-                        filtered = _filter_kwargs(ModelConfig, model_dict)
-                        return ModelConfig(**filtered), tokenizer_override
-        for cand_dir in (ckpt_dir, base_dir):
-            mc = _read_json(cand_dir / "model_config.json")
-            if isinstance(mc, dict):
-                filtered = _filter_kwargs(ModelConfig, mc)
-                return ModelConfig(**filtered), tokenizer_override
+        ts = _read_json(ckpt_dir / "trainer_state.json")
+        if isinstance(ts, dict):
+            cfg_dict = ts.get("config")
+            if isinstance(cfg_dict, dict):
+                data_dict = cfg_dict.get("data")
+                if isinstance(data_dict, dict) and data_dict.get("tokenizer_dir"):
+                    tokenizer_override = str(data_dict["tokenizer_dir"])
+                model_dict = cfg_dict.get("model")
+                if isinstance(model_dict, dict):
+                    filtered = _filter_kwargs(ModelConfig, model_dict)
+                    return ModelConfig(**filtered), tokenizer_override
+        mc = _read_json(ckpt_dir / "model_config.json")
+        if isinstance(mc, dict):
+            filtered = _filter_kwargs(ModelConfig, mc)
+            return ModelConfig(**filtered), tokenizer_override
         return fallback, tokenizer_override
 
     @staticmethod
@@ -748,163 +719,17 @@ class ModelManager:
             for k, v in payload.items():
                 if not isinstance(v, torch.Tensor):
                     continue
-                candidates = (k, f"base_model.model.{k}", k.removeprefix("base_model.model."))
-                for cand in candidates:
-                    if cand in buffers:
-                        buffers[cand].data.copy_(v.to(dtype=buffers[cand].dtype, device=buffers[cand].device))
-                        break
+                if k in buffers:
+                    buffers[k].data.copy_(v.to(dtype=buffers[k].dtype, device=buffers[k].device))
         elif isinstance(payload, (list, tuple)):
             bias_keys = [name for name in buffers if name.endswith("load_bias")]
             for key, tensor in zip(bias_keys, payload):
                 if isinstance(tensor, torch.Tensor):
                     buffers[key].data.copy_(tensor.to(dtype=buffers[key].dtype, device=buffers[key].device))
 
-    @staticmethod
-    def _apply_loop_controls(model: torch.nn.Module, controls_path: Path) -> None:
-        if not controls_path.is_file():
-            return
-        from safetensors.torch import load_file as safetensors_load_file
-
-        state = safetensors_load_file(str(controls_path), device="cpu")
-        params = dict(model.named_parameters())
-        buffers = dict(model.named_buffers())
-        base = _unwrap_model(model)
-        for k, v in state.items():
-            if k == "special_tok_embeddings":
-                if hasattr(base, "tok_embeddings"):
-                    emb_w = base.tok_embeddings.weight
-                    n_rows = min(int(v.shape[0]), int(emb_w.shape[0]))
-                    emb_w.data[:n_rows].copy_(v[:n_rows].to(dtype=emb_w.dtype, device=emb_w.device))
-                    if getattr(base.config, "tie_word_embeddings", False) and hasattr(base, "tie_weights"):
-                        base.tie_weights()
-                continue
-            candidates = (k, f"base_model.model.{k}", k.removeprefix("base_model.model."))
-            applied = False
-            for cand in candidates:
-                if cand in params:
-                    params[cand].data.copy_(v.to(dtype=params[cand].dtype, device=params[cand].device))
-                    applied = True
-                    break
-                if cand in buffers:
-                    buffers[cand].data.copy_(v.to(dtype=buffers[cand].dtype, device=buffers[cand].device))
-                    applied = True
-                    break
-            if not applied:
-                # Try suffix match if PEFT wrapped module names differ slightly
-                for p_name, p_tensor in params.items():
-                    if p_name.endswith(f".{k}") or k.endswith(f".{p_name}"):
-                        p_tensor.data.copy_(v.to(dtype=p_tensor.dtype, device=p_tensor.device))
-                        break
-
-    @staticmethod
-    def _plan_fast_lora_merge(
-        model: torch.nn.Module,
-        model_cfg: ModelConfig,
-        adapter_dir: Path,
-    ) -> Optional[Tuple[Dict[str, Tuple[str, str]], float]]:
-        """
-        Validate strict guardrails for merging a standard LoRA adapter directly into base
-        weights per-tensor during streaming load (skipping `PeftModel` & `import peft`).
-        Returns `(weight_key -> (lora_A_key, lora_B_key), scale)` or `None` to fall back.
-        """
-        import torch
-        from safetensors import safe_open
-
-        cfg_path = adapter_dir / "adapter_config.json"
-        weights_path = adapter_dir / "adapter_model.safetensors"
-        if not cfg_path.is_file() or not weights_path.is_file():
-            return None
-
-        cfg = _read_json(cfg_path)
-        if not isinstance(cfg, dict):
-            return None
-        if cfg.get("peft_type") != "LORA":
-            return None
-        if (
-            bool(cfg.get("use_dora", False))
-            or bool(cfg.get("use_rslora", False))
-            or bool(cfg.get("fan_in_fan_out", False))
-            or bool(cfg.get("lora_bias", False))
-            or bool(cfg.get("use_qalora", False))
-        ):
-            return None
-        if cfg.get("bias", "none") != "none":
-            return None
-        if (
-            cfg.get("modules_to_save")
-            or cfg.get("rank_pattern")
-            or cfg.get("alpha_pattern")
-            or cfg.get("target_parameters")
-            or cfg.get("trainable_token_indices")
-        ):
-            return None
-
-        r = cfg.get("r")
-        alpha = cfg.get("lora_alpha")
-        if (
-            not isinstance(r, (int, float))
-            or isinstance(r, bool)
-            or r <= 0
-            or not isinstance(alpha, (int, float))
-            or isinstance(alpha, bool)
-        ):
-            return None
-        r_int = int(r)
-        if float(r) != float(r_int):
-            return None
-        scale = float(alpha) / float(r_int)
-
-        modules = dict(model.named_modules())
-        tok_emb_weight = getattr(getattr(model, "tok_embeddings", None), "weight", None)
-        tied = bool(getattr(model_cfg, "tie_word_embeddings", False))
-
-        by_module: Dict[str, Dict[str, str]] = {}
-        try:
-            with safe_open(str(weights_path), framework="pt", device="cpu") as f_adp:
-                for key in f_adp.keys():
-                    if key.endswith(".lora_A.weight"):
-                        kind = "A"
-                        raw_prefix = key[: -len(".lora_A.weight")]
-                    elif key.endswith(".lora_B.weight"):
-                        kind = "B"
-                        raw_prefix = key[: -len(".lora_B.weight")]
-                    else:
-                        return None
-
-                    mod_name = raw_prefix.removeprefix("base_model.model.")
-                    mod = modules.get(mod_name)
-                    if not isinstance(mod, torch.nn.Linear):
-                        return None
-                    if tok_emb_weight is not None and mod.weight is tok_emb_weight:
-                        return None
-                    if tied and mod_name == "lm_head":
-                        return None
-
-                    shape = tuple(f_adp.get_slice(key).get_shape())
-                    expected_shape = (
-                        (r_int, mod.in_features) if kind == "A" else (mod.out_features, r_int)
-                    )
-                    if shape != expected_shape:
-                        return None
-
-                    entry = by_module.setdefault(mod_name, {})
-                    if kind in entry:
-                        return None
-                    entry[kind] = key
-        except Exception:
-            return None
-
-        lora_pairs: Dict[str, Tuple[str, str]] = {}
-        for mod_name, pair in by_module.items():
-            if "A" not in pair or "B" not in pair:
-                return None
-            lora_pairs[f"{mod_name}.weight"] = (pair["A"], pair["B"])
-        return lora_pairs, scale
-
     def load_model(
         self,
         checkpoint_path: str | Path,
-        lora_path: Optional[str | Path] = None,
         device: Optional[str] = None,
         tokenizer_dir: Optional[str | Path] = None,
     ) -> Dict[str, Any]:
@@ -913,53 +738,9 @@ class ModelManager:
             if not ckpt.exists():
                 raise FileNotFoundError(f"Checkpoint path not found: {ckpt}")
 
-            # Resolve base_dir, adapter_dir, and loop_controls_path
-            base_dir: Optional[Path] = None
-            adapter_dir: Optional[Path] = None
-            loop_controls_path: Optional[Path] = None
-
-            is_adapter_ckpt = (ckpt / "adapter").is_dir() or (ckpt / "adapter_config.json").is_file()
-            if is_adapter_ckpt and not (ckpt / "model.safetensors").is_file():
-                adapter_dir = (ckpt / "adapter") if (ckpt / "adapter").is_dir() else ckpt
-                lc = ckpt / "loop_controls.safetensors"
-                if lc.is_file():
-                    loop_controls_path = lc
-                base_ref_data = _read_json(ckpt / "base_ref.json")
-                if not isinstance(base_ref_data, dict):
-                    raise ValueError(
-                        f"Adapter checkpoint {ckpt} is missing base_ref.json to locate base weights."
-                    )
-                raw_ref = None
-                for key in ("base_checkpoint", "base_path", "path", "stage1_checkpoint"):
-                    if base_ref_data.get(key):
-                        raw_ref = base_ref_data[key]
-                        break
-                if not raw_ref:
-                    raise ValueError(f"base_ref.json in {ckpt} has no base checkpoint path.")
-                base_dir = _resolve_existing_path(
-                    raw_ref,
-                    ckpt,
-                    rel_path=base_ref_data.get("rel_base_checkpoint"),
-                )
-                if not base_dir.exists():
-                    raise FileNotFoundError(f"Referenced base checkpoint not found: {base_dir}")
-            else:
-                base_dir = ckpt
-
-            lora_root: Path = ckpt
-            if lora_path is not None:
-                lp = Path(lora_path)
-                if not lp.exists():
-                    raise FileNotFoundError(f"LoRA path not found: {lp}")
-                lora_root = lp
-                adapter_dir = (lp / "adapter") if (lp / "adapter").is_dir() else lp
-                lc = lp / "loop_controls.safetensors"
-                if lc.is_file():
-                    loop_controls_path = lc
-
-            base_weights_file = base_dir / "model.safetensors"
-            if not base_weights_file.is_file():
-                raise FileNotFoundError(f"Base model.safetensors not found in: {base_dir}")
+            weights_file = ckpt / "model.safetensors"
+            if not weights_file.is_file():
+                raise FileNotFoundError(f"model.safetensors not found in: {ckpt}")
 
             # Unload previous model cleanly before allocating the new one
             if self.model is not None:
@@ -984,9 +765,7 @@ class ModelManager:
             else:
                 target_dtype = torch.float32
 
-            model_cfg, tok_from_ckpt = self._extract_model_config(
-                ckpt, base_dir, self.config.model
-            )
+            model_cfg, tok_from_ckpt = self._extract_model_config(ckpt, self.config.model)
             preset_bundle = match_model_inference_presets(
                 model_cfg, load_inference_presets_file(self._presets_path)
             )
@@ -1003,17 +782,13 @@ class ModelManager:
                     model_cfg.yarn_factor = yarn_factor
                     model_cfg.yarn_original_max_position_embeddings = native_ctx
 
-            # Construct on meta device (avoids multi-second CPU random init & 10.5 GB V2 FP32 spike),
+            # Construct on meta device (avoids multi-second CPU random init & FP32 RAM spike),
             # cast parameters to target_dtype while preserving FP32 load_bias / mgah_* buffers,
             # then materialize directly onto target_device via to_empty().
             with torch.device("meta"):
                 model: torch.nn.Module = MyLLMLoopMoE(model_cfg)
             model.to(dtype=target_dtype)
             _ensure_fp32_moe_biases(model)
-
-            lora_plan: Optional[Tuple[Dict[str, Tuple[str, str]], float]] = None
-            if adapter_dir is not None:
-                lora_plan = self._plan_fast_lora_merge(model, model_cfg, adapter_dir)
 
             model = model.to_empty(device=target_device)
             tied = bool(getattr(model_cfg, "tie_word_embeddings", False))
@@ -1042,7 +817,7 @@ class ModelManager:
                     ):
                         buf.zero_()
 
-            with safe_open(str(base_weights_file), framework="pt", device="cpu") as f_meta:
+            with safe_open(str(weights_file), framework="pt", device="cpu") as f_meta:
                 file_keys = list(f_meta.keys())
                 file_key_set = set(file_keys)
                 saved_dtype_str: Optional[str] = None
@@ -1086,98 +861,34 @@ class ModelManager:
                 )
 
             # Stream directly onto target_device when saved_dtype == target_dtype;
-            # stream per-tensor via CPU when converting F32 -> BF16 to prevent VRAM spikes on V2.
+            # stream per-tensor via CPU when converting F32 -> BF16 to prevent VRAM spikes.
             stream_dev = (
                 str(target_device)
                 if (target_device.type == "cuda" and saved_dtype == target_dtype)
                 else "cpu"
             )
-            used_peft_fallback = adapter_dir is not None and lora_plan is None
-            lora_pairs = lora_plan[0] if lora_plan is not None else None
-            lora_scale = lora_plan[1] if lora_plan is not None else 0.0
-            lora_plan = None
-            adapter_weights_file = (
-                (adapter_dir / "adapter_model.safetensors") if adapter_dir is not None else None
-            )
-
             with torch.no_grad():
                 dst = None
                 w_base = None
-                a_t = None
-                b_t = None
-                merged = None
-                if lora_pairs is not None and adapter_weights_file is not None:
-                    with safe_open(str(base_weights_file), framework="pt", device=stream_dev) as f_base, \
-                         safe_open(str(adapter_weights_file), framework="pt", device=stream_dev) as f_adapter:
-                        for key in file_keys:
-                            dst = target_tensors[key]
-                            w_base = f_base.get_tensor(key)
-                            if w_base.shape != dst.shape:
-                                raise RuntimeError(
-                                    f"Shape mismatch for {key}: checkpoint {tuple(w_base.shape)} vs model {tuple(dst.shape)}"
-                                )
-                            if key in lora_pairs:
-                                key_a, key_b = lora_pairs[key]
-                                a_t = f_adapter.get_tensor(key_a)
-                                b_t = f_adapter.get_tensor(key_b)
-                                merged = w_base.float() + (b_t.float() @ a_t.float()) * lora_scale
-                                dst.copy_(merged.to(dtype=dst.dtype))
-                            else:
-                                if w_base.dtype != dst.dtype:
-                                    w_base = w_base.to(dtype=dst.dtype)
-                                dst.copy_(w_base)
-                else:
-                    with safe_open(str(base_weights_file), framework="pt", device=stream_dev) as f_base:
-                        for key in file_keys:
-                            dst = target_tensors[key]
-                            w_base = f_base.get_tensor(key)
-                            if w_base.shape != dst.shape:
-                                raise RuntimeError(
-                                    f"Shape mismatch for {key}: checkpoint {tuple(w_base.shape)} vs model {tuple(dst.shape)}"
-                                )
-                            if w_base.dtype != dst.dtype:
-                                w_base = w_base.to(dtype=dst.dtype)
-                            dst.copy_(w_base)
-                del dst, w_base, a_t, b_t, merged
+                with safe_open(str(weights_file), framework="pt", device=stream_dev) as f_base:
+                    for key in file_keys:
+                        dst = target_tensors[key]
+                        w_base = f_base.get_tensor(key)
+                        if w_base.shape != dst.shape:
+                            raise RuntimeError(
+                                f"Shape mismatch for {key}: checkpoint {tuple(w_base.shape)} vs model {tuple(dst.shape)}"
+                            )
+                        if w_base.dtype != dst.dtype:
+                            w_base = w_base.to(dtype=dst.dtype)
+                        dst.copy_(w_base)
+                del dst, w_base
 
             if tied and hasattr(model, "tie_weights"):
                 model.tie_weights()
-            del target_tensors, lora_pairs
+            del target_tensors
 
             _ensure_fp32_moe_biases(model)
-            self._apply_moe_biases(model, base_dir / "moe_biases.pt")
-
-            if adapter_dir is not None:
-                if used_peft_fallback:
-                    from peft import PeftModel
-
-                    # Preserve exact FP32 mgah_* & load_bias tensors across PeftModel.to(target_dtype)
-                    fp32_buf_snapshot = {
-                        bname: bval.detach().float().clone()
-                        for bname, bval in model.named_buffers()
-                        if bname.endswith("load_bias")
-                        or bname.startswith(("mgah_", "_mgah_"))
-                    }
-                    model = PeftModel.from_pretrained(model, str(adapter_dir))
-                    model = model.to(device=target_device, dtype=target_dtype)
-                    if hasattr(model, "merge_and_unload"):
-                        model = model.merge_and_unload()
-                    if tied and hasattr(model, "tie_weights"):
-                        model.tie_weights()
-                    _ensure_fp32_moe_biases(model)
-                    cur_bufs = dict(model.named_buffers())
-                    for bname, snap in fp32_buf_snapshot.items():
-                        if bname in cur_bufs:
-                            cur_bufs[bname].data.copy_(
-                                snap.to(device=cur_bufs[bname].device, dtype=torch.float32)
-                            )
-                    del cur_bufs, fp32_buf_snapshot
-                if loop_controls_path is not None:
-                    self._apply_loop_controls(model, loop_controls_path)
-                biases_in_lora = lora_root / "moe_biases.pt"
-                if biases_in_lora.is_file():
-                    self._apply_moe_biases(model, biases_in_lora)
-
+            self._apply_moe_biases(model, ckpt / "moe_biases.pt")
             _ensure_fp32_moe_biases(model)
             model.eval()
             if hasattr(model, "prepare_for_inference"):
@@ -1193,7 +904,6 @@ class ModelManager:
                 tok_path_candidates.append(Path(tok_from_ckpt))
             tok_path_candidates.append(Path(self.config.data.tokenizer_dir))
             tok_path_candidates.append(ckpt / "tokenizer")
-            tok_path_candidates.append(base_dir / "tokenizer")
 
             resolved_tok_path: Optional[Path] = None
             for cand in tok_path_candidates:
@@ -1232,9 +942,6 @@ class ModelManager:
                     "loaded": True,
                     "model_name": model_cfg.model_name,
                     "checkpoint_path": str(ckpt.resolve()),
-                    "base_path": str(base_dir.resolve()),
-                    "lora_path": str(adapter_dir.resolve()) if adapter_dir is not None else None,
-                    "has_lora": adapter_dir is not None,
                     "device": str(target_device),
                     "dtype": str(target_dtype).replace("torch.", ""),
                     "stage": stage_label,
@@ -1328,8 +1035,6 @@ class ModelManager:
                 return {
                     "loaded": False,
                     "checkpoint_path": None,
-                    "lora_path": None,
-                    "has_lora": False,
                     "device": None,
                     "dtype": None,
                     "vram": self.get_vram_stats(),
@@ -1640,7 +1345,7 @@ class ModelManager:
             elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
 
             n_gen = len(token_ids)
-            n_loops = int(self._loaded_info.get("n_loops", 4)) if self._loaded_info else 4
+            n_loops = int(self._loaded_info.get("n_loops", 3)) if self._loaded_info else 3
             avg_exit = float(sum(exit_steps) / n_gen) if n_gen > 0 else 0.0
             exit_dist = [
                 round(float(sum(1 for s in exit_steps if s == k) / n_gen), 4) if n_gen > 0 else 0.0
@@ -1786,7 +1491,7 @@ class ModelManager:
                 torch.cuda.synchronize()
             elapsed_ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
             n_gen = len(token_ids)
-            n_loops = int(self._loaded_info.get("n_loops", 4)) if self._loaded_info else 4
+            n_loops = int(self._loaded_info.get("n_loops", 3)) if self._loaded_info else 3
             avg_exit = float(sum(exit_steps) / n_gen) if n_gen > 0 else 0.0
             exit_dist = [
                 round(float(sum(1 for s in exit_steps if s == k) / n_gen), 4) if n_gen > 0 else 0.0

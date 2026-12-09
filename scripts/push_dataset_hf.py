@@ -1,4 +1,4 @@
-"""Dedicated local-to-HuggingFace Xet dataset uploader & verifier for LoopMind v2.
+"""Dedicated local-to-HuggingFace Xet dataset uploader & verifier for LoopMind-1.3B (49,152 vocab).
 
 Designed around sustained home HF Xet bandwidth (~3.0 MB/s = ~10.8 GB/hr) and compact
 `runs_u32` buckets (~4.08 GB per 2B-token bucket = ~22 min upload).
@@ -8,13 +8,13 @@ Never hardcodes HF_TOKEN: reads `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, or cached
 
 Usage examples (PowerShell 5.1):
   # Verify local bucket SHA-256 & generate dataset_manifest.json offline
-  python scripts/push_v2_dataset_hf.py --data-root data_v2 --push-tokenizer --buckets 0-4 --dry-run
+  python scripts/push_dataset_hf.py --data-root data --push-tokenizer --buckets 0-4 --dry-run
 
   # Push tokenizer + Stage 1A buckets 0..4 to HF dataset repo
-  python scripts/push_v2_dataset_hf.py --data-root data_v2 --push-tokenizer --buckets 0-4
+  python scripts/push_dataset_hf.py --data-root data --push-tokenizer --buckets 0-4
 
   # Verify remote repo files match local dataset_manifest.json
-  python scripts/push_v2_dataset_hf.py --data-root data_v2 --verify-remote
+  python scripts/push_dataset_hf.py --data-root data --verify-remote
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 DEFAULT_DATASET_REPO = "applewen/loopmind-2.6B-v2-dataset"
-V2_NO_README_REPO_ID = "applewen/loopmind-2.6B-v2-dataset"
+NO_README_REPO_ID = "applewen/loopmind-2.6B-v2-dataset"
 ESTIMATED_UPLOAD_MB_PER_SEC = 3.0  # ~10.8 GB/hr sustained home Xet bandwidth
 
 
@@ -76,7 +76,7 @@ def _scan_dir_for_readme(folder: Path, prefix: str = "") -> List[str]:
 
 
 def verify_no_remote_readme(api: Any, repo_id: str) -> List[str]:
-    """Verify via HfApi.list_repo_files() that zero `readme*` files exist in the remote V2 dataset repo."""
+    """Verify via HfApi.list_repo_files() that zero `readme*` files exist in the remote dataset repo."""
     repo_files = list(api.list_repo_files(repo_id=repo_id, repo_type="dataset"))
     offending = sorted(f for f in repo_files if _is_readme_path(f))
     if offending:
@@ -360,7 +360,7 @@ def verify_remote_manifest(manifest_path: Path, repo_id: str, token: Optional[st
         if item_path is not None and item_size is not None:
             remote_sizes[item_path] = int(item_size)
 
-    if repo_id.lower().endswith("loopmind-2.6b-v2-dataset") or repo_id == V2_NO_README_REPO_ID:
+    if repo_id.lower().endswith("loopmind-2.6b-v2-dataset") or repo_id == NO_README_REPO_ID:
         offending_remote = sorted(p for p in remote_sizes if _is_readme_path(p))
         if offending_remote:
             raise RuntimeError(
@@ -395,7 +395,7 @@ def verify_remote_manifest(manifest_path: Path, repo_id: str, token: Optional[st
 
 
 def run_push_pipeline(
-    data_root: str | Path = "data_v2",
+    data_root: str | Path = "data",
     repo_id: Optional[str] = None,
     push_tokenizer: bool = False,
     buckets: Optional[Sequence[int] | str] = None,
@@ -547,7 +547,7 @@ def run_push_pipeline(
             repo_type="dataset",
             folder_path=str(root / "tokenizer"),
             path_in_repo="tokenizer",
-            commit_message="Upload LoopMind v2 49,152 tokenizer",
+            commit_message="Upload LoopMind-1.3B 49,152 tokenizer",
         )
 
     stage_root = root / "_upload_stage"
@@ -581,7 +581,7 @@ def run_push_pipeline(
                 repo_type="dataset",
                 folder_path=str(upload_src),
                 path_in_repo=f"buckets/{bdir.name}",
-                commit_message=f"Upload v2 pretrain {bdir.name} ({binfo['doc_ids_format']})",
+                commit_message=f"Upload LoopMind-1.3B pretrain {bdir.name} ({binfo['doc_ids_format']})",
             )
     finally:
         if stage_root.exists():
@@ -618,8 +618,8 @@ def run_push_pipeline(
         commit_message="Update dataset_manifest.json",
     )
 
-    # Hard post-upload verification on V2 repo: zero readme* files allowed
-    if target_repo.lower().endswith("loopmind-2.6b-v2-dataset") or target_repo == V2_NO_README_REPO_ID:
+    # Hard post-upload verification: zero readme* files allowed
+    if target_repo.lower().endswith("loopmind-2.6b-v2-dataset") or target_repo == NO_README_REPO_ID:
         verify_no_remote_readme(api, target_repo)
 
     elapsed = time.perf_counter() - t0
@@ -638,8 +638,8 @@ def run_push_pipeline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Push & verify LoopMind v2 datasets on HuggingFace Xet")
-    parser.add_argument("--data-root", type=str, default="data_v2", help="Local v2 dataset root directory")
+    parser = argparse.ArgumentParser(description="Push & verify LoopMind-1.3B datasets on HuggingFace Xet")
+    parser.add_argument("--data-root", type=str, default="data", help="Local dataset root directory")
     parser.add_argument(
         "--repo-id",
         type=str,

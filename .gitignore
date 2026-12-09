@@ -9,9 +9,7 @@ dist/
 /checkpoints_*/
 /data/*
 !/data/DATASET_MAP.json
-/data_v2/
 /logs/
-/logs_v2/
 *.part
 *.done
 *.tmp

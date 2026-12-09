@@ -18,7 +18,7 @@ if str(_SRC_DIR) not in sys.path:
 
 from myllm.config import load_config
 
-# Curated benchmark presets for LoopMind-325M (Chinese-dominant bilingual)
+# Curated benchmark presets for LoopMind-1.3B (Chinese-dominant bilingual)
 EVAL_PRESETS: Dict[str, List[str]] = {
     "quick": ["ceval", "cmmlu", "arc", "gsm8k"],
     "zh": ["ceval", "cmmlu", "cluewsc"],
@@ -119,7 +119,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="checkpoints_4k/stage3/final",
+        default="checkpoints/stage4/final",
         help="Checkpoint directory to auto-load when starting a local server (ignored if --api-url is set)",
     )
     parser.add_argument(
@@ -212,7 +212,7 @@ def main() -> None:
     if not cfg_path.exists() and (_REPO_ROOT / args.config).exists():
         cfg_path = _REPO_ROOT / args.config
     cfg = load_config(cfg_path) if cfg_path.exists() else None
-    model_name = cfg.model.model_name if cfg is not None else "LoopMind-325M"
+    model_name = cfg.model.model_name if cfg is not None else "LoopMind-1.3B"
 
     datasets = list(args.datasets) if args.datasets else list(EVAL_PRESETS[args.preset])
     work_dir = Path(args.work_dir)

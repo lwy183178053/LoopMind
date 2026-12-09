@@ -40,7 +40,7 @@ class RotaryEmbedding(nn.Module):
         max_position_embeddings: int = 1024,
         base: float = 50000.0,
         yarn_factor: float = 1.0,
-        yarn_original_max_position_embeddings: int = 32768,
+        yarn_original_max_position_embeddings: int = 65536,
         yarn_beta_fast: float = 32.0,
         yarn_beta_slow: float = 1.0,
     ) -> None:

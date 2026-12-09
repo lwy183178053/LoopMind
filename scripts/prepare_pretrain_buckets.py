@@ -1,7 +1,7 @@
-"""Local & server-side tokenizer trainer & rolling bucket packer for LoopMind v2 (49,152 vocab).
+"""Local & server-side tokenizer trainer & rolling bucket packer for LoopMind-1.3B (49,152 vocab).
 
 Supports both:
-  - Local CPU preparation -> HuggingFace Xet push (`scripts/push_v2_dataset_hf.py`) -> Colab GPU training
+  - Local CPU preparation -> HuggingFace Xet push (`scripts/push_dataset_hf.py`) -> Colab GPU training
   - Direct server-side streaming preparation (`streaming` mode) or offline `--local-parquet-glob` prep
 
 Compact `runs_u32` doc-ID packing (default) reduces each 2B-token bucket from ~8.0 GB to ~4.08 GB
@@ -9,13 +9,13 @@ Compact `runs_u32` doc-ID packing (default) reduces each 2B-token bucket from ~8
 
 Usage examples:
   # 1. Train the 49,152 bilingual + code + math tokenizer (with 64 reserved special tokens)
-  python scripts/prepare_v2_rolling_data.py --train-tokenizer --out-root data_v2
+  python scripts/prepare_pretrain_buckets.py --train-tokenizer --out-root data
 
   # 2. Stream & pack Stage 1A buckets 0..4 (reusing open stream iterators across buckets)
-  python scripts/prepare_v2_rolling_data.py --buckets 0-4 --bucket-tokens 2000000000 --seq-len 4096 --out-root data_v2
+  python scripts/prepare_pretrain_buckets.py --buckets 0-4 --bucket-tokens 2000000000 --seq-len 4096 --out-root data
 
   # 3. Pack from local parquet shards offline
-  python scripts/prepare_v2_rolling_data.py --buckets 0 --source-mode local --local-parquet-glob "raw_parquets/*.parquet" --out-root data_v2
+  python scripts/prepare_pretrain_buckets.py --buckets 0 --source-mode local --local-parquet-glob "raw_parquets/*.parquet" --out-root data
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ class SourceSpec:
     data_files: Optional[str] = None
 
 
-# Live-verified 100% ungated streaming sources aligned with doc/V2_LOCAL_PREP_WORKFLOW.md
+# Live-verified 100% ungated streaming sources aligned with doc/TRAINING_AND_DATA_WORKFLOW.md
 # (~52% ZH / 26% EN / 12% Code / 10% Math; tested directly on headless Colab VM)
 DEFAULT_SOURCES: List[SourceSpec] = [
     SourceSpec(
@@ -754,10 +754,10 @@ def pack_rolling_bucket(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="LoopMind v2 local/server tokenizer & rolling bucket packer")
-    parser.add_argument("--out-root", type=str, default="data_v2", help="Output root directory")
+    parser = argparse.ArgumentParser(description="LoopMind-1.3B local/server 49,152 tokenizer & rolling bucket packer")
+    parser.add_argument("--out-root", type=str, default="data", help="Output root directory")
     parser.add_argument("--vocab-size", type=int, default=49152, help="Target BPE vocabulary size")
-    parser.add_argument("--train-tokenizer", action="store_true", help="Train 49,152 v2 tokenizer")
+    parser.add_argument("--train-tokenizer", action="store_true", help="Train 49,152 BPE tokenizer")
     parser.add_argument("--tokenizer-docs", type=int, default=120000, help="Docs sampled for BPE training")
     parser.add_argument("--bucket-idx", type=int, default=None, help="Single rolling bucket index (0, 1, 2, ...)")
     parser.add_argument("--buckets", type=str, default=None, help="Bucket list/range, e.g. '0' or '0-4' or '0,2,4'")

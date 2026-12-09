@@ -1,7 +1,7 @@
 """Build Search-Agent ("不知道就调 web_search 查证、绝不瞎编") SFT & Anti-Hallucination DPO datasets.
 
-Generates tokenizer-agnostic raw JSONLs under `data/search_agent/raw/` (reusable by BOTH V1 32K
-and V2 49K!) plus an optional V1 32K-tokenized split under `data/search_agent/tokenized_32k/`.
+Generates tokenizer-agnostic raw JSONLs under `data/search_agent/raw/` (consumed by
+`scripts/prepare_posttrain.py` for LoopMind-1.3B 49,152-vocab post-training).
 
 Four calibrated regimes:
   1. Chinese & English Single-Hop Search-and-Cite (`cmrc2018` + `hotpot_qa` -> `<think>` -> `<tool_call>` -> `<tool_response>` -> cited answer)

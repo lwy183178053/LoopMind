@@ -17,56 +17,45 @@ from .common import (
 )
 from .controller import TrainingController
 from .dpo import DPOTrainer
-from .lora_utils import (
-    apply_lora_to_model,
-    ensure_fp32_moe_biases,
-    get_loop_control_state_dict,
-    get_moe_bias_state_dict,
-    load_base_safetensors,
-    load_loop_controls,
-    load_moe_bias_state_dict,
-    merge_sft_into_base,
-    save_loop_controls,
-    unfreeze_loop_controls,
-    unfreeze_special_token_embeddings,
-    unwrap_model,
-)
+from .grpo import GRPOTrainer
 from .optim import MuonAdamW, is_muon_parameter, partition_parameters, zeropower_via_newtonschulz5
 from .pretrain import PretrainTrainer
 from .scheduler import WSDScheduler
-from .sft import SFTTrainer
+from .sft import SFTTrainer, build_full_param_groups
+from .weights import (
+    ensure_fp32_moe_biases,
+    get_moe_bias_state_dict,
+    load_base_safetensors,
+    load_moe_bias_state_dict,
+    unwrap_model,
+)
 
 __all__ = [
     "CheckpointManager",
     "CursorDataLoader",
     "DPOTrainer",
+    "GRPOTrainer",
     "MuonAdamW",
     "PretrainTrainer",
     "SFTTrainer",
     "TrainingController",
     "WSDScheduler",
     "append_jsonl",
-    "apply_lora_to_model",
+    "build_full_param_groups",
     "capture_rng_state",
     "configure_cuda_backend",
     "ensure_fp32_moe_biases",
-    "get_loop_control_state_dict",
     "get_moe_bias_state_dict",
     "get_vram_gb",
     "is_muon_parameter",
     "load_base_safetensors",
-    "load_loop_controls",
     "load_moe_bias_state_dict",
     "maybe_compile_model",
-    "merge_sft_into_base",
     "partition_parameters",
     "register_cli_signals",
     "resolve_device_and_dtype",
     "restore_rng_state",
-    "save_loop_controls",
     "seed_everything",
-    "unfreeze_loop_controls",
-    "unfreeze_special_token_embeddings",
     "unwrap_model",
     "zeropower_via_newtonschulz5",
 ]

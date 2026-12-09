@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import save_file, save_model
 
 from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig
@@ -20,7 +19,7 @@ from myllm.model.layers import RotaryEmbedding
 from myllm.serve.model_manager import ModelManager, _ensure_fp32_moe_biases
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-STAGE3_FINAL_DIR = PROJECT_ROOT / "checkpoints_4k" / "stage3" / "final"
+STAGE4_FINAL_DIR = PROJECT_ROOT / "checkpoints" / "stage4" / "final"
 
 
 def _make_model_cfg(
@@ -161,7 +160,7 @@ def _run_prefill_and_decode(
         ("v1_kernel4", dict(use_gated_attn=False, engram_conv_kernel=4, n_loops=4)),
         ("v1_kernel1", dict(use_gated_attn=False, engram_conv_kernel=1, n_loops=4)),
         (
-            "v2_gated_active_loops",
+            "gated_active_loops",
             dict(
                 use_gated_attn=True,
                 n_loops=4,
@@ -375,10 +374,9 @@ def test_meta_to_empty_reset_cache_and_non_persistent_buffers() -> None:
         assert float(buf.item()) == 0.0
 
 
-def _build_synthetic_lora_fixture(
+def _build_synthetic_full_ckpt_fixture(
     tmp_path: Path,
     *,
-    lora_kwargs: Optional[Dict[str, Any]] = None,
     tie_word_embeddings: bool = True,
     dedup_tied_key: Optional[str] = None,
     save_dtype: torch.dtype = torch.float32,
@@ -398,6 +396,7 @@ def _build_synthetic_lora_fixture(
             n_loops=3,
             d_ff_dense=128,
             n_shared_experts=1,
+            d_ff_shared_expert=64,
             n_routed_experts=4,
             top_k=2,
             d_ff_expert=64,
@@ -420,7 +419,7 @@ def _build_synthetic_lora_fixture(
     )
     corpus = [
         "Hello world! LoopMind fast loading parity test. 你好世界！",
-        "Testing LoRA merge and tied embeddings deduplication.",
+        "Testing full-parameter safetensors loading and tied embeddings deduplication.",
     ] * 15
     train_bilingual_tokenizer(corpus, vocab_size=512, min_frequency=1, save_dir=Path(cfg.data.tokenizer_dir))
 
@@ -453,39 +452,14 @@ def _build_synthetic_lora_fixture(
 
     s2_dir = Path(cfg.train.checkpoints_dir) / "stage2" / "final"
     s2_dir.mkdir(parents=True, exist_ok=True)
-    l_args = dict(
-        r=4,
-        lora_alpha=8,
-        lora_dropout=0.0,
-        target_modules=cfg.train.lora_target_modules,
-        exclude_modules=cfg.train.lora_exclude_modules,
-    )
-    if lora_kwargs:
-        l_args.update(lora_kwargs)
-    lora_cfg = LoraConfig(**l_args)
-
-    base_for_peft = copy.deepcopy(base_model)
-    peft_model = get_peft_model(base_for_peft, lora_cfg)
-    torch.manual_seed(302)
+    sft_model = copy.deepcopy(base_model)
     with torch.no_grad():
-        for name, param in peft_model.named_parameters():
-            if "lora_" in name or "bias" in name:
-                param.normal_(0.0, 0.08)
-    peft_model.save_pretrained(str(s2_dir / "adapter"))
-
-    loop_controls: Dict[str, torch.Tensor] = {}
-    for name, param in peft_model.named_parameters():
-        if "exit_gate" in name or "depth_queries" in name:
-            loop_controls[name] = param.detach().cpu().contiguous()
-    for name, buf in peft_model.named_buffers():
-        if name.endswith("load_bias"):
-            loop_controls[name] = torch.full_like(buf, 0.625).cpu()
-    save_file(loop_controls, str(s2_dir / "loop_controls.safetensors"))
+        sft_model.core.layers[0].moe.load_bias.fill_(0.625)
+    save_model(sft_model, str(s2_dir / "model.safetensors"))
     torch.save(
-        {"core.layers.0.moe.load_bias": torch.full_like(base_model.core.layers[0].moe.load_bias, 0.625).cpu()},
+        {"core.layers.0.moe.load_bias": sft_model.core.layers[0].moe.load_bias.clone()},
         str(s2_dir / "moe_biases.pt"),
     )
-    (s2_dir / "base_ref.json").write_text(json.dumps({"base_checkpoint": str(s1_dir)}), encoding="utf-8")
     (s2_dir / "trainer_state.json").write_text(
         json.dumps({"stage": "stage2", "global_step": 20, "config": cfg.to_dict()}),
         encoding="utf-8",
@@ -496,12 +470,11 @@ def _build_synthetic_lora_fixture(
 
 @pytest.mark.parametrize("dedup_key", ["tok_embeddings.weight", "lm_head.weight"])
 def test_tie_word_embeddings_dedup_safetensors_strict_load(tmp_path: Path, dedup_key: str) -> None:
-    fx = _build_synthetic_lora_fixture(tmp_path, tie_word_embeddings=True, dedup_tied_key=dedup_key)
+    fx = _build_synthetic_full_ckpt_fixture(tmp_path, tie_word_embeddings=True, dedup_tied_key=dedup_key)
     mm = ModelManager(fx["cfg"])
     info = mm.load_model(fx["s1_dir"], device="cpu")
     try:
         assert info["loaded"] is True
-        assert info["has_lora"] is False
         assert mm.model is not None
         assert mm.model.lm_head.weight is mm.model.tok_embeddings.weight
         out = mm.generate("Hello world", max_new_tokens=3, temperature=0.0)
@@ -510,17 +483,14 @@ def test_tie_word_embeddings_dedup_safetensors_strict_load(tmp_path: Path, dedup
         mm.unload_model()
 
 
-def test_fast_lora_merge_parity_and_guardrail_fallback(tmp_path: Path) -> None:
-    # 1. Standard LoRA fast merge (never invokes PeftModel.from_pretrained)
-    fx_std = _build_synthetic_lora_fixture(tmp_path / "std")
-    mm_fast = ModelManager(fx_std["cfg"])
-    with patch("peft.PeftModel.from_pretrained", side_effect=AssertionError("Fast merge should not call PeftModel!")):
-        info_fast = mm_fast.load_model(fx_std["s2_dir"], device="cpu")
-
+def test_full_parameter_checkpoint_load_and_fp32_buffer_preservation(tmp_path: Path) -> None:
+    fx = _build_synthetic_full_ckpt_fixture(tmp_path / "std")
+    mm = ModelManager(fx["cfg"])
+    info = mm.load_model(fx["s2_dir"], device="cpu")
     try:
-        assert info_fast["has_lora"] is True
-        assert mm_fast.model is not None
-        bufs = dict(mm_fast.model.named_buffers())
+        assert info["loaded"] is True
+        assert mm.model is not None
+        bufs = dict(mm.model.named_buffers())
         assert bufs["core.layers.0.moe.load_bias"].dtype == torch.float32
         torch.testing.assert_close(
             bufs["core.layers.0.moe.load_bias"],
@@ -528,121 +498,8 @@ def test_fast_lora_merge_parity_and_guardrail_fallback(tmp_path: Path) -> None:
         )
         for mgah_key in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
             assert bufs[mgah_key].dtype == torch.float32
-
-        # Reference via PeftModel.from_pretrained(...).merge_and_unload()
-        ref_base = MyLLMLoopMoE(fx_std["cfg"].model)
-        from safetensors.torch import load_file as st_load_file
-
-        ref_base.load_state_dict(st_load_file(str(fx_std["s1_dir"] / "model.safetensors")), strict=False)
-        ref_base.tie_weights()
-        ref_peft = PeftModel.from_pretrained(ref_base, str(fx_std["s2_dir"] / "adapter"))
-        ref_merged = ref_peft.merge_and_unload()
-        ref_merged.tie_weights()
-        ModelManager._apply_loop_controls(ref_merged, fx_std["s2_dir"] / "loop_controls.safetensors")
-        ModelManager._apply_moe_biases(ref_merged, fx_std["s2_dir"] / "moe_biases.pt")
-        _ensure_fp32_moe_biases(ref_merged)
-        ref_merged.eval()
-
-        inp = torch.randint(8, 256, (1, 8))
-        with torch.no_grad():
-            fast_out = mm_fast.model.forward_inference(inp, early_exit_threshold=0.65, use_cache=True)
-            ref_out = ref_merged.forward_inference(inp, early_exit_threshold=0.65, use_cache=True)
-        assert torch.equal(fast_out["exit_steps"], ref_out["exit_steps"])
-        torch.testing.assert_close(fast_out["logits"], ref_out["logits"], atol=1e-5, rtol=1e-4)
     finally:
-        mm_fast.unload_model()
-
-    # 1b. If CUDA is available, also verify BF16 fast merge parity (atol=1e-2) and FP32 buffers on GPU
-    if torch.cuda.is_available():
-        fx_bf = _build_synthetic_lora_fixture(tmp_path / "std_bf16", save_dtype=torch.bfloat16)
-        mm_bf = ModelManager(fx_bf["cfg"])
-        with patch("peft.PeftModel.from_pretrained", side_effect=AssertionError("Fast merge should not call PeftModel!")):
-            info_bf = mm_bf.load_model(fx_bf["s2_dir"], device="cuda")
-        try:
-            assert info_bf["has_lora"] is True
-            assert mm_bf.model is not None
-            bufs_bf = dict(mm_bf.model.named_buffers())
-            assert bufs_bf["core.layers.0.moe.load_bias"].dtype == torch.float32
-            assert bufs_bf["mgah_score_mean"].dtype == torch.float32
-
-            from safetensors.torch import load_file as st_load_file
-
-            ref_base_bf = MyLLMLoopMoE(fx_bf["cfg"].model).to(dtype=torch.bfloat16)
-            ref_base_bf.load_state_dict(
-                st_load_file(str(fx_bf["s1_dir"] / "model.safetensors")), strict=False
-            )
-            ref_base_bf.tie_weights()
-            ref_merged_bf = (
-                PeftModel.from_pretrained(ref_base_bf, str(fx_bf["s2_dir"] / "adapter"))
-                .to(device="cuda", dtype=torch.bfloat16)
-                .merge_and_unload()
-            )
-            ref_merged_bf.tie_weights()
-            ModelManager._apply_loop_controls(ref_merged_bf, fx_bf["s2_dir"] / "loop_controls.safetensors")
-            ModelManager._apply_moe_biases(ref_merged_bf, fx_bf["s2_dir"] / "moe_biases.pt")
-            _ensure_fp32_moe_biases(ref_merged_bf)
-            ref_merged_bf.eval()
-
-            inp_cuda = torch.randint(8, 256, (1, 8), device="cuda")
-            sd_fast_bf = mm_bf.model.state_dict()
-            sd_ref_bf = ref_merged_bf.state_dict()
-            for k in sd_ref_bf:
-                torch.testing.assert_close(
-                    sd_fast_bf[k].float(),
-                    sd_ref_bf[k].float(),
-                    atol=1e-2,
-                    rtol=1e-2,
-                )
-            with torch.no_grad():
-                bf_out = mm_bf.model.forward_inference(inp_cuda, early_exit_threshold=0.65, use_cache=True)
-                ref_bf_out = ref_merged_bf.forward_inference(inp_cuda, early_exit_threshold=0.65, use_cache=True)
-            assert torch.equal(bf_out["exit_steps"], ref_bf_out["exit_steps"])
-            torch.testing.assert_close(bf_out["logits"].float(), ref_bf_out["logits"].float(), atol=5e-2, rtol=5e-2)
-        finally:
-            mm_bf.unload_model()
-
-    # 2. Guardrail fallback: use_rslora=True and bias="lora_only"
-    for case_name, extra_lora in (
-        ("rslora", {"use_rslora": True}),
-        ("bias_lora", {"bias": "lora_only"}),
-    ):
-        fx_fb = _build_synthetic_lora_fixture(tmp_path / case_name, lora_kwargs=extra_lora)
-        mm_fb = ModelManager(fx_fb["cfg"])
-        info_fb = mm_fb.load_model(fx_fb["s2_dir"], device="cpu")
-        try:
-            assert info_fb["has_lora"] is True
-            assert mm_fb.model is not None
-            assert ModelManager._plan_fast_lora_merge(
-                mm_fb.model, fx_fb["cfg"].model, fx_fb["s2_dir"] / "adapter"
-            ) is None
-            bufs_fb = dict(mm_fb.model.named_buffers())
-            assert bufs_fb["core.layers.0.moe.load_bias"].dtype == torch.float32
-            assert bufs_fb["mgah_score_mean"].dtype == torch.float32
-
-            from safetensors.torch import load_file as st_load_file
-
-            ref_base_fb = MyLLMLoopMoE(fx_fb["cfg"].model)
-            ref_base_fb.load_state_dict(
-                st_load_file(str(fx_fb["s1_dir"] / "model.safetensors")), strict=False
-            )
-            ref_base_fb.tie_weights()
-            ref_merged_fb = PeftModel.from_pretrained(
-                ref_base_fb, str(fx_fb["s2_dir"] / "adapter")
-            ).merge_and_unload()
-            ref_merged_fb.tie_weights()
-            ModelManager._apply_loop_controls(ref_merged_fb, fx_fb["s2_dir"] / "loop_controls.safetensors")
-            ModelManager._apply_moe_biases(ref_merged_fb, fx_fb["s2_dir"] / "moe_biases.pt")
-            _ensure_fp32_moe_biases(ref_merged_fb)
-            ref_merged_fb.eval()
-
-            inp_fb = torch.randint(8, 256, (1, 6))
-            with torch.no_grad():
-                fb_out = mm_fb.model.forward_inference(inp_fb, early_exit_threshold=0.65, use_cache=True)
-                ref_fb_out = ref_merged_fb.forward_inference(inp_fb, early_exit_threshold=0.65, use_cache=True)
-            assert torch.equal(fb_out["exit_steps"], ref_fb_out["exit_steps"])
-            torch.testing.assert_close(fb_out["logits"], ref_fb_out["logits"], atol=1e-5, rtol=1e-4)
-        finally:
-            mm_fb.unload_model()
+        mm.unload_model()
 
 
 def test_stream_generate_vs_generate_utf8_and_stop_sequence_parity(tmp_path: Path) -> None:
@@ -881,19 +738,18 @@ def test_cuda_graph_dynamic_thresholds_bucket_growth_and_eager_fallback() -> Non
 
 
 @pytest.mark.skipif(
-    (not torch.cuda.is_available()) or (not STAGE3_FINAL_DIR.is_dir()),
-    reason="CUDA and checkpoints_4k/stage3/final are required for integration test",
+    (not torch.cuda.is_available()) or (not STAGE4_FINAL_DIR.is_dir()),
+    reason="CUDA and checkpoints/stage4/final are required for integration test",
 )
-def test_stage3_final_load_chat_stream_and_unload_vram() -> None:
+def test_stage4_final_load_chat_stream_and_unload_vram() -> None:
     torch.cuda.empty_cache()
     torch.cuda.synchronize()
     vram_baseline_mb = torch.cuda.memory_allocated() / (1024.0 * 1024.0)
 
     mm = ModelManager(AppConfig())
     try:
-        info = mm.load_model(STAGE3_FINAL_DIR, device="cuda")
+        info = mm.load_model(STAGE4_FINAL_DIR, device="cuda")
         assert info["loaded"] is True
-        assert info["has_lora"] is True
         assert info["device"] == "cuda"
         assert mm.model is not None
 
@@ -939,41 +795,31 @@ def test_stage3_final_load_chat_stream_and_unload_vram() -> None:
     assert unload_res["vram_after"]["allocated_mb"] <= vram_baseline_mb + 32.0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for BF16 PEFT fallback precision check")
-@pytest.mark.parametrize("case_name,extra_lora", [("rslora", {"use_rslora": True}), ("bias_lora", {"bias": "lora_only"})])
-def test_peft_fallback_cuda_bf16_preserves_exact_fp32_buffers(
-    tmp_path: Path,
-    case_name: str,
-    extra_lora: Dict[str, Any],
-) -> None:
-    """PEFT fallback (`lora_plan is None`) on CUDA BF16 must not truncate FP32 load_bias or mgah_* buffers to BF16."""
-    fx = _build_synthetic_lora_fixture(tmp_path / case_name, lora_kwargs=extra_lora, save_dtype=torch.bfloat16)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for BF16 FP32-buffer precision check")
+def test_cuda_bf16_full_load_preserves_exact_fp32_buffers(tmp_path: Path) -> None:
+    """Loading a BF16 full-parameter checkpoint on CUDA must preserve exact FP32 load_bias and mgah_* buffers."""
+    fx = _build_synthetic_full_ckpt_fixture(tmp_path / "bf16_fp32", save_dtype=torch.bfloat16)
 
-    # Inject non-BF16-representable FP32 values into base mgah_* and checkpoint moe_biases.pt
     from safetensors.torch import load_file as st_load_file
 
     exact_mean = 0.31415927
     exact_var = 0.04123456
     exact_bias = 0.61803399
 
-    s1_path = fx["s1_dir"] / "model.safetensors"
-    s1_sd = {k: v.clone() for k, v in st_load_file(str(s1_path)).items()}
-    s1_sd["mgah_score_mean"] = torch.tensor(exact_mean, dtype=torch.float32)
-    s1_sd["mgah_score_var"] = torch.tensor(exact_var, dtype=torch.float32)
-    s1_sd["mgah_ema_initialized"] = torch.tensor(1.0, dtype=torch.float32)
-    save_file(s1_sd, str(s1_path))
+    s2_path = fx["s2_dir"] / "model.safetensors"
+    s2_sd = {k: v.clone() for k, v in st_load_file(str(s2_path)).items()}
+    s2_sd["mgah_score_mean"] = torch.tensor(exact_mean, dtype=torch.float32)
+    s2_sd["mgah_score_var"] = torch.tensor(exact_var, dtype=torch.float32)
+    s2_sd["mgah_ema_initialized"] = torch.tensor(1.0, dtype=torch.float32)
+    save_file(s2_sd, str(s2_path))
 
     bias_t = torch.full((3, 4), exact_bias, dtype=torch.float32)
     torch.save({"core.layers.0.moe.load_bias": bias_t}, str(fx["s2_dir"] / "moe_biases.pt"))
-    lc_path = fx["s2_dir"] / "loop_controls.safetensors"
-    lc_sd = {k: v.clone() for k, v in st_load_file(str(lc_path)).items()}
-    lc_sd["base_model.model.core.layers.0.moe.load_bias"] = bias_t.clone()
-    save_file(lc_sd, str(lc_path))
 
     mm = ModelManager(fx["cfg"])
     info = mm.load_model(fx["s2_dir"], device="cuda")
     try:
-        assert info["has_lora"] is True
+        assert info["loaded"] is True
         assert mm.model is not None
         bufs = dict(mm.model.named_buffers())
         assert bufs["core.layers.0.moe.load_bias"].dtype == torch.float32
@@ -1065,7 +911,7 @@ def test_cuda_graph_interleaved_caches_and_stream_cancel_lock_release(tmp_path: 
         torch.cuda.empty_cache()
 
     # Verify stream_generate cancel_event releases ModelManager._lock and preserves deterministic state
-    fx = _build_synthetic_lora_fixture(tmp_path / "cancel_fx")
+    fx = _build_synthetic_full_ckpt_fixture(tmp_path / "cancel_fx")
     mm = ModelManager(fx["cfg"])
     mm.load_model(fx["s1_dir"], device="cuda")
     try:

@@ -21,7 +21,7 @@ from .common import (
     seed_everything as _seed_everything,
 )
 from .controller import TrainingController
-from .lora_utils import ensure_fp32_moe_biases
+from .weights import ensure_fp32_moe_biases
 from .optim import MuonAdamW
 from .scheduler import WSDScheduler
 
@@ -29,7 +29,7 @@ from .scheduler import WSDScheduler
 class PretrainTrainer:
     """
     Stage 1 Pretrainer for `MyLLMLoopMoE` using `MuonAdamW`, `WSDScheduler`,
-    Phase A (uniform 4-loop supervision) -> Phase B (geometric exit prior + KL penalty),
+    Phase A (uniform multi-loop supervision + auxiliary exit) -> Phase B (MGAH / geometric exit prior + KL penalty),
     deterministic `CursorDataLoader`, and atomic pause/resume checkpointing.
     """
 
@@ -385,9 +385,10 @@ class PretrainTrainer:
                     with torch.amp.autocast(
                         device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
                     ):
+                        eff_loops = self.mcfg.active_loops if self.mcfg.active_loops is not None else self.mcfg.n_loops
                         aux_idx = (
                             (self.global_step * accum_steps + micro_i) % max(1, self.mcfg.n_loops - 1)
-                            if phase == "A"
+                            if (phase == "A" and eff_loops > 1)
                             else None
                         )
                         out = self.model(

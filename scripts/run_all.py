@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 import torch
 
-# Ensure scripts/ and src/ are importable when executed directly
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 _SRC_DIR = _SCRIPTS_DIR.parent / "src"
 for _p in (str(_SCRIPTS_DIR), str(_SRC_DIR)):
@@ -17,17 +16,25 @@ for _p in (str(_SCRIPTS_DIR), str(_SRC_DIR)):
 from prepare_data import run_prepare_pipeline
 
 from myllm.config import load_config
-from myllm.train import DPOTrainer, PretrainTrainer, SFTTrainer, TrainingController, register_cli_signals
+from myllm.train import (
+    DPOTrainer,
+    GRPOTrainer,
+    PretrainTrainer,
+    SFTTrainer,
+    TrainingController,
+    register_cli_signals,
+)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Sequential Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 orchestrator"
+        description="Sequential Stage 0 -> Stage 1 (Pretrain) -> Stage 2 (Full-SFT) -> Stage 3 (Full-GRPO) -> Stage 4 (Full-DPO)"
     )
     parser.add_argument("--config", type=str, default="configs/default.yaml")
-    parser.add_argument("--resume", type=str, default="auto", help="'auto' or None")
+    parser.add_argument("--resume", type=str, default="auto", help="'auto' or 'none'")
     parser.add_argument("--skip-data", action="store_true", help="Skip Stage 0 data preparation")
     parser.add_argument("--skip-download", action="store_true", help="Skip downloads during Stage 0")
+    parser.add_argument("--skip-grpo", action="store_true", help="Skip Stage 3 GRPO/RLVR")
     parser.add_argument("--max-steps", type=int, default=None, help="Optional step cap per stage")
     args = parser.parse_args()
 
@@ -62,7 +69,7 @@ def main() -> None:
             skip_download=args.skip_download,
         )
 
-    print("=== Stage 1: Pretrain ===")
+    print("=== Stage 1: Full-Parameter Pretrain ===")
     t1 = PretrainTrainer(
         config=cfg,
         controller=controller,
@@ -78,8 +85,7 @@ def main() -> None:
         print(json.dumps(results, indent=2, ensure_ascii=False))
         return
 
-    sft_mode = "all-linear LoRA SFT" if getattr(cfg.train, "sft_use_lora", False) else "Full-Parameter SFT"
-    print(f"=== Stage 2: {sft_mode} ===")
+    print("=== Stage 2: Full-Parameter SFT ===")
     t2 = SFTTrainer(
         config=cfg,
         controller=controller,
@@ -95,18 +101,35 @@ def main() -> None:
         print(json.dumps(results, indent=2, ensure_ascii=False))
         return
 
+    if not args.skip_grpo and (Path(cfg.data.processed_dir) / "grpo_train.jsonl").is_file():
+        print("=== Stage 3: Full-Parameter GRPO / RLVR ===")
+        t3 = GRPOTrainer(
+            config=cfg,
+            controller=controller,
+            resume=resume_arg,
+            max_steps=args.max_steps,
+        )
+        s3 = t3.train()
+        del t3
+        _release_stage_memory()
+        results["stage3"] = s3
+        if s3.get("stopped"):
+            print("[Pipeline] Stopped during Stage 3.")
+            print(json.dumps(results, indent=2, ensure_ascii=False))
+            return
+
     dpo_mode = "SimPO" if getattr(cfg.train, "use_simpo", False) else "DPO"
-    print(f"=== Stage 3: all-linear LoRA + {dpo_mode} ===")
-    t3 = DPOTrainer(
+    print(f"=== Stage 4: Full-Parameter {dpo_mode} ===")
+    t4 = DPOTrainer(
         config=cfg,
         controller=controller,
         resume=resume_arg,
         max_steps=args.max_steps,
     )
-    s3 = t3.train()
-    del t3
+    s4 = t4.train()
+    del t4
     _release_stage_memory()
-    results["stage3"] = s3
+    results["stage4"] = s4
 
     print("=== Pipeline Complete ===")
     print(json.dumps(results, indent=2, ensure_ascii=False))

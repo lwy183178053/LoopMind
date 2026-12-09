@@ -24,11 +24,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import colab_hub_train_ctl as ctl  # noqa: E402
-import prepare_v2_rolling_data as prep_v2  # noqa: E402
-import push_v2_dataset_hf as push_hf  # noqa: E402
+import prepare_pretrain_buckets as prep_buckets  # noqa: E402
+import push_dataset_hf as push_hf  # noqa: E402
 
 
-def _train_tiny_v2_tok(save_dir: Path):
+def _train_tiny_tok(save_dir: Path):
     corpus = [
         "太阳系有八大行星，分别是水星、金星、地球、火星、木星、土星、天王星和海王星。\n"
         "机器学习中的注意力机制通过计算查询与键的相似度来动态聚合上下文信息。\n"
@@ -54,7 +54,7 @@ def test_clean_document_web_markup_and_code_preservation() -> None:
         "太阳系行星系统$P$$P$太阳系是围绕银河系中心运行的恒星系统。$P$P$$P$第二段内容(I_M_G)"
         "[IMG]https://example.com/a.png[/IMG]<p>已知点$P$的坐标为(3, 4)，a&nbsp;b &amp; c。</p>"
     )
-    cleaned_prose = prep_v2.clean_document(dirty_prose, min_chars=20, is_code=False)
+    cleaned_prose = prep_buckets.clean_document(dirty_prose, min_chars=20, is_code=False)
     assert cleaned_prose is not None
     assert "$P$$P$" not in cleaned_prose
     assert "(I_M_G)" not in cleaned_prose
@@ -68,7 +68,7 @@ def test_clean_document_web_markup_and_code_preservation() -> None:
         "    # example marker $P$$P$ and &nbsp;\n"
         "    return '<div class=\"card\"><p>Hello &amp; World</p></div>'\n"
     )
-    cleaned_code = prep_v2.clean_document(code_doc, min_chars=20, is_code=True)
+    cleaned_code = prep_buckets.clean_document(code_doc, min_chars=20, is_code=True)
     assert cleaned_code is not None
     assert "$P$$P$" in cleaned_code
     assert "&nbsp;" in cleaned_code
@@ -79,17 +79,16 @@ def test_clean_document_web_markup_and_code_preservation() -> None:
 def test_pack_rolling_bucket_compact_tail_flush_and_skip_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1) Verify bucket 0 starts at skip_docs=0 (no max(1, ...))
     seen_skips = []
 
     def fake_open_stream(spec, skip_docs=0):
         seen_skips.append((spec.name, skip_docs))
         return iter([])
 
-    monkeypatch.setattr(prep_v2, "_open_stream", fake_open_stream)
+    monkeypatch.setattr(prep_buckets, "_open_stream", fake_open_stream)
     list(
-        prep_v2.stream_mixed_documents(
-            prep_v2.DEFAULT_SOURCES[:2],
+        prep_buckets.stream_mixed_documents(
+            prep_buckets.DEFAULT_SOURCES[:2],
             skip_multiplier=0,
             min_doc_chars=10,
             seed=42,
@@ -97,16 +96,15 @@ def test_pack_rolling_bucket_compact_tail_flush_and_skip_zero(
     )
     assert seen_skips == [("fineweb_edu_zh_4_5", 0), ("fineweb_edu_zh_3_4", 0)]
 
-    # 2) Tiny stream (<1024 docs AND < 1 full block) must flush tail batch AND remainder block when num_blocks == 0
-    out_root = tmp_path / "data_v2"
-    tok = _train_tiny_v2_tok(out_root / "tokenizer")
+    out_root = tmp_path / "data"
+    tok = _train_tiny_tok(out_root / "tokenizer")
 
     tiny_docs = [
         ("zh", "太阳系行星系统介绍：地球是距离太阳第三近的行星。"),
         ("en", "Transformers process sequences with causal attention."),
         ("code", "def add(a: int, b: int) -> int:\n    return a + b"),
     ]
-    summary = prep_v2.pack_rolling_bucket(
+    summary = prep_buckets.pack_rolling_bucket(
         tokenizer=tok,
         out_root=out_root,
         bucket_idx=0,
@@ -126,14 +124,12 @@ def test_pack_rolling_bucket_compact_tail_flush_and_skip_zero(
     assert summary["splits"]["train"]["num_blocks"] == 1
     assert summary["splits"]["train"]["total_tokens"] > 0
 
-    # Verify SHA-256 checksums in BUCKET_READY.json
     ready = json.loads((b0 / "BUCKET_READY.json").read_text(encoding="utf-8"))
     for fname, finfo in ready["files"].items():
         fpath = b0 / fname
         assert fpath.stat().st_size == finfo["bytes"]
         assert _sha256(fpath) == finfo["sha256"]
 
-    # Verify open_pretrain_dataset reads compact bucket cleanly
     ds_compact = open_pretrain_dataset(b0, split="train")
     assert isinstance(ds_compact, PretrainDataset)
     assert len(ds_compact) == 1
@@ -141,8 +137,7 @@ def test_pack_rolling_bucket_compact_tail_flush_and_skip_zero(
     assert sample["input_ids"].shape == (64,)
     assert (sample["labels"] != -100).any()
 
-    # 3) Verify bit-exact parity vs compact_doc_ids=False (--full-doc-ids)
-    summary_full = prep_v2.pack_rolling_bucket(
+    summary_full = prep_buckets.pack_rolling_bucket(
         tokenizer=tok,
         out_root=out_root,
         bucket_idx=1,
@@ -165,8 +160,8 @@ def test_pack_rolling_bucket_compact_tail_flush_and_skip_zero(
 def test_local_parquet_glob_and_consecutive_buckets_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    out_root = tmp_path / "data_v2"
-    _train_tiny_v2_tok(out_root / "tokenizer")
+    out_root = tmp_path / "data"
+    _train_tiny_tok(out_root / "tokenizer")
 
     pq_dir = tmp_path / "raw_pq"
     pq_dir.mkdir(parents=True)
@@ -181,12 +176,11 @@ def test_local_parquet_glob_and_consecutive_buckets_cli(
     pq.write_table(pa.table({"text": docs_a}), pq_dir / "part_000.parquet")
     pq.write_table(pa.table({"text": docs_b}), pq_dir / "part_001.parquet")
 
-    # Dry-run CLI first
     monkeypatch.setattr(
         sys,
         "argv",
         [
-            "prepare_v2_rolling_data.py",
+            "prepare_pretrain_buckets.py",
             "--out-root",
             str(out_root),
             "--buckets",
@@ -202,19 +196,18 @@ def test_local_parquet_glob_and_consecutive_buckets_cli(
             "--dry-run",
         ],
     )
-    prep_v2.main()
+    prep_buckets.main()
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["dry_run"] is True
     assert dry_out["buckets"] == [0, 1]
     assert dry_out["doc_ids_format"] == "runs_u32"
     assert not (out_root / "bucket_000").exists()
 
-    # Real local parquet packing across consecutive buckets 0-1 (reusing stream iterator)
     monkeypatch.setattr(
         sys,
         "argv",
         [
-            "prepare_v2_rolling_data.py",
+            "prepare_pretrain_buckets.py",
             "--out-root",
             str(out_root),
             "--buckets",
@@ -233,28 +226,27 @@ def test_local_parquet_glob_and_consecutive_buckets_cli(
             str(pq_dir / "*.parquet"),
         ],
     )
-    prep_v2.main()
+    prep_buckets.main()
     capsys.readouterr()
 
     assert (out_root / "bucket_000" / "BUCKET_READY.json").is_file()
     assert (out_root / "bucket_001" / "BUCKET_READY.json").is_file()
 
-    # Multi-bucket open_pretrain_dataset reads both compact buckets cleanly
     ds_all = open_pretrain_dataset(out_root, split="train")
     assert isinstance(ds_all, ConcatDataset)
     assert len(ds_all) >= 2
     assert not torch.equal(ds_all[0]["input_ids"], ds_all[-1]["input_ids"])
 
 
-def test_push_v2_dataset_hf_dry_run_and_integrity(tmp_path: Path) -> None:
-    out_root = tmp_path / "data_v2"
-    tok = _train_tiny_v2_tok(out_root / "tokenizer")
+def test_push_dataset_hf_dry_run_and_integrity(tmp_path: Path) -> None:
+    out_root = tmp_path / "data"
+    tok = _train_tiny_tok(out_root / "tokenizer")
 
     docs = [
         ("zh", f"知识条目 {i}：循环混合专家模型结合了固定物理层循环与稀疏专家路由。" * 3)
         for i in range(16)
     ]
-    prep_v2.pack_rolling_bucket(
+    prep_buckets.pack_rolling_bucket(
         tokenizer=tok,
         out_root=out_root,
         bucket_idx=0,
@@ -300,51 +292,47 @@ def test_push_v2_dataset_hf_dry_run_and_integrity(tmp_path: Path) -> None:
 
 
 def test_colab_hub_train_ctl_helpers_runtime_yaml_and_tarball(tmp_path: Path) -> None:
-    # 1) resolve_latest_ckpt_name across rel_path, POSIX/Windows path, legacy latest, and empty
     assert ctl.resolve_latest_ckpt_name({"rel_path": "step_001000", "path": "/tmp/step_001000"}) == "step_001000"
-    assert ctl.resolve_latest_ckpt_name({"path": "checkpoints_v2\\stage1\\step_002500"}) == "step_002500"
+    assert ctl.resolve_latest_ckpt_name({"path": "checkpoints_1.3b\\stage1\\step_002500"}) == "step_002500"
     assert ctl.resolve_latest_ckpt_name({"latest": "checkpoints/stage1/step_003000"}) == "step_003000"
     assert ctl.resolve_latest_ckpt_name({}) == ""
 
-    # 2) parse_buckets_spec
     assert ctl.parse_buckets_spec("0-4") == [0, 1, 2, 3, 4]
     assert ctl.parse_buckets_spec("0,2-3") == [0, 2, 3]
     assert ctl.parse_buckets_spec(2) == [2]
 
-    # 3) Multi-bucket runtime YAML override & buckets_manifest.json end-to-end with open_pretrain_dataset
     work_dir = tmp_path / "vm"
     (work_dir / "configs").mkdir(parents=True)
-    src_cfg = Path(__file__).resolve().parents[1] / "configs" / "loopmind_2b_v2_stage1a.yaml"
-    shutil.copy2(src_cfg, work_dir / "configs" / "loopmind_2b_v2_stage1a.yaml")
+    src_cfg = Path(__file__).resolve().parents[1] / "configs" / "loopmind_1.3b_stage1a.yaml"
+    shutil.copy2(src_cfg, work_dir / "configs" / "loopmind_1.3b_stage1a.yaml")
 
     rt_single, man_single = ctl.write_runtime_config(
         work_dir=work_dir,
-        base_config_rel="configs/loopmind_2b_v2_stage1a.yaml",
+        base_config_rel="configs/loopmind_1.3b_stage1a.yaml",
         bucket_names=["bucket_000"],
     )
     assert man_single is None
-    assert load_config(rt_single).data.processed_dir == "data_v2/bucket_000"
+    assert load_config(rt_single).data.processed_dir == "data/bucket_000"
 
     rt_multi, man_multi = ctl.write_runtime_config(
         work_dir=work_dir,
-        base_config_rel="configs/loopmind_2b_v2_stage1a.yaml",
+        base_config_rel="configs/loopmind_1.3b_stage1a.yaml",
         bucket_names=[f"bucket_{i:03d}" for i in range(5)],
-        checkpoints_dir_override="checkpoints_v2_custom",
+        checkpoints_dir_override="checkpoints_1.3b_custom",
     )
     assert man_multi is not None and man_multi.is_file()
     loaded_multi = load_config(rt_multi)
-    assert loaded_multi.data.processed_dir == "data_v2/buckets_manifest.json"
-    assert loaded_multi.train.checkpoints_dir == "checkpoints_v2_custom"
+    assert loaded_multi.data.processed_dir == "data/buckets_manifest.json"
+    assert loaded_multi.train.checkpoints_dir == "checkpoints_1.3b_custom"
     assert json.loads(man_multi.read_text(encoding="utf-8")) == {
         "buckets": ["bucket_000", "bucket_001", "bucket_002", "bucket_003", "bucket_004"]
     }
 
-    # Populate buckets 0..1 under work_dir/data_v2 and confirm open_pretrain_dataset reads manifest
-    tok = _train_tiny_v2_tok(work_dir / "data_v2" / "tokenizer")
+    tok = _train_tiny_tok(work_dir / "data" / "tokenizer")
     for b_idx in range(5):
-        prep_v2.pack_rolling_bucket(
+        prep_buckets.pack_rolling_bucket(
             tokenizer=tok,
-            out_root=work_dir / "data_v2",
+            out_root=work_dir / "data",
             bucket_idx=b_idx,
             bucket_tokens=128,
             seq_len=16,
@@ -357,8 +345,7 @@ def test_colab_hub_train_ctl_helpers_runtime_yaml_and_tarball(tmp_path: Path) ->
     assert len(ds_from_runtime.datasets) == 5
     assert len(ds_from_runtime) >= 5
 
-    # 4) Transparent .zlib decompression roundtrip
-    raw_bytes = b"LOOPMIND_V2_BINARY_PAYLOAD_" * 1024
+    raw_bytes = b"LOOPMIND_1_3B_BINARY_PAYLOAD_" * 1024
     z_src = tmp_path / "pretrain_train_tokens.bin.zlib"
     z_src.write_bytes(zlib.compress(raw_bytes, level=3))
     out_bin = ctl.decompress_zlib_file(z_src)
@@ -366,22 +353,21 @@ def test_colab_hub_train_ctl_helpers_runtime_yaml_and_tarball(tmp_path: Path) ->
     assert out_bin.read_bytes() == raw_bytes
     assert not z_src.exists()
 
-    # 5) build_repo_tarball_b64() packs code/configs/scripts only (zero data/ or checkpoints/)
     b64 = ctl.build_repo_tarball_b64()
     raw_tar = base64.b64decode(b64)
     with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
         names = tf.getnames()
     assert "pyproject.toml" in names
     assert "src/myllm/config.py" in names
-    assert "configs/loopmind_2b_v2_stage1a.yaml" in names
+    assert "configs/loopmind_1.3b_stage1a.yaml" in names
     assert "scripts/train_pretrain.py" in names
-    assert not any(n.startswith(("data/", "data_v2/", "checkpoints/", "logs/")) for n in names)
+    assert "scripts/train_grpo.py" in names
+    assert not any(n.startswith(("data/", "checkpoints/", "logs/")) for n in names)
 
 
 def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1) Stage 1C --prefix bucket_64k bucket naming + fallback command forwarding
     bucket_names = ctl.build_bucket_names("0-1", prefix="bucket_64k")
     assert bucket_names == ["bucket_64k_000", "bucket_64k_001"]
 
@@ -399,32 +385,29 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
     assert "--prefix bucket_64k" in joined
     assert 'push_bucket "bucket_64k_000"' in joined
 
-    # 2) Trailing / or \ normalization on checkpoints_dir
-    assert ctl.normalize_ckpt_root_name("checkpoints_v2_64k/") == "checkpoints_v2_64k"
-    assert ctl.normalize_ckpt_root_name("checkpoints_v2_64k\\") == "checkpoints_v2_64k"
-    assert ctl.normalize_ckpt_root_name("nested/checkpoints_v2_64k/") == "checkpoints_v2_64k"
+    assert ctl.normalize_ckpt_root_name("checkpoints_1.3b_64k/") == "checkpoints_1.3b_64k"
+    assert ctl.normalize_ckpt_root_name("checkpoints_1.3b_64k\\") == "checkpoints_1.3b_64k"
+    assert ctl.normalize_ckpt_root_name("nested/checkpoints_1.3b_64k/") == "checkpoints_1.3b_64k"
 
-    # 3) Stage 1C runtime config & manifest generation with bucket_64k_000, bucket_64k_001
     work_dir = tmp_path / "vm_1c"
     (work_dir / "configs").mkdir(parents=True)
-    src_1c = Path(__file__).resolve().parents[1] / "configs" / "loopmind_2b_v2_stage1c_64k.yaml"
-    shutil.copy2(src_1c, work_dir / "configs" / "loopmind_2b_v2_stage1c_64k.yaml")
+    src_1c = Path(__file__).resolve().parents[1] / "configs" / "loopmind_1.3b_stage1c_64k.yaml"
+    shutil.copy2(src_1c, work_dir / "configs" / "loopmind_1.3b_stage1c_64k.yaml")
 
     rt_1c, man_1c = ctl.write_runtime_config(
         work_dir=work_dir,
-        base_config_rel="configs/loopmind_2b_v2_stage1c_64k.yaml",
+        base_config_rel="configs/loopmind_1.3b_stage1c_64k.yaml",
         bucket_names=bucket_names,
-        checkpoints_dir_override="checkpoints_v2_64k/",
+        checkpoints_dir_override="checkpoints_1.3b_64k/",
     )
     assert man_1c is not None and man_1c.is_file()
     loaded_1c = load_config(rt_1c)
-    assert loaded_1c.data.processed_dir == "data_v2/buckets_manifest.json"
-    assert loaded_1c.train.checkpoints_dir == "checkpoints_v2_64k"
+    assert loaded_1c.data.processed_dir == "data/buckets_manifest.json"
+    assert loaded_1c.train.checkpoints_dir == "checkpoints_1.3b_64k"
     assert json.loads(man_1c.read_text(encoding="utf-8")) == {
         "buckets": ["bucket_64k_000", "bucket_64k_001"]
     }
 
-    # 4) CLI `launch --prefix bucket_64k` forwards prefix cleanly into cmd_launch
     captured: dict = {}
 
     def fake_cmd_launch(**kwargs) -> None:
@@ -439,7 +422,7 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
             "colab_hub_train_ctl.py",
             "launch",
             "--config",
-            "configs/loopmind_2b_v2_stage1c_64k.yaml",
+            "configs/loopmind_1.3b_stage1c_64k.yaml",
             "--buckets",
             "0-1",
             "--prefix",
@@ -452,4 +435,3 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
     assert captured["prefix"] == "bucket_64k"
     assert captured["buckets_spec"] == "0-1"
     assert captured["seq_len"] == 65536
-

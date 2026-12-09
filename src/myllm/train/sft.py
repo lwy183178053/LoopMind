@@ -12,20 +12,11 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from ..config import AppConfig
-from ..data.pretrain_pack import PretrainDataset, open_pretrain_dataset
+from ..data.pretrain_pack import open_pretrain_dataset
 from ..data.sft_dataset import SFTDataset, SFTReplayDataset, sft_collate_fn
 from ..data.tokenizer import BilingualTokenizer
 from ..model import MyLLMLoopMoE
 from .checkpoint import CheckpointManager, CursorDataLoader
-from .controller import TrainingController
-from .lora_utils import (
-    apply_lora_to_model,
-    ensure_fp32_moe_biases,
-    load_base_safetensors,
-    load_moe_bias_state_dict,
-    unfreeze_special_token_embeddings,
-    unwrap_model,
-)
 from .common import (
     append_jsonl as _append_jsonl,
     configure_cuda_backend,
@@ -33,7 +24,14 @@ from .common import (
     resolve_device_and_dtype as _resolve_device_and_dtype,
     seed_everything as _seed_everything,
 )
+from .controller import TrainingController
 from .scheduler import WSDScheduler
+from .weights import (
+    ensure_fp32_moe_biases,
+    load_base_safetensors,
+    load_moe_bias_state_dict,
+    unwrap_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +70,7 @@ def _pack_sorted_microbatches(
 ) -> List[List[Dict[str, torch.Tensor]]]:
     """
     Sort one optimizer step's samples descending by sequence length and greedily pack them
-    into VRAM-bounded micro-batches so long 4K samples never bloat short QA samples.
+    into VRAM-bounded micro-batches so long 16K samples never bloat short QA samples.
     """
     ordered = sorted(items, key=lambda x: int(x["input_ids"].shape[0]), reverse=True)
     budget = max(1, int(max_padded_tokens))
@@ -95,12 +93,42 @@ def _pack_sorted_microbatches(
     return groups
 
 
+def build_full_param_groups(
+    model: torch.nn.Module,
+    weight_decay: float,
+) -> tuple[List[Dict[str, Any]], List[torch.nn.Parameter]]:
+    """Unfreeze 100% of parameters and separate 2D matrix weights from no-decay params."""
+    for p in model.parameters():
+        p.requires_grad_(True)
+    decay_params: List[torch.nn.Parameter] = []
+    no_decay_params: List[torch.nn.Parameter] = []
+    seen_ids: set[int] = set()
+    for pname, p in model.named_parameters():
+        if not p.requires_grad or id(p) in seen_ids:
+            continue
+        seen_ids.add(id(p))
+        if (
+            p.ndim >= 2
+            and "tok_embeddings" not in pname
+            and "lm_head" not in pname
+            and "engram" not in pname
+        ):
+            decay_params.append(p)
+        else:
+            no_decay_params.append(p)
+    trainable = decay_params + no_decay_params
+    groups = [
+        {"params": decay_params, "weight_decay": float(weight_decay)},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    return groups, trainable
+
+
 class SFTTrainer:
     """
-    Stage 2 SFT Trainer supporting both Full-Parameter SFT (`sft_use_lora=False`, default)
-    and all-linear LoRA SFT (`sft_use_lora=True`, e.g. for lightweight style transfer),
-    with assistant-only loss masking, pretraining replay (`SFTReplayDataset`), unfrozen
-    loop controls, and full atomic pause/resume checkpointing.
+    Stage 2 Pure Full-Parameter SFT Trainer with assistant-only loss masking,
+    intra-step length-sorted token-budget microbatching, pretraining replay (`SFTReplayDataset`),
+    frozen MGAH EMA, and full atomic pause/resume checkpointing.
     """
 
     def __init__(
@@ -133,45 +161,24 @@ class SFTTrainer:
             else self.schedule_total_steps
         )
 
-        self.use_lora: bool = bool(getattr(self.tcfg, "sft_use_lora", False))
         self.ckpt_mgr = CheckpointManager(
             self.tcfg.checkpoints_dir,
             stage=2,
             keep_last=self.tcfg.keep_last_checkpoints,
         )
         resume_dir = self.ckpt_mgr.resolve_resume(resume)
-        resume_full_sft = (
-            (not self.use_lora)
-            and (resume_dir is not None)
-            and (resume_dir / "model.safetensors").exists()
-        )
+        resume_has_weights = (resume_dir is not None) and (resume_dir / "model.safetensors").exists()
 
-        if base_checkpoint is None and resume_dir is not None:
-            if resume_full_sft:
-                ts_path = resume_dir / "trainer_state.json"
-                if ts_path.exists():
-                    try:
-                        ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
-                        orig_base = ts_data.get("base_checkpoint")
-                        if isinstance(orig_base, str) and orig_base.strip():
-                            base_checkpoint = orig_base.strip()
-                    except Exception:
-                        pass
-            else:
-                ref_path = resume_dir / "base_ref.json"
-                if ref_path.exists():
-                    ref_data = json.loads(ref_path.read_text(encoding="utf-8"))
-                    for cand_raw in (
-                        ref_data.get("base_checkpoint"),
-                        (
-                            str(Path(self.tcfg.checkpoints_dir) / ref_data["rel_base_checkpoint"])
-                            if ref_data.get("rel_base_checkpoint")
-                            else None
-                        ),
-                    ):
-                        if cand_raw and (Path(cand_raw) / "model.safetensors").exists():
-                            base_checkpoint = cand_raw
-                            break
+        if base_checkpoint is None and resume_has_weights:
+            ts_path = resume_dir / "trainer_state.json"
+            if ts_path.exists():
+                try:
+                    ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
+                    orig_base = ts_data.get("base_checkpoint")
+                    if isinstance(orig_base, str) and orig_base.strip():
+                        base_checkpoint = orig_base.strip()
+                except Exception:
+                    pass
 
         if base_checkpoint is None:
             s1_mgr = CheckpointManager(self.tcfg.checkpoints_dir, stage=1)
@@ -182,10 +189,10 @@ class SFTTrainer:
                 if latest_s1 is not None:
                     base_checkpoint = str(latest_s1)
 
-        if base_checkpoint is None and resume_full_sft:
+        if base_checkpoint is None and resume_has_weights:
             base_checkpoint = str(resume_dir)
 
-        if not resume_full_sft and (
+        if not resume_has_weights and (
             base_checkpoint is None or not (Path(base_checkpoint) / "model.safetensors").exists()
         ):
             raise FileNotFoundError(
@@ -194,10 +201,10 @@ class SFTTrainer:
         self.base_checkpoint = str(Path(base_checkpoint))
 
         master_dtype = torch.float32 if self.use_amp else self.dtype
-        base_model = MyLLMLoopMoE(self.mcfg)
-        if not resume_full_sft:
+        self.model = MyLLMLoopMoE(self.mcfg)
+        if not resume_has_weights:
             load_base_safetensors(
-                base_model,
+                self.model,
                 Path(self.base_checkpoint) / "model.safetensors",
                 target_device=self.device,
                 target_dtype=master_dtype,
@@ -205,66 +212,19 @@ class SFTTrainer:
             bias_file = Path(self.base_checkpoint) / "moe_biases.pt"
             if bias_file.exists():
                 load_moe_bias_state_dict(
-                    base_model,
+                    self.model,
                     torch.load(bias_file, map_location="cpu", weights_only=True),
                 )
 
-        if self.use_lora:
-            self.model = apply_lora_to_model(
-                base_model,
-                self.tcfg,
-                is_trainable=True,
-                unfreeze_controls=True,
-            )
-            _guard_flash_causal_only(self.mcfg, self.model)
-            self.model.to(device=self.device, dtype=master_dtype)
-            ensure_fp32_moe_biases(self.model)
+        _guard_flash_causal_only(self.mcfg, self.model)
+        self.model.to(device=self.device, dtype=master_dtype)
+        if self.mcfg.tie_word_embeddings:
+            self.model.tie_weights()
+        ensure_fp32_moe_biases(self.model)
 
-            # Unfreeze special token rows 0..7 (<|im_start|>, <|im_end|>, <think>, </think>) with gradient masking
-            # and place tok_embeddings.weight in a weight_decay=0.0 group so rows 8..V-1 remain bit-for-bit untouched.
-            self._special_emb_param, self._special_emb_hook = unfreeze_special_token_embeddings(self.model)
-            regular_params = [
-                p
-                for p in self.model.parameters()
-                if p.requires_grad and id(p) != id(self._special_emb_param)
-            ]
-            self._trainable_params = regular_params + [self._special_emb_param]
-            param_groups = [
-                {"params": regular_params, "weight_decay": float(self.tcfg.sft_weight_decay)},
-                {"params": [self._special_emb_param], "weight_decay": 0.0},
-            ]
-        else:
-            # Full-Parameter SFT: unfreeze all parameters (Attention + Dense/Shared/Routed MoE + Embeddings + Controls).
-            self.model = base_model
-            for p in self.model.parameters():
-                p.requires_grad_(True)
-            _guard_flash_causal_only(self.mcfg, self.model)
-            self.model.to(device=self.device, dtype=master_dtype)
-            ensure_fp32_moe_biases(self.model)
-            self._special_emb_param = None
-            self._special_emb_hook = None
-            decay_params: List[torch.nn.Parameter] = []
-            no_decay_params: List[torch.nn.Parameter] = []
-            seen_ids: set[int] = set()
-            for pname, p in self.model.named_parameters():
-                if not p.requires_grad or id(p) in seen_ids:
-                    continue
-                seen_ids.add(id(p))
-                if (
-                    p.ndim >= 2
-                    and "tok_embeddings" not in pname
-                    and "lm_head" not in pname
-                    and "engram" not in pname
-                ):
-                    decay_params.append(p)
-                else:
-                    no_decay_params.append(p)
-            self._trainable_params = decay_params + no_decay_params
-            param_groups = [
-                {"params": decay_params, "weight_decay": float(self.tcfg.sft_weight_decay)},
-                {"params": no_decay_params, "weight_decay": 0.0},
-            ]
-
+        param_groups, self._trainable_params = build_full_param_groups(
+            self.model, weight_decay=float(self.tcfg.sft_weight_decay)
+        )
         self.optimizer = torch.optim.AdamW(
             param_groups,
             lr=float(self.tcfg.sft_lr),
@@ -559,8 +519,8 @@ class SFTTrainer:
                     exit_probs_acc = ep if exit_probs_acc is None else (exit_probs_acc + ep)
                     ml = out.moe_loads.detach().cpu().float() * mb_weight
                     moe_loads_acc = ml if moe_loads_acc is None else (moe_loads_acc + ml)
-                    re = out.router_entropy.detach().cpu().float() * mb_weight
-                    router_ent_acc = re if router_ent_acc is None else (router_ent_acc + re)
+                    re_t = out.router_entropy.detach().cpu().float() * mb_weight
+                    router_ent_acc = re_t if router_ent_acc is None else (router_ent_acc + re_t)
                     hd = out.hidden_delta.detach().cpu().float() * mb_weight
                     hidden_delta_acc = hd if hidden_delta_acc is None else (hidden_delta_acc + hd)
                     gm = out.gate_means.detach().cpu().float() * mb_weight

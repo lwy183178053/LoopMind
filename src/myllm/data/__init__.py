@@ -29,6 +29,13 @@ from myllm.data.dpo_dataset import (
     dpo_collate_fn,
     prepare_dpo_corpus,
 )
+from myllm.data.grpo_dataset import (
+    GRPODataset,
+    format_grpo_prompt,
+    grpo_collate_fn,
+    score_think_format,
+    verify_rlvr_completion,
+)
 from myllm.data.identity import (
     build_loopmind_identity_conversations,
     build_loopmind_identity_dpo_pairs,
@@ -65,6 +72,7 @@ __all__ = [
     "DatasetFileSpec",
     "Deduplicator",
     "FilterStats",
+    "GRPODataset",
     "PretrainDataset",
     "SFTDataset",
     "SFTReplayDataset",
@@ -86,6 +94,8 @@ __all__ = [
     "dpo_collate_fn",
     "encode_doc_runs",
     "extend_tokenizer_with_reserved_tokens",
+    "format_grpo_prompt",
+    "grpo_collate_fn",
     "is_clean_conversation",
     "is_val_split",
     "normalize_and_filter_pretrain_doc",
@@ -96,6 +106,8 @@ __all__ = [
     "prepare_sft_corpus",
     "pretrain_collate_fn",
     "resolve_modelscope_url",
+    "score_think_format",
     "sft_collate_fn",
     "train_bilingual_tokenizer",
+    "verify_rlvr_completion",
 ]

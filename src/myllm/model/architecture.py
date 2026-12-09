@@ -358,7 +358,7 @@ class MyLLMLoopMoE(nn.Module):
             base=config.rope_theta,
             yarn_factor=float(getattr(config, "yarn_factor", 1.0)),
             yarn_original_max_position_embeddings=int(
-                getattr(config, "yarn_original_max_position_embeddings", 32768)
+                getattr(config, "yarn_original_max_position_embeddings", 65536)
             ),
             yarn_beta_fast=float(getattr(config, "yarn_beta_fast", 32.0)),
             yarn_beta_slow=float(getattr(config, "yarn_beta_slow", 1.0)),
@@ -755,16 +755,27 @@ class MyLLMLoopMoE(nn.Module):
         do_update = self.training if update_ema is None else bool(update_ema)
         if do_update:
             with torch.no_grad():
-                if valid_mask is not None and bool(valid_mask.any().item()):
-                    vals = raw_score[valid_mask]
-                else:
-                    vals = raw_score.reshape(-1)
-                if vals.numel() > 0:
-                    self._mgah_accum_sum.add_(vals.sum().to(self._mgah_accum_sum.dtype))
-                    self._mgah_accum_sq_sum.add_(
-                        (vals * vals).sum().to(self._mgah_accum_sq_sum.dtype)
+                if valid_mask is not None:
+                    vm = valid_mask.to(dtype=raw_score.dtype)
+                    cnt = vm.sum()
+                    has_any = cnt > 0
+                    eff_m = torch.where(has_any, vm, torch.ones_like(vm))
+                    eff_cnt = torch.where(
+                        has_any,
+                        cnt,
+                        torch.tensor(float(raw_score.numel()), device=device, dtype=raw_score.dtype),
                     )
-                    self._mgah_accum_count.add_(float(vals.numel()))
+                    self._mgah_accum_sum.add_((raw_score * eff_m).sum().to(self._mgah_accum_sum.dtype))
+                    self._mgah_accum_sq_sum.add_(
+                        ((raw_score * raw_score) * eff_m).sum().to(self._mgah_accum_sq_sum.dtype)
+                    )
+                    self._mgah_accum_count.add_(eff_cnt.to(self._mgah_accum_count.dtype))
+                elif raw_score.numel() > 0:
+                    self._mgah_accum_sum.add_(raw_score.sum().to(self._mgah_accum_sum.dtype))
+                    self._mgah_accum_sq_sum.add_(
+                        (raw_score * raw_score).sum().to(self._mgah_accum_sq_sum.dtype)
+                    )
+                    self._mgah_accum_count.add_(float(raw_score.numel()))
 
         mean = self.mgah_score_mean.float()
         var = self.mgah_score_var.float().clamp_min(1e-4)
@@ -1085,14 +1096,14 @@ class MyLLMLoopMoE(nn.Module):
             ponder_ce=ponder_ce_out,
         )
 
-    def compute_sequence_logprobs(
+    def compute_token_logprobs(
         self,
         input_ids: torch.Tensor,
         labels: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         doc_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
-        """Loop-by-loop VRAM-safe differentiable sequence log-probs for DPO/SimPO."""
+        """Loop-by-loop VRAM-safe differentiable per-token log-probs `[B, T]` for GRPO / DPO / SimPO."""
         _, seq_len = input_ids.shape
         device = input_ids.device
 
@@ -1100,7 +1111,7 @@ class MyLLMLoopMoE(nn.Module):
         if bool(getattr(self.config, "use_flash_causal_only", False)):
             # Stage 1C full-block causal pretraining contract (zero CPU-GPU `.item()` sync):
             # Skip O(T^2) 4D bool mask so SDPA dispatches native O(T) FlashAttention-2 (`is_causal=True`).
-            # SFT/DPO trainers guard and disable `use_flash_causal_only` so padded preference batches
+            # Post-training trainers guard and disable `use_flash_causal_only` so padded batches
             # always apply explicit `attention_mask` / `doc_ids` masking.
             attn_mask = None
         else:
@@ -1123,7 +1134,7 @@ class MyLLMLoopMoE(nn.Module):
             h, engram_signals = self._encode_prelude(
                 input_ids, cos, sin, attn_mask, doc_ids, return_signals=True
             )
-            # Freeze MGAH EMA during sequence logprob scoring so DPO policy & disable_adapter() ref stay strictly identical
+            # Freeze MGAH EMA during logprob scoring so policy & frozen reference model stay aligned
             mem_features, _, _ = self._compute_memory_guidance(
                 engram_signals, valid_mask=token_mask, update_ema=False
             )
@@ -1183,15 +1194,30 @@ class MyLLMLoopMoE(nn.Module):
             )
             expected_loops = (exit_probs_mean * loop_indices).sum().detach()
 
-        seq_logprobs = (weighted_tok_lp * valid_f).sum(dim=-1)
-        valid_token_counts = valid_mask.sum(dim=-1)
-
         aux_stats = {
             "exit_probs": exit_probs_mean,
             "expected_loops": expected_loops,
             "aux_loss": core_stats["aux_loss"],
             "z_loss": core_stats["z_loss"],
         }
+        return weighted_tok_lp, valid_mask, aux_stats
+
+    def compute_sequence_logprobs(
+        self,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
+        """Loop-by-loop VRAM-safe differentiable sequence log-probs for DPO/SimPO."""
+        weighted_tok_lp, valid_mask, aux_stats = self.compute_token_logprobs(
+            input_ids=input_ids,
+            labels=labels,
+            attention_mask=attention_mask,
+            doc_ids=doc_ids,
+        )
+        seq_logprobs = (weighted_tok_lp * valid_mask.float()).sum(dim=-1)
+        valid_token_counts = valid_mask.sum(dim=-1)
         return seq_logprobs, valid_token_counts, aux_stats
 
     def _get_exit_steps_const(self, device: torch.device, step_val: int) -> torch.Tensor:
