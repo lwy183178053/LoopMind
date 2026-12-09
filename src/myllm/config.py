@@ -162,6 +162,8 @@ class TrainConfig:
     # Stage 2: LoRA + SFT
     sft_micro_batch_size: int = 4
     sft_grad_accum_steps: int = 8
+    sft_dynamic_token_budget: int = 0
+    sft_max_micro_batch_size: int = 16
     sft_total_steps: int = 3500
     sft_warmup_steps: int = 150
     sft_lr: float = 2e-4

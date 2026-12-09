@@ -704,3 +704,65 @@ def test_stage1_reset_cursor_wsd_extension_and_4k_rope_resume(tmp_path: Path):
     assert muon_lr_end == pytest.approx(
         cfg_1c.train.pretrain_muon_lr * cfg_1c.train.pretrain_min_lr_ratio, rel=1e-4
     )
+
+
+def test_stage2_sft_dynamic_token_budget_packing_and_resume(tmp_path: Path):
+    """Verify intra-step length-sorted token-budget micro-batching and exact cursor resume."""
+    from myllm.train.sft import _pack_sorted_microbatches
+
+    # 1) Unit check of greedy length-sorted packing invariants
+    dummy_items = [{"input_ids": torch.zeros(L, dtype=torch.long)} for L in (6, 30, 8, 28, 7, 15, 14, 6)]
+    groups = _pack_sorted_microbatches(dummy_items, max_padded_tokens=64, max_mb_size=4)
+    assert sum(len(g) for g in groups) == len(dummy_items)
+    for g in groups:
+        assert len(g) <= 4
+        max_len = max(int(x["input_ids"].shape[0]) for x in g)
+        assert len(g) == 1 or max_len * len(g) <= 64
+    # Longest items (30, 28) should land together in group 0
+    assert sorted([int(x["input_ids"].shape[0]) for x in groups[0]], reverse=True) == [30, 28]
+
+    # 2) End-to-end SFT training + checkpoint resume from legacy fixed-batch step -> dynamic token budget
+    pre_ds = _SyntheticPretrainDataset(n_samples=16, seq_len=16, seed=61)
+    cfg = _small_app_config(
+        tmp_path,
+        pretrain_total_steps=2,
+        pretrain_warmup_steps=1,
+        pretrain_save_interval=2,
+        sft_micro_batch_size=2,
+        sft_grad_accum_steps=3,  # eff_batch = 6
+        sft_total_steps=4,
+        sft_warmup_steps=1,
+        sft_save_interval=2,
+        sft_replay_ratio=0.0,
+    )
+    PretrainTrainer(cfg, train_dataset=pre_ds).train()
+
+    # Build variable-length SFT samples (lengths 8..32)
+    g = torch.Generator().manual_seed(1234)
+    var_recs = []
+    for i in range(40):
+        L = 8 + (i % 4) * 8
+        inp = torch.randint(8, 256, (L,), generator=g).tolist()
+        inp[0] = 3
+        inp[-1] = 4
+        lbl = [-100] * (L // 2) + inp[L // 2 :]
+        var_recs.append({"input_ids": inp, "labels": lbl})
+    sft_ds = SFTDataset(var_recs, max_seq_len=32, pad_to_max_len=False)
+
+    # Run steps 1..2 with legacy fixed micro-batching (cursor -> 12)
+    t1 = SFTTrainer(cfg, max_steps=2, train_dataset=sft_ds)
+    res1 = t1.train()
+    assert res1["global_step"] == 2
+    assert t1.dataset_cursor == 12
+
+    # Resume steps 3..4 with intra-step dynamic token budget enabled (same eff_batch=6 -> cursor 24)
+    cfg.train.sft_dynamic_token_budget = 64
+    cfg.train.sft_max_micro_batch_size = 6
+    t2 = SFTTrainer(cfg, resume="auto", train_dataset=sft_ds)
+    assert t2.global_step == 2
+    assert t2.dataset_cursor == 12
+    res2 = t2.train()
+    assert res2["global_step"] == 4
+    assert t2.dataset_cursor == 24
+    assert (tmp_path / "checkpoints/stage2/final/adapter/adapter_model.safetensors").exists()
+    assert all(np.isfinite(m["loss"]) for m in t2.metrics_history)

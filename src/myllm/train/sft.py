@@ -5,7 +5,7 @@ import json
 import logging
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 import warnings
 
 import torch
@@ -58,6 +58,41 @@ def _guard_flash_causal_only(mcfg: Any, model: Optional[torch.nn.Module] = None)
         warnings.warn(msg, UserWarning, stacklevel=3)
         for t in targets:
             t.use_flash_causal_only = False
+
+
+def _raw_items_collate(batch: Sequence[Dict[str, torch.Tensor]]) -> Dict[str, Any]:
+    """Pass raw variable-length samples through `CursorDataLoader` while exposing batch size."""
+    return {"_len": torch.empty(len(batch), dtype=torch.uint8), "items": list(batch)}
+
+
+def _pack_sorted_microbatches(
+    items: Sequence[Dict[str, torch.Tensor]],
+    max_padded_tokens: int,
+    max_mb_size: int,
+) -> List[List[Dict[str, torch.Tensor]]]:
+    """
+    Sort one optimizer step's samples descending by sequence length and greedily pack them
+    into VRAM-bounded micro-batches so long 4K samples never bloat short QA samples.
+    """
+    ordered = sorted(items, key=lambda x: int(x["input_ids"].shape[0]), reverse=True)
+    budget = max(1, int(max_padded_tokens))
+    cap = max(1, int(max_mb_size))
+    groups: List[List[Dict[str, torch.Tensor]]] = []
+    cur: List[Dict[str, torch.Tensor]] = []
+    cur_max = 0
+    for item in ordered:
+        seq_len = int(item["input_ids"].shape[0])
+        new_max = max(cur_max, seq_len)
+        if cur and (len(cur) >= cap or new_max * (len(cur) + 1) > budget):
+            groups.append(cur)
+            cur = [item]
+            cur_max = seq_len
+        else:
+            cur.append(item)
+            cur_max = new_max
+    if cur:
+        groups.append(cur)
+    return groups
 
 
 class SFTTrainer:
@@ -255,15 +290,31 @@ class SFTTrainer:
             self.tokenizer = BilingualTokenizer.load(self.dcfg.tokenizer_dir) if tok_json.exists() else None
 
         self._collate_fn = partial(sft_collate_fn, pad_token_id=self.mcfg.pad_token_id)
-        self.cursor_loader = CursorDataLoader(
-            self.train_dataset,
-            batch_size=self.tcfg.sft_micro_batch_size,
-            collate_fn=self._collate_fn,
-            seed=self.tcfg.seed,
-            epoch=self.epoch,
-            cursor=self.dataset_cursor,
-            shuffle=True,
+        self._dynamic_token_budget = max(0, int(getattr(self.tcfg, "sft_dynamic_token_budget", 0)))
+        self._dynamic_max_mb = max(1, int(getattr(self.tcfg, "sft_max_micro_batch_size", 16)))
+        self._eff_batch_size = max(
+            1, int(self.tcfg.sft_micro_batch_size) * max(1, int(self.tcfg.sft_grad_accum_steps))
         )
+        if self._dynamic_token_budget > 0:
+            self.cursor_loader = CursorDataLoader(
+                self.train_dataset,
+                batch_size=self._eff_batch_size,
+                collate_fn=_raw_items_collate,
+                seed=self.tcfg.seed,
+                epoch=self.epoch,
+                cursor=self.dataset_cursor,
+                shuffle=True,
+            )
+        else:
+            self.cursor_loader = CursorDataLoader(
+                self.train_dataset,
+                batch_size=self.tcfg.sft_micro_batch_size,
+                collate_fn=self._collate_fn,
+                seed=self.tcfg.seed,
+                epoch=self.epoch,
+                cursor=self.dataset_cursor,
+                shuffle=True,
+            )
 
     def _save_checkpoint(self, is_final: bool = False) -> Path:
         ckpt_dir = self.ckpt_mgr.save_checkpoint(
@@ -363,7 +414,7 @@ class SFTTrainer:
                 sum_exp_loops = 0.0
                 sum_mgah_conf = 0.0
                 sum_mgah_corr = 0.0
-                mgah_count = 0
+                mgah_weight_sum = 0.0
                 per_loop_ce_acc = None
                 exit_probs_acc = None
                 moe_loads_acc = None
@@ -372,11 +423,31 @@ class SFTTrainer:
                 gate_means_acc = None
                 step_tokens = 0
 
-                for _ in range(accum_steps):
-                    batch, new_epoch, new_cursor = self.cursor_loader.next_batch()
+                if self._dynamic_token_budget > 0:
+                    raw_step, new_epoch, new_cursor = self.cursor_loader.next_batch()
                     self.epoch = new_epoch
                     self.dataset_cursor = new_cursor
+                    raw_items: List[Dict[str, torch.Tensor]] = raw_step["items"]
+                    total_items = max(1, len(raw_items))
+                    packed_groups = _pack_sorted_microbatches(
+                        raw_items,
+                        max_padded_tokens=self._dynamic_token_budget,
+                        max_mb_size=self._dynamic_max_mb,
+                    )
+                    micro_batches = [
+                        (self._collate_fn(grp), float(len(grp)) / float(total_items))
+                        for grp in packed_groups
+                    ]
+                else:
+                    fixed_w = 1.0 / float(accum_steps)
+                    micro_batches = []
+                    for _ in range(accum_steps):
+                        batch, new_epoch, new_cursor = self.cursor_loader.next_batch()
+                        self.epoch = new_epoch
+                        self.dataset_cursor = new_cursor
+                        micro_batches.append((batch, fixed_w))
 
+                for batch, mb_weight in micro_batches:
                     input_ids = batch["input_ids"].to(self.device, non_blocking=True)
                     labels = batch["labels"].to(self.device, non_blocking=True)
                     doc_ids = batch["doc_ids"].to(self.device, non_blocking=True)
@@ -397,31 +468,31 @@ class SFTTrainer:
                             update_mgah_ema=False,
                         )
                     assert out.loss is not None
-                    (out.loss / float(accum_steps)).backward()
+                    (out.loss * mb_weight).backward()
 
-                    sum_loss += float(out.loss.item())
-                    sum_ce += float(out.ce_loss.item()) if out.ce_loss is not None else 0.0
-                    sum_aux += float(out.aux_loss.item())
-                    sum_z += float(out.z_loss.item())
-                    sum_kl += float(out.kl_loss.item())
-                    sum_exp_loops += float(out.expected_loops.item())
+                    sum_loss += mb_weight * float(out.loss.item())
+                    sum_ce += mb_weight * (float(out.ce_loss.item()) if out.ce_loss is not None else 0.0)
+                    sum_aux += mb_weight * float(out.aux_loss.item())
+                    sum_z += mb_weight * float(out.z_loss.item())
+                    sum_kl += mb_weight * float(out.kl_loss.item())
+                    sum_exp_loops += mb_weight * float(out.expected_loops.item())
                     if out.mgah_mem_conf is not None and out.mgah_exit_corr is not None:
-                        sum_mgah_conf += float(out.mgah_mem_conf.item())
-                        sum_mgah_corr += float(out.mgah_exit_corr.item())
-                        mgah_count += 1
+                        sum_mgah_conf += mb_weight * float(out.mgah_mem_conf.item())
+                        sum_mgah_corr += mb_weight * float(out.mgah_exit_corr.item())
+                        mgah_weight_sum += mb_weight
 
                     if out.per_loop_ce is not None:
-                        t = out.per_loop_ce.detach().cpu().float()
+                        t = out.per_loop_ce.detach().cpu().float() * mb_weight
                         per_loop_ce_acc = t if per_loop_ce_acc is None else (per_loop_ce_acc + t)
-                    ep = out.exit_probs.detach().cpu().float()
+                    ep = out.exit_probs.detach().cpu().float() * mb_weight
                     exit_probs_acc = ep if exit_probs_acc is None else (exit_probs_acc + ep)
-                    ml = out.moe_loads.detach().cpu().float()
+                    ml = out.moe_loads.detach().cpu().float() * mb_weight
                     moe_loads_acc = ml if moe_loads_acc is None else (moe_loads_acc + ml)
-                    re = out.router_entropy.detach().cpu().float()
+                    re = out.router_entropy.detach().cpu().float() * mb_weight
                     router_ent_acc = re if router_ent_acc is None else (router_ent_acc + re)
-                    hd = out.hidden_delta.detach().cpu().float()
+                    hd = out.hidden_delta.detach().cpu().float() * mb_weight
                     hidden_delta_acc = hd if hidden_delta_acc is None else (hidden_delta_acc + hd)
-                    gm = out.gate_means.detach().cpu().float()
+                    gm = out.gate_means.detach().cpu().float() * mb_weight
                     gate_means_acc = gm if gate_means_acc is None else (gate_means_acc + gm)
 
                 torch.nn.utils.clip_grad_norm_(self._trainable_params, float(self.tcfg.sft_grad_clip))
@@ -436,7 +507,6 @@ class SFTTrainer:
                 lr_val = float(self.optimizer.param_groups[0]["lr"])
                 vram_alloc, vram_peak = get_vram_gb(self.device)
 
-                inv_acc = 1.0 / float(accum_steps)
                 metrics: Dict[str, Any] = {
                     "stage": 2,
                     "step": self.global_step,
@@ -444,27 +514,27 @@ class SFTTrainer:
                     "epoch": self.epoch,
                     "dataset_cursor": self.dataset_cursor,
                     "phase": "SFT",
-                    "loss": sum_loss * inv_acc,
-                    "ce_loss": sum_ce * inv_acc,
-                    "aux_loss": sum_aux * inv_acc,
-                    "z_loss": sum_z * inv_acc,
-                    "kl_loss": sum_kl * inv_acc,
-                    "per_loop_ce": (per_loop_ce_acc * inv_acc).tolist() if per_loop_ce_acc is not None else [],
-                    "exit_probs": (exit_probs_acc * inv_acc).tolist() if exit_probs_acc is not None else [],
-                    "expected_loops": sum_exp_loops * inv_acc,
-                    "moe_loads": (moe_loads_acc * inv_acc).tolist() if moe_loads_acc is not None else [],
-                    "router_entropy": (router_ent_acc * inv_acc).tolist() if router_ent_acc is not None else [],
-                    "hidden_delta": (hidden_delta_acc * inv_acc).tolist() if hidden_delta_acc is not None else [],
-                    "gate_means": (gate_means_acc * inv_acc).tolist() if gate_means_acc is not None else [],
+                    "loss": sum_loss,
+                    "ce_loss": sum_ce,
+                    "aux_loss": sum_aux,
+                    "z_loss": sum_z,
+                    "kl_loss": sum_kl,
+                    "per_loop_ce": per_loop_ce_acc.tolist() if per_loop_ce_acc is not None else [],
+                    "exit_probs": exit_probs_acc.tolist() if exit_probs_acc is not None else [],
+                    "expected_loops": sum_exp_loops,
+                    "moe_loads": moe_loads_acc.tolist() if moe_loads_acc is not None else [],
+                    "router_entropy": router_ent_acc.tolist() if router_ent_acc is not None else [],
+                    "hidden_delta": hidden_delta_acc.tolist() if hidden_delta_acc is not None else [],
+                    "gate_means": gate_means_acc.tolist() if gate_means_acc is not None else [],
                     "lr": lr_val,
                     "vram_allocated_gb": vram_alloc,
                     "vram_peak_gb": vram_peak,
                     "tokens_per_sec": float(step_tokens) / elapsed,
                     "timestamp": time.time(),
                 }
-                if mgah_count > 0:
-                    metrics["mgah_mem_conf"] = sum_mgah_conf / float(mgah_count)
-                    metrics["mgah_exit_corr"] = sum_mgah_corr / float(mgah_count)
+                if mgah_weight_sum > 0.0:
+                    metrics["mgah_mem_conf"] = sum_mgah_conf / mgah_weight_sum
+                    metrics["mgah_exit_corr"] = sum_mgah_corr / mgah_weight_sum
 
                 if self.global_step % eval_interval == 0:
                     val_loss = self.evaluate()
