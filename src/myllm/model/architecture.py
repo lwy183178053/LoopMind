@@ -1957,6 +1957,7 @@ class MyLLMLoopMoE(nn.Module):
         repetition_window: int = 0,
         context_penalty_tokens: Optional[Sequence[int]] = None,
         protected_token_ids: Optional[Sequence[int]] = None,
+        think_end_token_id: Optional[int] = None,
     ) -> int:
         next_logits = logits[0].float().clone()
         vocab_limit = next_logits.numel()
@@ -2016,19 +2017,27 @@ class MyLLMLoopMoE(nn.Module):
 
         ngram_n = int(no_repeat_ngram_size)
         if ngram_n >= 2 and len(generated_history) >= ngram_n - 1:
+            # Never let `<think>...</think>` tokens hard-ban identical tool names, JSON keys, or
+            # final answers emitted after `</think>` (e.g., `get_current_time` in think -> tool_call).
+            ngram_history = generated_history
+            if think_end_token_id is not None and think_end_token_id in generated_history:
+                last_end = len(generated_history) - 1 - generated_history[::-1].index(think_end_token_id)
+                ngram_history = generated_history[last_end + 1 :]
             prefix_len = ngram_n - 1
-            suffix = tuple(generated_history[-prefix_len:])
-            banned_tokens = {
-                generated_history[i + prefix_len]
-                for i in range(len(generated_history) - prefix_len)
-                if tuple(generated_history[i : i + prefix_len]) == suffix
-            }
-            if ctx_tokens and len(ctx_tokens) >= ngram_n:
-                for i in range(len(ctx_tokens) - prefix_len):
-                    if tuple(ctx_tokens[i : i + prefix_len]) == suffix:
-                        cand_tok = ctx_tokens[i + prefix_len]
-                        if cand_tok not in protected:
-                            banned_tokens.add(cand_tok)
+            banned_tokens: set[int] = set()
+            if len(ngram_history) >= prefix_len:
+                suffix = tuple(ngram_history[-prefix_len:])
+                banned_tokens = {
+                    ngram_history[i + prefix_len]
+                    for i in range(len(ngram_history) - prefix_len)
+                    if tuple(ngram_history[i : i + prefix_len]) == suffix
+                }
+                if ctx_tokens and len(ctx_tokens) >= ngram_n:
+                    for i in range(len(ctx_tokens) - prefix_len):
+                        if tuple(ctx_tokens[i : i + prefix_len]) == suffix:
+                            cand_tok = ctx_tokens[i + prefix_len]
+                            if cand_tok not in protected:
+                                banned_tokens.add(cand_tok)
             valid_banned = [
                 tid for tid in banned_tokens if 0 <= tid < vocab_limit and tid not in protected
             ]
@@ -2147,6 +2156,7 @@ class MyLLMLoopMoE(nn.Module):
                     repetition_window=repetition_window,
                     context_penalty_tokens=context_penalty_tokens,
                     protected_token_ids=protected_ids,
+                    think_end_token_id=int(getattr(self.config, "think_end_token_id", 7)),
                 )
                 if next_id in stop_ids:
                     break
@@ -2245,6 +2255,7 @@ class MyLLMLoopMoE(nn.Module):
                     repetition_window=repetition_window,
                     context_penalty_tokens=context_penalty_tokens,
                     protected_token_ids=protected_ids,
+                    think_end_token_id=int(getattr(self.config, "think_end_token_id", 7)),
                 )
                 if next_id in stop_ids:
                     break

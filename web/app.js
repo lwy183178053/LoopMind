@@ -385,92 +385,168 @@
 
   function renderTraceStepsHtml(trace, isStreaming, hasVisibleAnswer) {
     if (!Array.isArray(trace) || trace.length === 0) return "";
-    let html = '<div class="agent-trace">';
+
+    const visibleSteps = [];
+    let thinkChars = 0;
+    let firstPreview = "";
+    const toolSteps = [];
+    let hasLiveThink = false;
+    let hasRunningTool = false;
+    let hasUnclosedThink = false;
+    let hasToolErr = false;
+    let totalToolMs = 0;
+
     for (let i = 0; i < trace.length; i++) {
       const step = trace[i];
       if (!step) continue;
-
       if (step.type === "think") {
-        const text = String(step.text || "");
-        const trimmed = text.trim();
+        const trimmed = String(step.text || "").trim();
         const isLive = Boolean(isStreaming && !step.closed && i === trace.length - 1);
         const isUnclosed = Boolean(!isStreaming && !step.closed);
         if (!isLive && !trimmed) continue;
-
-        const cls =
-          "trace-step trace-think" +
-          (isLive ? " is-streaming" : "") +
-          (isUnclosed ? " is-unclosed" : "");
-        const shouldOpen = isLive || (isUnclosed && !hasVisibleAnswer);
-        const title = isLive
-          ? "正在深度思考..."
-          : (isUnclosed ? "深度思考（未闭合）" : "已深度思考");
-        const preview = !shouldOpen && trimmed ? trimmed.replace(/\s+/g, " ").slice(0, 48) : "";
-        const meta = trimmed ? (trimmed.length + " 字") : "";
-        html +=
-          '<details class="' + cls + '"' + (shouldOpen ? " open" : "") + ">" +
-          '<summary class="trace-summary">' +
-            '<span class="trace-summary-left">' +
-              '<span class="trace-chevron">▸</span>' +
-              '<span class="trace-status-dot"></span>' +
-              '<span class="trace-title">' + title + "</span>" +
-              (preview ? '<span class="trace-preview">' + escapeHtml(preview) + "</span>" : "") +
-            "</span>" +
-            (meta ? '<span class="trace-meta">' + escapeHtml(meta) + "</span>" : "") +
-          "</summary>" +
-          '<div class="trace-body"><div class="trace-think-text">' +
-            escapeHtml(trimmed) +
-            (isLive ? '<span class="streaming-caret"></span>' : "") +
-          "</div></div>" +
-          "</details>";
+        thinkChars += trimmed.length;
+        if (!firstPreview && trimmed) {
+          firstPreview = trimmed.replace(/\s+/g, " ").slice(0, 44);
+        }
+        if (isLive) hasLiveThink = true;
+        if (isUnclosed) hasUnclosedThink = true;
+        visibleSteps.push({ kind: "think", step, trimmed, isLive, isUnclosed });
       } else if (step.type === "tool") {
         const tname = String(step.name || "tool");
         const label = TOOL_LABELS[tname] || tname;
         const isRunning = step.status === "running";
         const isErr = step.status === "error";
-        const cls =
-          "trace-step trace-tool" +
-          (isRunning ? " is-running" : (isErr ? " is-err" : " is-ok"));
-        const title = isRunning
-          ? ("正在调用 " + label + "...")
-          : (isErr ? (label + " 失败") : ("已调用 " + label));
+        if (isRunning) hasRunningTool = true;
+        if (isErr) hasToolErr = true;
+        if (typeof step.duration_ms === "number" && !isRunning) {
+          totalToolMs += step.duration_ms;
+        }
         const preview = formatToolPreview(tname, step.arguments);
-        const meta = !isRunning && typeof step.duration_ms === "number"
+        if (!firstPreview && preview) firstPreview = preview;
+        toolSteps.push({ tname, label, isRunning, isErr, preview });
+        visibleSteps.push({ kind: "tool", step, tname, label, isRunning, isErr, preview });
+      }
+    }
+
+    if (visibleSteps.length === 0) return "";
+
+    const hasThink = visibleSteps.some((s) => s.kind === "think");
+    const hasTools = toolSteps.length > 0;
+    const isActive = Boolean(isStreaming && (hasLiveThink || hasRunningTool || !hasVisibleAnswer));
+    const shouldOpen = isActive || (hasUnclosedThink && !hasVisibleAnswer);
+
+    let masterTitle = "";
+    if (hasRunningTool) {
+      const activeTool = toolSteps.find((t) => t.isRunning) || toolSteps[toolSteps.length - 1];
+      masterTitle = "正在思考 · 调用 " + activeTool.label + "...";
+    } else if (hasLiveThink) {
+      masterTitle = hasTools ? ("正在深度思考（已调用 " + toolSteps.length + " 次工具）...") : "正在深度思考...";
+    } else if (hasThink && hasTools) {
+      const toolSummary = toolSteps.length === 1
+        ? toolSteps[0].label
+        : (toolSteps.length + " 次工具");
+      masterTitle = "已深度思考 · 调用了 " + toolSummary;
+    } else if (hasTools) {
+      masterTitle = toolSteps.length === 1
+        ? (hasToolErr ? (toolSteps[0].label + " 调用失败") : ("已调用 " + toolSteps[0].label))
+        : ("已调用 " + toolSteps.length + " 次工具");
+    } else {
+      masterTitle = hasUnclosedThink ? "深度思考（未闭合）" : "已深度思考";
+    }
+
+    const metaParts = [];
+    if (thinkChars > 0) metaParts.push(thinkChars + " 字");
+    if (hasTools) {
+      if (toolSteps.length > 1) metaParts.push(toolSteps.length + " 次工具");
+      if (!hasRunningTool && totalToolMs > 0) {
+        metaParts.push(totalToolMs < 1000 ? (Math.round(totalToolMs) + " ms") : ((totalToolMs / 1000).toFixed(2) + " s"));
+      }
+    }
+    const metaText = metaParts.join(" · ");
+
+    const masterCls =
+      "trace-master" +
+      (isActive ? " is-live" : "") +
+      (!isActive && hasToolErr ? " has-err" : "") +
+      (!isActive && !hasToolErr && hasUnclosedThink ? " is-unclosed" : "") +
+      (!isActive && !hasToolErr && !hasUnclosedThink && hasTools ? " has-ok-tools" : "");
+
+    let innerHtml = "";
+    for (let i = 0; i < visibleSteps.length; i++) {
+      const item = visibleSteps[i];
+      if (item.kind === "think") {
+        innerHtml +=
+          '<div class="trace-inline-think' + (item.isLive ? " is-streaming" : "") + '">' +
+            '<div class="trace-think-text">' +
+              escapeHtml(item.trimmed) +
+              (item.isLive ? '<span class="streaming-caret"></span>' : "") +
+            "</div>" +
+          "</div>";
+      } else {
+        const step = item.step;
+        const toolCls =
+          "trace-inline-tool" +
+          (item.isRunning ? " is-running" : (item.isErr ? " is-err" : " is-ok"));
+        const toolTitle = item.isRunning
+          ? ("正在调用 " + item.label + "...")
+          : (item.isErr ? (item.label + " 失败") : ("已调用 " + item.label));
+        const toolMeta = !item.isRunning && typeof step.duration_ms === "number"
           ? (step.duration_ms < 1000 ? (Math.round(step.duration_ms) + " ms") : ((step.duration_ms / 1000).toFixed(2) + " s"))
-          : (isRunning ? "执行中" : "");
+          : (item.isRunning ? "执行中" : "");
         let argsPretty = "{}";
         try {
           argsPretty = JSON.stringify(step.arguments || {}, null, 2);
         } catch (_) {}
 
-        html +=
-          '<details class="' + cls + '">' +
-          '<summary class="trace-summary">' +
+        innerHtml +=
+          '<details class="' + toolCls + '"' + (item.isRunning || item.isErr ? " open" : "") + ">" +
+          '<summary class="trace-inline-tool-summary">' +
             '<span class="trace-summary-left">' +
               '<span class="trace-chevron">▸</span>' +
               '<span class="trace-status-dot"></span>' +
-              '<span class="trace-title">' + escapeHtml(title) + "</span>" +
-              (preview ? '<span class="trace-preview">' + escapeHtml(preview) + "</span>" : "") +
+              '<span class="trace-tool-name">' + escapeHtml(toolTitle) + "</span>" +
+              (item.preview ? '<span class="trace-preview">' + escapeHtml(item.preview) + "</span>" : "") +
             "</span>" +
-            (meta ? '<span class="trace-meta">' + escapeHtml(meta) + "</span>" : "") +
+            (toolMeta ? '<span class="trace-meta">' + escapeHtml(toolMeta) + "</span>" : "") +
           "</summary>" +
-          '<div class="trace-body">' +
+          '<div class="trace-inline-tool-body">' +
             '<div class="trace-tool-section">' +
-              '<div class="trace-tool-label">调用参数 · ' + escapeHtml(tname) + "</div>" +
+              '<div class="trace-tool-label">调用参数 · ' + escapeHtml(item.tname) + "</div>" +
               '<pre class="trace-tool-pre">' + escapeHtml(argsPretty) + "</pre>" +
             "</div>" +
             (step.result !== undefined
               ? '<div class="trace-tool-section">' +
                   '<div class="trace-tool-label">返回结果</div>' +
-                  renderToolResultHtml(tname, step.result) +
+                  renderToolResultHtml(item.tname, step.result) +
                 "</div>"
               : "") +
           "</div>" +
           "</details>";
       }
     }
-    html += "</div>";
-    return html;
+
+    const previewHtml = !shouldOpen && firstPreview
+      ? '<span class="trace-preview">' + escapeHtml(firstPreview) + "</span>"
+      : "";
+
+    return (
+      '<div class="agent-trace">' +
+        '<details class="' + masterCls + '"' + (shouldOpen ? " open" : "") + ">" +
+          '<summary class="trace-summary trace-master-summary">' +
+            '<span class="trace-summary-left">' +
+              '<span class="trace-chevron">▸</span>' +
+              '<span class="trace-status-dot"></span>' +
+              '<span class="trace-title">' + escapeHtml(masterTitle) + "</span>" +
+              previewHtml +
+            "</span>" +
+            (metaText ? '<span class="trace-meta">' + escapeHtml(metaText) + "</span>" : "") +
+          "</summary>" +
+          '<div class="trace-master-body">' +
+            '<div class="trace-timeline">' + innerHtml + "</div>" +
+          "</div>" +
+        "</details>" +
+      "</div>"
+    );
   }
 
   function renderMessageRichHtml(msg, isStreaming) {

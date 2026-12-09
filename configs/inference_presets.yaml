@@ -17,7 +17,7 @@ default:
       top_k: 40
       repetition_penalty: 1.15
       frequency_penalty: 0.15
-      no_repeat_ngram_size: 4
+      no_repeat_ngram_size: 0
       max_new_tokens: 256
     medium:
       label: "均衡"
@@ -28,7 +28,7 @@ default:
       top_k: 50
       repetition_penalty: 1.15
       frequency_penalty: 0.15
-      no_repeat_ngram_size: 4
+      no_repeat_ngram_size: 0
       max_new_tokens: 512
     high:
       label: "深度"
@@ -39,11 +39,11 @@ default:
       top_k: 50
       repetition_penalty: 1.15
       frequency_penalty: 0.15
-      no_repeat_ngram_size: 4
+      no_repeat_ngram_size: 0
       max_new_tokens: 1024
 
 models:
-  # V1 正式小模型（LoopMind-325M · 3.15B + 4K→8K；已基于 Stage 3 DPO final 在本地 RTX 5070 实测标定）
+  # V1 正式小模型（LoopMind-325M · 3.15B + 4K→8K；已基于全参 SFT + all-linear LoRA DPO final 在本地 RTX 5070 实测标定）
   LoopMind-325M:
     match:
       model_name: LoopMind-325M
@@ -55,36 +55,36 @@ models:
     presets:
       low:
         label: "快速"
-        summary: "轻量循环快速响应（实测均值 ~3.3 轮，~110 tok/s）"
-        early_exit_threshold: 0.64
-        temperature: 0.55
-        top_p: 0.88
+        summary: "轻量循环快速响应（实测均值 ~3.3 轮，~92 tok/s）"
+        early_exit_threshold: 0.66
+        temperature: 0.45
+        top_p: 0.85
         top_k: 40
-        repetition_penalty: 1.18
-        frequency_penalty: 0.2
-        no_repeat_ngram_size: 4
+        repetition_penalty: 1.15
+        frequency_penalty: 0.15
+        no_repeat_ngram_size: 0
         max_new_tokens: 512
       medium:
         label: "均衡"
-        summary: "速度与准确度均衡（默认，实测均值 ~3.75 轮，~98 tok/s）"
-        early_exit_threshold: 0.72
-        temperature: 0.65
+        summary: "速度与准确度均衡（默认，实测均值 ~3.7 轮，~90 tok/s）"
+        early_exit_threshold: 0.74
+        temperature: 0.70
         top_p: 0.90
         top_k: 50
-        repetition_penalty: 1.15
-        frequency_penalty: 0.15
-        no_repeat_ngram_size: 4
+        repetition_penalty: 1.18
+        frequency_penalty: 0.20
+        no_repeat_ngram_size: 0
         max_new_tokens: 1024
       high:
         label: "深度"
-        summary: "充分循环深度推理（实测均值 ~4.0 轮，~98 tok/s）"
-        early_exit_threshold: 0.84
-        temperature: 0.55
+        summary: "充分循环深度推理（实测均值 ~3.9 轮，~74 tok/s）"
+        early_exit_threshold: 0.85
+        temperature: 0.60
         top_p: 0.92
-        top_k: 50
-        repetition_penalty: 1.15
-        frequency_penalty: 0.15
-        no_repeat_ngram_size: 4
+        top_k: 60
+        repetition_penalty: 1.18
+        frequency_penalty: 0.18
+        no_repeat_ngram_size: 0
         max_new_tokens: 2048
 
   # V2 正式大模型（LoopMind-2.6B-v2 · 22B + 64K→128K；待 V2 Stage 3 DPO 完成后实测覆盖标定）
@@ -106,7 +106,7 @@ models:
         top_k: 40
         repetition_penalty: 1.12
         frequency_penalty: 0.10
-        no_repeat_ngram_size: 4
+        no_repeat_ngram_size: 0
         max_new_tokens: 1024
       medium:
         label: "均衡"
@@ -117,7 +117,7 @@ models:
         top_k: 50
         repetition_penalty: 1.12
         frequency_penalty: 0.10
-        no_repeat_ngram_size: 4
+        no_repeat_ngram_size: 0
         max_new_tokens: 2048
       high:
         label: "深度"
@@ -128,5 +128,5 @@ models:
         top_k: 50
         repetition_penalty: 1.10
         frequency_penalty: 0.10
-        no_repeat_ngram_size: 4
+        no_repeat_ngram_size: 0
         max_new_tokens: 4096

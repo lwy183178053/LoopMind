@@ -457,5 +457,5 @@ def format_tool_response_message(tool_outputs: Sequence[Dict[str, Any]]) -> str:
             {"name": o["name"], "result": o["result"]}
             for o in tool_outputs
         ]
-    body = json.dumps(payload, ensure_ascii=False)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return f"<tool_response>\n{body}\n</tool_response>"

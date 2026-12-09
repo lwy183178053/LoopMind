@@ -56,16 +56,16 @@ BENCHMARK_CONVERSATIONS: List[List[Dict[str, str]]] = [
 
 SAMPLING_CANDIDATES: Dict[str, List[Dict[str, Any]]] = {
     "low": [
-        {"temperature": 0.45, "top_p": 0.85, "top_k": 40, "repetition_penalty": 1.15, "frequency_penalty": 0.15, "no_repeat_ngram_size": 4},
-        {"temperature": 0.55, "top_p": 0.88, "top_k": 40, "repetition_penalty": 1.18, "frequency_penalty": 0.20, "no_repeat_ngram_size": 4},
+        {"temperature": 0.45, "top_p": 0.85, "top_k": 40, "repetition_penalty": 1.15, "frequency_penalty": 0.15, "no_repeat_ngram_size": 0},
+        {"temperature": 0.55, "top_p": 0.88, "top_k": 40, "repetition_penalty": 1.18, "frequency_penalty": 0.20, "no_repeat_ngram_size": 0},
     ],
     "medium": [
-        {"temperature": 0.65, "top_p": 0.90, "top_k": 50, "repetition_penalty": 1.15, "frequency_penalty": 0.15, "no_repeat_ngram_size": 4},
-        {"temperature": 0.70, "top_p": 0.90, "top_k": 50, "repetition_penalty": 1.18, "frequency_penalty": 0.20, "no_repeat_ngram_size": 4},
+        {"temperature": 0.65, "top_p": 0.90, "top_k": 50, "repetition_penalty": 1.15, "frequency_penalty": 0.15, "no_repeat_ngram_size": 0},
+        {"temperature": 0.70, "top_p": 0.90, "top_k": 50, "repetition_penalty": 1.18, "frequency_penalty": 0.20, "no_repeat_ngram_size": 0},
     ],
     "high": [
-        {"temperature": 0.55, "top_p": 0.92, "top_k": 50, "repetition_penalty": 1.15, "frequency_penalty": 0.15, "no_repeat_ngram_size": 4},
-        {"temperature": 0.60, "top_p": 0.92, "top_k": 60, "repetition_penalty": 1.18, "frequency_penalty": 0.18, "no_repeat_ngram_size": 4},
+        {"temperature": 0.55, "top_p": 0.92, "top_k": 50, "repetition_penalty": 1.15, "frequency_penalty": 0.15, "no_repeat_ngram_size": 0},
+        {"temperature": 0.60, "top_p": 0.92, "top_k": 60, "repetition_penalty": 1.18, "frequency_penalty": 0.18, "no_repeat_ngram_size": 0},
     ],
 }
 

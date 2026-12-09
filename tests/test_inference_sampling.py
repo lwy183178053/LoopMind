@@ -319,3 +319,21 @@ def test_multi_turn_context_penalty_blocks_prior_assistant_echo() -> None:
         protected_token_ids={0, 1, 2, 3, 4, 5, 6, 7},
     )
     assert tok_ng == 15
+
+
+def test_ngram_ban_resets_after_think_end_preserving_tool_names() -> None:
+    """Mentioning a tool name inside `<think>...</think>` must never ban emitting it in `<tool_call>`."""
+    # History: [get=10, _=11, cur=12, rent=13] inside <think>, then </think>=7, then [10, 11, 12] in <tool_call>
+    logits = torch.full((1, 20), -10.0)
+    logits[0, 13] = 5.0  # intended next token 'rent'
+    logits[0, 14] = 2.0  # bogus fallback 'sors'
+    tok_after_think = MyLLMLoopMoE._sample_next_token(
+        logits,
+        generated_history=[10, 11, 12, 13, 7, 10, 11, 12],
+        temperature=0.0,
+        top_p=1.0,
+        repetition_penalty=1.0,
+        no_repeat_ngram_size=4,
+        think_end_token_id=7,
+    )
+    assert tok_after_think == 13
