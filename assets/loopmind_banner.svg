@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="banner-title banner-desc">
+  <title id="banner-title">LoopMind · 灵环 — Loop-Recurrent MoE Language Model</title>
+  <desc id="banner-desc">Hero banner for LoopMind-1.3B featuring the dual-ring emblem and key specs: 1.30B total / 371.3M active, 2:8:2 x 3 Loops (28L Eq.), 64K to 128K YaRN 2x, 100% Full-Param 4-Stage.</desc>
+  <defs>
+    <linearGradient id="bg-card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120" />
+      <stop offset="55%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+    <radialGradient id="glow-left" cx="18%" cy="48%" r="42%">
+      <stop offset="0%" stop-color="#4d6bfe" stop-opacity="0.28" />
+      <stop offset="60%" stop-color="#22d3ee" stop-opacity="0.07" />
+      <stop offset="100%" stop-color="#0b1120" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow-right" cx="86%" cy="28%" r="36%">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#0b1120" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="ring-primary" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa" />
+      <stop offset="50%" stop-color="#4d6bfe" />
+      <stop offset="100%" stop-color="#22d3ee" />
+    </linearGradient>
+    <linearGradient id="ring-secondary" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#a78bfa" />
+      <stop offset="100%" stop-color="#4d6bfe" />
+    </linearGradient>
+    <linearGradient id="title-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="70%" stop-color="#e0e7ff" />
+      <stop offset="100%" stop-color="#93c5fd" />
+    </linearGradient>
+    <pattern id="subtle-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="0.7" stroke-opacity="0.55" />
+    </pattern>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="2" y="2" width="1196" height="296" rx="18" fill="url(#bg-card)" stroke="#26344d" stroke-width="1.5" />
+  <rect x="2" y="2" width="1196" height="296" rx="18" fill="url(#subtle-grid)" opacity="0.55" />
+  <rect x="2" y="2" width="1196" height="296" rx="18" fill="url(#glow-left)" />
+  <rect x="2" y="2" width="1196" height="296" rx="18" fill="url(#glow-right)" />
+
+  <!-- Top-right subtle tech accent -->
+  <text x="1156" y="42" text-anchor="end" fill="#64748b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" letter-spacing="1.2">OPEN-SOURCE · APACHE-2.0 · V1 ARCHITECTURE</text>
+  <line x1="860" y1="54" x2="1156" y2="54" stroke="#26344d" stroke-width="1" />
+
+  <!-- Dual-Ring LoopMind Emblem (echoing web/index.html) -->
+  <g transform="translate(158, 150)">
+    <!-- Outer orbital dashed ring -->
+    <circle cx="0" cy="0" r="88" fill="none" stroke="#334155" stroke-width="1.2" stroke-dasharray="5 6" />
+    <circle cx="0" cy="0" r="76" fill="#0f172a" fill-opacity="0.72" stroke="#1e293b" stroke-width="1.5" />
+    <!-- Dual interlocking rings -->
+    <circle cx="-22" cy="0" r="44" fill="none" stroke="url(#ring-primary)" stroke-width="8" />
+    <circle cx="22" cy="0" r="44" fill="none" stroke="url(#ring-secondary)" stroke-width="8" stroke-opacity="0.78" />
+    <!-- Inner subtle highlight arc -->
+    <circle cx="-22" cy="0" r="44" fill="none" stroke="#93c5fd" stroke-width="1.5" stroke-opacity="0.45" />
+    <!-- Center core node -->
+    <circle cx="0" cy="0" r="14" fill="#0b1120" stroke="#60a5fa" stroke-width="2" />
+    <circle cx="0" cy="0" r="7" fill="#4d6bfe" />
+    <circle cx="0" cy="0" r="3" fill="#e0f2fe" />
+    <!-- Orbital nodes -->
+    <circle cx="-88" cy="0" r="4" fill="#22d3ee" />
+    <circle cx="88" cy="0" r="4" fill="#a78bfa" />
+    <circle cx="0" cy="-88" r="3.5" fill="#60a5fa" />
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="292" y="108" fill="url(#title-grad)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="48" font-weight="800" letter-spacing="0.5">LoopMind · 灵环</text>
+  <rect x="714" y="75" width="144" height="32" rx="16" fill="#172554" stroke="#3b82f6" stroke-width="1.2" />
+  <text x="786" y="96" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="14" font-weight="700">LoopMind-1.3B</text>
+
+  <text x="294" y="148" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" font-weight="500">Loop-Recurrent MoE · Mini-Engram · MGAH Adaptive Thinking</text>
+  <text x="294" y="176" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5">循环深度推理 × 静态条件记忆 × 细粒度混合专家 — 消费级 12 GB 显卡可部署的纯全参闭环小模型</text>
+
+  <!-- 4 Badge Pills -->
+  <!-- Pill 1: x=284, w=206 -->
+  <g transform="translate(284, 206)">
+    <rect x="0" y="0" width="206" height="52" rx="12" fill="#111c33" stroke="#2563eb" stroke-width="1.2" />
+    <text x="16" y="21" fill="#60a5fa" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">PARAMETERS</text>
+    <text x="16" y="40" fill="#f8fafc" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="700">1.30B / 371.3M Active</text>
+  </g>
+
+  <!-- Pill 2: x=502, w=238 -->
+  <g transform="translate(502, 206)">
+    <rect x="0" y="0" width="238" height="52" rx="12" fill="#0f232e" stroke="#0891b2" stroke-width="1.2" />
+    <text x="16" y="21" fill="#22d3ee" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">RECURRENT TOPOLOGY</text>
+    <text x="16" y="40" fill="#f8fafc" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="700">2:8:2 × 3 Loops (28L Eq.)</text>
+  </g>
+
+  <!-- Pill 3: x=752, w=190 -->
+  <g transform="translate(752, 206)">
+    <rect x="0" y="0" width="190" height="52" rx="12" fill="#1d1836" stroke="#7c3aed" stroke-width="1.2" />
+    <text x="16" y="21" fill="#a78bfa" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">LONG CONTEXT</text>
+    <text x="16" y="40" fill="#f8fafc" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="700">64K → 128K YaRN 2×</text>
+  </g>
+
+  <!-- Pill 4: x=954, w=214 -->
+  <g transform="translate(954, 206)">
+    <rect x="0" y="0" width="214" height="52" rx="12" fill="#0d2621" stroke="#059669" stroke-width="1.2" />
+    <text x="16" y="21" fill="#34d399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">ZERO LORA / PEFT</text>
+    <text x="16" y="40" fill="#f8fafc" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="700">100% Full-Param 4-Stage</text>
+  </g>
+</svg>

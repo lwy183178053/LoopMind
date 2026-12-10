@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="vp-title vp-desc">
+  <title id="vp-title">LoopMind-1.3B Exact Parameter Breakdown and RTX 5070 12 GB Local VRAM Budget</title>
+  <desc id="vp-desc">Left panel shows exact meta-device parameter breakdown totaling 1,302,395,957 (Core MoE 8L 642.3M / 49.3%, Mini-Engram 405.0M / 31.1%, Tied Embed 75.5M / 5.8%, Core Attn 8L 69.2M / 5.3%, Prelude 2L 55.1M / 4.2%, Coda 2L 55.1M / 4.2%, Ctrl/Norm/Exit 0.24M / &lt;0.1%). Right panel shows RTX 5070 12 GB VRAM bars (~2.6 GB BF16 weights, ~4.1 GB at 64K, ~5.6 GB at 128K YaRN 2x, 12 GB cap).</desc>
+  <defs>
+    <linearGradient id="bg-card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+    <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+      <path d="M 30 0 L 0 0 0 30" fill="none" stroke="#1e293b" stroke-width="0.65" stroke-opacity="0.5" />
+    </pattern>
+  </defs>
+
+  <!-- Card Shell -->
+  <rect x="2" y="2" width="1196" height="436" rx="18" fill="url(#bg-card)" stroke="#26344d" stroke-width="1.5" />
+  <rect x="2" y="2" width="1196" height="436" rx="18" fill="url(#grid)" opacity="0.5" />
+
+  <!-- Header -->
+  <text x="36" y="40" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="700">精确参数分解与 RTX 5070 12 GB 本地显存预算</text>
+  <text x="36" y="63" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13">Meta-Device 精确去重总参 1,302,395,957 (1.30B) · Loop-0 KV 复用带来 2.3× KV 显存压缩</text>
+  <line x1="36" y1="76" x2="1164" y2="76" stroke="#1e293b" stroke-width="1.2" />
+
+  <!-- Left Panel: Parameter Breakdown (x=36..620, y=94..414) -->
+  <g transform="translate(36, 94)">
+    <rect x="0" y="0" width="584" height="320" rx="14" fill="#0f172a" stroke="#26344d" stroke-width="1.3" />
+    <text x="20" y="28" fill="#60a5fa" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="700">PARAMETER BREAKDOWN · 1,302,395,957 TOTAL</text>
+    <text x="564" y="28" text-anchor="end" fill="#94a3b8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">BF16 = 2.43 GiB</text>
+
+    <!-- Bar rows: label width 134, bar start x=156, max width=264 (50% = 264px -> 5.28px/%) -->
+    <!-- Row 1: Core MoE 8L 642.3M / 49.3% -->
+    <text x="20" y="64" fill="#e2e8f0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">Core MoE 8L</text>
+    <rect x="156" y="50" width="260" height="18" rx="4" fill="#1e293b" />
+    <rect x="156" y="50" width="256" height="18" rx="4" fill="#6366f1" />
+    <text x="428" y="64" fill="#c7d2fe" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">642.3M (49.3%)</text>
+
+    <!-- Row 2: Mini-Engram 405.0M / 31.1% -->
+    <text x="20" y="96" fill="#e2e8f0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">Mini-Engram</text>
+    <rect x="156" y="82" width="260" height="18" rx="4" fill="#1e293b" />
+    <rect x="156" y="82" width="162" height="18" rx="4" fill="#06b6d4" />
+    <text x="428" y="96" fill="#a5f3fc" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">405.0M (31.1%)</text>
+
+    <!-- Row 3: Tied Embed 75.5M / 5.8% -->
+    <text x="20" y="128" fill="#e2e8f0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">Tied Embed</text>
+    <rect x="156" y="114" width="260" height="18" rx="4" fill="#1e293b" />
+    <rect x="156" y="114" width="32" height="18" rx="4" fill="#3b82f6" />
+    <text x="428" y="128" fill="#bfdbfe" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">75.5M (5.8%)</text>
+
+    <!-- Row 4: Core Attn 8L 69.2M / 5.3% -->
+    <text x="20" y="160" fill="#e2e8f0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">Core Attn 8L</text>
+    <rect x="156" y="146" width="260" height="18" rx="4" fill="#1e293b" />
+    <rect x="156" y="146" width="29" height="18" rx="4" fill="#38bdf8" />
+    <text x="428" y="160" fill="#bae6fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">69.2M (5.3%)</text>
+
+    <!-- Row 5: Prelude 2L 55.1M / 4.2% -->
+    <text x="20" y="192" fill="#e2e8f0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">Prelude 2L</text>
+    <rect x="156" y="178" width="260" height="18" rx="4" fill="#1e293b" />
+    <rect x="156" y="178" width="24" height="18" rx="4" fill="#10b981" />
+    <text x="428" y="192" fill="#a7f3d0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">55.1M (4.2%)</text>
+
+    <!-- Row 6: Coda 2L 55.1M / 4.2% -->
+    <text x="20" y="224" fill="#e2e8f0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">Coda 2L</text>
+    <rect x="156" y="210" width="260" height="18" rx="4" fill="#1e293b" />
+    <rect x="156" y="210" width="24" height="18" rx="4" fill="#34d399" />
+    <text x="428" y="224" fill="#a7f3d0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">55.1M (4.2%)</text>
+
+    <!-- Row 7: Ctrl/Norm/Exit 0.24M / <0.1% -->
+    <text x="20" y="256" fill="#e2e8f0" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12">Ctrl/Norm/Exit</text>
+    <rect x="156" y="242" width="260" height="18" rx="4" fill="#1e293b" />
+    <rect x="156" y="242" width="5" height="18" rx="2" fill="#fbbf24" />
+    <text x="428" y="256" fill="#fde68a" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">0.24M (&lt;0.1%)</text>
+
+    <!-- Bottom Active Params Callout -->
+    <rect x="20" y="274" width="266" height="32" rx="8" fill="#111c33" stroke="#3b82f6" stroke-width="1" />
+    <text x="153" y="294" text-anchor="middle" fill="#93c5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">Active (1-Loop): 371.3M</text>
+
+    <rect x="298" y="274" width="266" height="32" rx="8" fill="#1d1836" stroke="#8b5cf6" stroke-width="1" />
+    <text x="431" y="294" text-anchor="middle" fill="#ddd6fe" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">Effective (3-Loop): 737.8M</text>
+  </g>
+
+  <!-- Right Panel: RTX 5070 12 GB VRAM Budget (x=640..1164, y=94..414) -->
+  <g transform="translate(640, 94)">
+    <rect x="0" y="0" width="524" height="320" rx="14" fill="#0f172a" stroke="#26344d" stroke-width="1.3" />
+    <text x="20" y="28" fill="#34d399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="700">RTX 5070 12 GB · LOCAL INFERENCE VRAM</text>
+    <text x="504" y="28" text-anchor="end" fill="#fbbf24" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">12.0 GB CAP</text>
+
+    <!-- Scale: bar x=24..464 => width 440px represents 12.0 GB (36.67 px/GB) -->
+    <!-- 12 GB Cap Line at x = 24 + 440 = 464 -->
+    <line x1="464" y1="48" x2="464" y2="236" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 4" />
+    <text x="464" y="250" text-anchor="middle" fill="#fbbf24" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700">12 GB Cap</text>
+
+    <!-- 6 GB guide line at x = 24 + 220 = 244 -->
+    <line x1="244" y1="48" x2="244" y2="236" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3" />
+    <text x="244" y="250" text-anchor="middle" fill="#64748b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11">6 GB</text>
+    <text x="24" y="250" fill="#64748b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="11">0 GB</text>
+
+    <!-- Bar 1: BF16 Weights ~2.6 GB (95px) -->
+    <text x="24" y="68" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">BF16 模型权重（2.43 GiB）</text>
+    <rect x="24" y="76" width="440" height="24" rx="5" fill="#1e293b" fill-opacity="0.7" />
+    <rect x="24" y="76" width="95" height="24" rx="5" fill="#3b82f6" />
+    <text x="130" y="93" fill="#93c5fd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="700">~2.6 GB</text>
+
+    <!-- Bar 2: Native 64K ~4.1 GB (150px) -->
+    <text x="24" y="128" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">Native 64K 原生长上下文推理</text>
+    <rect x="24" y="136" width="440" height="24" rx="5" fill="#1e293b" fill-opacity="0.7" />
+    <rect x="24" y="136" width="150" height="24" rx="5" fill="#06b6d4" />
+    <text x="186" y="153" fill="#67e8f9" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12.5" font-weight="700">~4.1 GB</text>
+
+    <!-- Bar 3: YaRN 2x 128K ~5.6 GB (205px) -->
+    <text x="24" y="188" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">YaRN 2× 128K 超长上下文推理</text>
+    <rect x="24" y="196" width="440" height="24" rx="5" fill="#1e293b" fill-opacity="0.7" />
+    <rect x="24" y="196" width="205" height="24" rx="5" fill="#10b981" />
+    <text x="238" y="213" fill="#6ee7b7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">~5.6 GB (余量 &gt; 6.4 GB)</text>
+
+    <!-- Bottom Saving Callout -->
+    <rect x="20" y="264" width="484" height="42" rx="10" fill="#0d2621" stroke="#10b981" stroke-width="1.1" />
+    <text x="36" y="289" fill="#34d399" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700">2.3× KV SAVING</text>
+    <text x="158" y="289" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12">Loop-0 KV 复用仅存 12 层物理 KV，等价支撑 28 层深度</text>
+  </g>
+</svg>
