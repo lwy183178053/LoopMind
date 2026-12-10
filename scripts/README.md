@@ -42,11 +42,12 @@
 
 ---
 
-## 4. 本地推理、WebUI 与 EvalScope 评测
+## 4. 本地推理、WebUI、HF 导出与 EvalScope 评测
 
 | 脚本 | 职责 | 关键参数 |
 |---|---|---|
-| [`serve_web.py`](serve_web.py) | 启动 FastAPI 零 CDN WebUI 与 OpenAI 兼容服务端（`/api/*`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`） | `--config`, `--host`, `--port`, `--checkpoint`, `--device` |
+| [`serve_web.py`](serve_web.py) | 启动 FastAPI 零 CDN WebUI 与 OpenAI 兼容服务端（`/api/*`, `/v1/chat/completions` 支持流式/非流式 `reasoning_content` + 标准 `tool_calls`, `/v1/completions`, `/v1/responses`） | `--config`, `--host`, `--port`, `--checkpoint`, `--device` |
+| [`export_hf_model.py`](export_hf_model.py) | 将任意 LoopMind Checkpoint 导出为零 `myllm` 依赖的独立 HuggingFace 目录（兼容 `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)` 与 `AutoTokenizer.apply_chat_template`） | `--checkpoint`, `--output`, `--config`, `--tokenizer`, `--dtype`, `--yarn-factor`, `--max-position-embeddings`, `--verify` |
 | [`infer_cli.py`](infer_cli.py) | 命令行单次续写与 ChatML 多轮对话（纯全参权重加载；`raw` 默认 `no_repeat_ngram_size=4`，`--chat` 默认 `0`） | `--config`, `--checkpoint`, `--prompt`, `--chat`, `--system`, `--threshold`, `--max-new-tokens`, `--temperature`, `--top-p`, `--repetition-penalty`, `--top-k`, `--no-repeat-ngram`, `--frequency-penalty`, `--device` |
 | [`eval_evalscope.py`](eval_evalscope.py) | 自动拉起临时服务（或复用 `--api-url`）调用 EvalScope 运行 `C-Eval`、`CMMLU`、`GSM8K`、`IFEval` 等客观评测 | `--config`, `--checkpoint`, `--api-url`, `--device`, `--preset quick\|zh\|core\|full`, `--datasets`, `--limit`, `--few-shot`, `--threshold`, `--dataset-hub` |
 | [`calibrate_inference_presets.py`](calibrate_inference_presets.py) | 在 Stage 4 DPO / Stage 3 GRPO / Stage 2 SFT 全量权重上实测 `cum_p` 分位数与生成多样性/复读指标，生成 `configs/inference_presets.yaml` 三档推荐参数 | `--checkpoint`, `--config`, `--device`, `--max-new-tokens` |

@@ -34,7 +34,7 @@
 
 ```text
 MyLLM/
-├── src/myllm/   # 模型架构、全参四阶段训练（Pretrain/SFT/GRPO/DPO）、数据清洗合成与 OpenAI/FastAPI 服务
+├── src/myllm/   # 模型架构、全参四阶段训练（Pretrain/SFT/GRPO/DPO）、数据清洗合成、OpenAI/FastAPI 服务与独立 HF 导出模块 (`hf_export/`)
 ├── configs/     # LoopMind-1.3B 唯一正式 V1 配置与三档校准推理预设 `inference_presets.yaml`
 ├── scripts/     # 数据构建/审计/HF 同步、四阶段训练、Colab 调度与 EvalScope 评测（见 scripts/README.md）
 ├── web/         # 零 CDN 本地 WebUI（模型/权重选择器、统一折叠思考+工具容器、上下文用量条、Low/Medium/High 三档预设）
@@ -98,10 +98,29 @@ python scripts/train_dpo.py --config configs/loopmind_1.3b_posttrain.yaml --resu
 python scripts/infer_cli.py --config configs/default.yaml --checkpoint checkpoints/stage4/final --chat --device cuda
 
 # 启动零 CDN 本地 WebUI 与 OpenAI 兼容服务端 (http://127.0.0.1:8000)
+# /v1/chat/completions 流式与非流式均原生支持 delta.reasoning_content (<think>) 与标准 delta.tool_calls，可直接接入 Cursor / Cherry Studio / Open WebUI / OpenAI SDK
 python scripts/serve_web.py --config configs/default.yaml --checkpoint checkpoints/stage4/final
 
 # EvalScope 客观评测
 python scripts/eval_evalscope.py --config configs/default.yaml --checkpoint checkpoints/stage4/final --preset quick --few-shot 3
+```
+
+### 5. 导出独立 HuggingFace 格式（`AutoModelForCausalLM`）
+
+```powershell
+# 一键导出为零 myllm 依赖的标准 HuggingFace 目录并自动校验 logits 对齐
+python scripts/export_hf_model.py --checkpoint checkpoints/stage4/final --output exports/LoopMind-1.3B-HF --dtype bfloat16 --verify
+```
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+tok = AutoTokenizer.from_pretrained("exports/LoopMind-1.3B-HF")
+model = AutoModelForCausalLM.from_pretrained("exports/LoopMind-1.3B-HF", trust_remote_code=True, dtype=torch.bfloat16).cuda()
+prompt = tok.apply_chat_template([{"role": "user", "content": "你好，介绍一下你自己"}], tokenize=False, add_generation_prompt=True)
+out = model.generate(**tok(prompt, return_tensors="pt").to(model.device), max_new_tokens=512)
+print(tok.decode(out[0], skip_special_tokens=False))
 ```
 
 ---

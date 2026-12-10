@@ -364,6 +364,144 @@ class _StreamThinkSplitter:
         return [("reasoning_content" if self.in_think else "content", rem)]
 
 
+class _StreamStructuredSplitter:
+    """
+    Incrementally route streaming text deltas into `reasoning_content`, `content`,
+    and structured OpenAI `tool_call` events across `<think>...</think>` and `<tool_call>...</tool_call>`.
+    """
+
+    _THINK_OPEN = "<think>"
+    _THINK_CLOSE = "</think>"
+    _TOOL_OPEN = "<tool_call>"
+    _TOOL_CLOSE = "</tool_call>"
+
+    def __init__(self, start_in_think: bool = False, parse_tools: bool = True) -> None:
+        self.state = "think" if start_in_think else "content"
+        self.parse_tools = bool(parse_tools)
+        self._buf = ""
+        self._tool_buf = ""
+
+    @staticmethod
+    def _partial_tail(s: str, tags: Sequence[str]) -> int:
+        best = 0
+        for tag in tags:
+            max_k = min(len(s), len(tag) - 1)
+            for k in range(max_k, best, -1):
+                if s.endswith(tag[:k]):
+                    best = k
+                    break
+        return best
+
+    def feed(self, chunk: str) -> List[Tuple[str, Any]]:
+        self._buf += chunk
+        out: List[Tuple[str, Any]] = []
+        while self._buf:
+            if self.state == "think":
+                idx = self._buf.find(self._THINK_CLOSE)
+                if idx != -1:
+                    before = self._buf[:idx]
+                    if before:
+                        out.append(("reasoning_content", before))
+                    self._buf = self._buf[idx + len(self._THINK_CLOSE) :]
+                    self.state = "content"
+                    if self._buf.startswith("\n"):
+                        self._buf = self._buf[1:]
+                    continue
+                hold = self._partial_tail(self._buf, (self._THINK_CLOSE,))
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    out.append(("reasoning_content", self._buf[:emit_len]))
+                    self._buf = self._buf[emit_len:]
+                break
+
+            if self.state == "tool_call":
+                idx = self._buf.find(self._TOOL_CLOSE)
+                if idx != -1:
+                    self._tool_buf += self._buf[:idx]
+                    self._buf = self._buf[idx + len(self._TOOL_CLOSE) :]
+                    raw_body = self._tool_buf.strip()
+                    self._tool_buf = ""
+                    self.state = "content"
+                    if self._buf.startswith("\n"):
+                        self._buf = self._buf[1:]
+                    parsed_ok = False
+                    try:
+                        obj = json.loads(raw_body)
+                        if isinstance(obj, dict) and obj.get("name"):
+                            args = obj.get("arguments", {})
+                            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+                            out.append(
+                                (
+                                    "tool_call",
+                                    {
+                                        "id": f"call_{uuid.uuid4().hex[:24]}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": str(obj["name"]),
+                                            "arguments": args_str,
+                                        },
+                                    },
+                                )
+                            )
+                            parsed_ok = True
+                    except Exception:
+                        pass
+                    if not parsed_ok:
+                        out.append(("content", f"{self._TOOL_OPEN}{raw_body}{self._TOOL_CLOSE}"))
+                    continue
+                hold = self._partial_tail(self._buf, (self._TOOL_CLOSE,))
+                take = len(self._buf) - hold
+                if take > 0:
+                    self._tool_buf += self._buf[:take]
+                    self._buf = self._buf[take:]
+                break
+
+            # state == "content"
+            t_idx = self._buf.find(self._THINK_OPEN)
+            tc_idx = self._buf.find(self._TOOL_OPEN) if self.parse_tools else -1
+            candidates: List[Tuple[int, str]] = []
+            if t_idx != -1:
+                candidates.append((t_idx, "think"))
+            if tc_idx != -1:
+                candidates.append((tc_idx, "tool_call"))
+            if candidates:
+                candidates.sort(key=lambda x: x[0])
+                hit_idx, next_state = candidates[0]
+                before = self._buf[:hit_idx]
+                if before:
+                    out.append(("content", before))
+                tag_len = len(self._THINK_OPEN) if next_state == "think" else len(self._TOOL_OPEN)
+                self._buf = self._buf[hit_idx + tag_len :]
+                self.state = next_state
+                if next_state == "think" and self._buf.startswith("\n"):
+                    self._buf = self._buf[1:]
+                continue
+
+            tags = (self._THINK_OPEN, self._TOOL_OPEN) if self.parse_tools else (self._THINK_OPEN,)
+            hold = self._partial_tail(self._buf, tags)
+            emit_len = len(self._buf) - hold
+            if emit_len > 0:
+                out.append(("content", self._buf[:emit_len]))
+                self._buf = self._buf[emit_len:]
+            break
+        return out
+
+    def flush(self) -> List[Tuple[str, Any]]:
+        out: List[Tuple[str, Any]] = []
+        if self.state == "tool_call":
+            rem = f"{self._TOOL_OPEN}{self._tool_buf}{self._buf}"
+            self._tool_buf = ""
+            self._buf = ""
+            if rem:
+                out.append(("content", rem))
+            return out
+        if self._buf:
+            field = "reasoning_content" if self.state == "think" else "content"
+            out.append((field, self._buf))
+            self._buf = ""
+        return out
+
+
 async def _async_stream_from_sync(
     mm: ModelManager,
     prompt: str,
@@ -567,18 +705,33 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
             }
             yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n"
 
-            splitter = _StreamThinkSplitter(start_in_think=(req.enable_thinking is True))
+            splitter = _StreamStructuredSplitter(
+                start_in_think=(req.enable_thinking is True),
+                parse_tools=True,
+            )
+            emitted_tool_calls = 0
             done_ev: Optional[Dict[str, Any]] = None
+
+            def _make_delta_chunk(field_name: str, payload: Any) -> Dict[str, Any]:
+                nonlocal emitted_tool_calls
+                if field_name == "tool_call":
+                    tc_delta = {"index": emitted_tool_calls, **payload}
+                    emitted_tool_calls += 1
+                    delta_obj: Dict[str, Any] = {"tool_calls": [tc_delta]}
+                else:
+                    delta_obj = {field_name: payload}
+                return {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                }
+
             async for ev in _async_stream_from_sync(mm, prompt, gen_kwargs):
                 if ev["type"] == "delta":
                     for field_name, piece in splitter.feed(ev["delta"]):
-                        chunk = {
-                            "id": completion_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": {field_name: piece}, "finish_reason": None}],
-                        }
+                        chunk = _make_delta_chunk(field_name, piece)
                         yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                 elif ev["type"] == "done":
                     done_ev = ev
@@ -589,16 +742,10 @@ def register_openai_routes(app: FastAPI, mm: ModelManager, cfg: AppConfig) -> No
                     return
 
             for field_name, piece in splitter.flush():
-                chunk = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{"index": 0, "delta": {field_name: piece}, "finish_reason": None}],
-                }
+                chunk = _make_delta_chunk(field_name, piece)
                 yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
-            finish_reason = (done_ev or {}).get("finish_reason", "stop")
+            finish_reason = "tool_calls" if emitted_tool_calls > 0 else (done_ev or {}).get("finish_reason", "stop")
             final_chunk: Dict[str, Any] = {
                 "id": completion_id,
                 "object": "chat.completion.chunk",
