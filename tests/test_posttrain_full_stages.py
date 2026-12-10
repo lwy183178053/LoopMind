@@ -423,3 +423,117 @@ def test_cli_flags_stage1b_96g_safety_and_webui_stage4_mode() -> None:
     # 4) web/app.js syncModeForStage recognizes stage4 / "4" as chat mode
     app_js = (repo_root / "web" / "app.js").read_text(encoding="utf-8")
     assert '"stage4"' in app_js and '"4"' in app_js
+
+
+def test_generate_group_greedy_parity_and_early_eos(tmp_path: Path, monkeypatch) -> None:
+    torch.manual_seed(123)
+    for kv_mode in ("reuse_loop0", "recompute"):
+        cfg = _make_tiny_config(tmp_path, vocab_size=256)
+        cfg.model.loop_kv_mode = kv_mode
+        model = MyLLMLoopMoE(cfg.model)
+        model.eval()
+        prompt = torch.tensor([[3, 12, 25, 41, 7, 19]], dtype=torch.long)
+
+        ref = model.generate(
+            prompt,
+            max_new_tokens=12,
+            temperature=0.0,
+            top_p=1.0,
+            repetition_penalty=1.0,
+            early_exit_threshold=float("inf"),
+            eos_token_ids=[2, 4],
+        )
+        batched = model.generate_group(
+            prompt,
+            group_size=4,
+            max_new_tokens=12,
+            temperature=0.0,
+            top_p=1.0,
+            repetition_penalty=1.0,
+            early_exit_threshold=float("inf"),
+            eos_token_ids=[2, 4],
+        )
+        assert len(batched["tokens"]) == 4
+        assert len(batched["stopped_by_eos"]) == 4
+        for row_tokens in batched["tokens"]:
+            assert row_tokens == ref["tokens"], f"Parity mismatch under loop_kv_mode={kv_mode}"
+
+    # Verify per-sequence independent EOS stopping & early exit when all sequences stop
+    cfg = _make_tiny_config(tmp_path, vocab_size=256)
+    model = MyLLMLoopMoE(cfg.model)
+    model.eval()
+    prompt = torch.tensor([[3, 10, 20, 30]], dtype=torch.long)
+    step_outputs = [
+        torch.tensor([11, 4, 15, 21]),   # row 1 hits im_end=4 at step 0
+        torch.tensor([12, 99, 2, 22]),   # row 2 hits eos=2 at step 1
+        torch.tensor([4, 99, 99, 23]),   # row 0 hits im_end=4 at step 2
+        torch.tensor([99, 99, 99, 4]),   # row 3 hits im_end=4 at step 3 -> early break!
+        torch.tensor([77, 77, 77, 77]),  # must NEVER be reached
+    ]
+    call_idx = {"n": 0}
+
+    def _fake_sample(logits, **kw):
+        i = call_idx["n"]
+        call_idx["n"] += 1
+        return step_outputs[i].to(logits.device)
+
+    monkeypatch.setattr(model, "_sample_next_token_batch", _fake_sample)
+    out = model.generate_group(
+        prompt,
+        group_size=4,
+        max_new_tokens=10,
+        temperature=0.8,
+        top_p=0.95,
+        early_exit_threshold=float("inf"),
+        eos_token_ids=[2, 4],
+    )
+    assert call_idx["n"] == 4, "Did not break early once all G rollouts hit EOS!"
+    assert out["tokens"] == [[11, 12], [], [15], [21, 22, 23]]
+    assert out["stopped_by_eos"] == [True, True, True, True]
+
+
+def test_grpo_trainer_uses_batched_generate_group_once_per_prompt(tmp_path: Path, monkeypatch) -> None:
+    tok = train_bilingual_tokenizer(
+        ["Hello world 1 + 1 = 2."],
+        save_dir=tmp_path / "tok",
+        vocab_size=256,
+        min_frequency=1,
+    )
+    cfg = _make_tiny_config(tmp_path, tok.vocab_size)
+    cfg.train.grpo_group_size = 4
+    cfg.train.grpo_max_new_tokens = 8
+    proc = tmp_path / "proc"
+    proc.mkdir(parents=True, exist_ok=True)
+    m = MyLLMLoopMoE(cfg.model)
+    CheckpointManager(cfg.train.checkpoints_dir, stage=2).save_checkpoint(
+        model=m, optimizer=None, scheduler=None, global_step=1, config=cfg, is_final=True
+    )
+    grpo_rec = {
+        "id": "m0",
+        "domain": "math",
+        "prompt": [{"role": "user", "content": "1+1?"}],
+        "verifier": {"type": "math_exact", "answer": "2"},
+    }
+    (proc / "grpo_train.jsonl").write_text(json.dumps(grpo_rec) + "\n", encoding="utf-8")
+    trainer = GRPOTrainer(cfg, tokenizer=tok)
+
+    gen_calls = {"group": 0, "serial": 0}
+    orig_group = trainer.model.generate_group
+
+    def _wrap_group(*a, **kw):
+        gen_calls["group"] += 1
+        return orig_group(*a, **kw)
+
+    def _forbid_serial(*a, **kw):
+        gen_calls["serial"] += 1
+        raise AssertionError("GRPOTrainer must use generate_group(), not serial generate()!")
+
+    monkeypatch.setattr(trainer.model, "generate_group", _wrap_group)
+    monkeypatch.setattr(trainer.model, "generate", _forbid_serial)
+
+    comp_ids, comp_texts = trainer._sample_group_rollouts([3, 10, 11, 12, 4], group_size=4)
+    assert gen_calls["group"] == 1
+    assert gen_calls["serial"] == 0
+    assert len(comp_ids) == 4 and len(comp_texts) == 4
+
+

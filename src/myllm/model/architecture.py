@@ -1756,102 +1756,16 @@ class MyLLMLoopMoE(nn.Module):
                 )
 
             # Eager static KV path (prefill, bsz > 1, doc_ids/mask, kv_len > max_graph_kv_cap, or CUDA Graph disabled)
-            h = self.tok_embeddings(input_ids)
-            if torch.is_autocast_enabled(h.device.type):
-                h = h.to(torch.get_autocast_dtype(h.device.type))
-            cos_all, sin_all = self.rotary_emb(h, seq_len=kv_len)
-            cos = cos_all[:, :, past_len:kv_len, :]
-            sin = sin_all[:, :, past_len:kv_len, :]
-            if cos.dtype != h.dtype:
-                cos = cos.to(h.dtype)
-                sin = sin.to(h.dtype)
-
-            attn_mask = self.build_attention_mask(
-                q_len=seq_len,
-                kv_len=kv_len,
-                device=device,
-                doc_ids=doc_ids,
+            return self._forward_inference_static_eager(
+                input_ids=input_ids,
+                ws=ws,
+                past_len=past_len,
+                engram_state=engram_state,
+                threshold=threshold,
                 attention_mask=attention_mask,
-                past_len=past_len,
+                doc_ids=doc_ids,
+                build_cache_dict=True,
             )
-
-            new_engram_state = None
-            engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-            use_mgah = bool(
-                self.config.use_early_exit
-                and getattr(self.config, "use_memory_guided_halting", True)
-                and self.engram is not None
-            )
-            for idx, block in enumerate(self.prelude):
-                h, _ = block(
-                    h,
-                    cos=cos,
-                    sin=sin,
-                    attn_mask=attn_mask,
-                    past_len=past_len,
-                    use_cache=True,
-                    static_kv=ws.prelude_kv[idx],
-                )
-                if idx == 0 and self.engram is not None:
-                    prev_toks, conv_st = engram_state if engram_state is not None else (None, None)
-                    if use_mgah:
-                        h, new_engram_state, engram_signals = self.engram(
-                            h,
-                            input_ids,
-                            doc_ids=doc_ids,
-                            prev_tokens=prev_toks,
-                            conv_state=conv_st,
-                            use_cache=True,
-                            return_signals=True,
-                        )
-                    else:
-                        h, new_engram_state = self.engram(
-                            h,
-                            input_ids,
-                            doc_ids=doc_ids,
-                            prev_tokens=prev_toks,
-                            conv_state=conv_st,
-                            use_cache=True,
-                        )
-
-            mem_features = (
-                self._compute_mem_features(engram_signals)
-                if (use_mgah and engram_signals is not None)
-                else None
-            )
-
-            exit_state, _, exit_steps = self.core.forward_inference(
-                h,
-                cos=cos,
-                sin=sin,
-                attn_mask=attn_mask,
-                kv_cache=None,
-                past_len=past_len,
-                early_exit_threshold=threshold,
-                use_cache=True,
-                mem_features=mem_features,
-                static_core_kv=ws.core_kv,
-            )
-
-            c_h = exit_state
-            for idx, block in enumerate(self.coda):
-                c_h, _ = block(
-                    c_h,
-                    cos=cos,
-                    sin=sin,
-                    attn_mask=attn_mask,
-                    past_len=past_len,
-                    use_cache=True,
-                    static_kv=ws.coda_kv[idx],
-                )
-
-            logits = self.lm_head(self.final_norm(c_h))
-            new_cache = ws.build_cache_dict(kv_len=kv_len, engram_state=new_engram_state)
-            return {
-                "logits": logits,
-                "kv_cache": new_cache,
-                "exit_steps": exit_steps,
-            }
 
         # Standard legacy eager path (unprepared model, use_cache=False, or loop_kv_mode != "reuse_loop0")
         prelude_past = kv_cache["prelude_kv"] if kv_cache is not None else [None] * self.config.n_prelude
@@ -1969,6 +1883,222 @@ class MyLLMLoopMoE(nn.Module):
             "kv_cache": new_cache,
             "exit_steps": exit_steps,
         }
+
+    def _forward_inference_static_eager(
+        self,
+        input_ids: torch.Tensor,
+        ws: _InferenceKVWorkspace,
+        past_len: int,
+        engram_state: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        threshold: float,
+        attention_mask: Optional[torch.Tensor] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        build_cache_dict: bool = True,
+    ) -> Dict[str, Any]:
+        """Run one prefill or decode step directly against a pre-allocated `_InferenceKVWorkspace`."""
+        _, seq_len = input_ids.shape
+        device = input_ids.device
+        kv_len = past_len + seq_len
+
+        h = self.tok_embeddings(input_ids)
+        if torch.is_autocast_enabled(h.device.type):
+            h = h.to(torch.get_autocast_dtype(h.device.type))
+        cos_all, sin_all = self.rotary_emb(h, seq_len=kv_len)
+        cos = cos_all[:, :, past_len:kv_len, :]
+        sin = sin_all[:, :, past_len:kv_len, :]
+        if cos.dtype != h.dtype:
+            cos = cos.to(h.dtype)
+            sin = sin.to(h.dtype)
+
+        attn_mask = self.build_attention_mask(
+            q_len=seq_len,
+            kv_len=kv_len,
+            device=device,
+            doc_ids=doc_ids,
+            attention_mask=attention_mask,
+            past_len=past_len,
+        )
+
+        new_engram_state = None
+        engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        use_mgah = bool(
+            self.config.use_early_exit
+            and getattr(self.config, "use_memory_guided_halting", True)
+            and self.engram is not None
+        )
+        for idx, block in enumerate(self.prelude):
+            h, _ = block(
+                h,
+                cos=cos,
+                sin=sin,
+                attn_mask=attn_mask,
+                past_len=past_len,
+                use_cache=True,
+                static_kv=ws.prelude_kv[idx],
+            )
+            if idx == 0 and self.engram is not None:
+                prev_toks, conv_st = engram_state if engram_state is not None else (None, None)
+                if use_mgah:
+                    h, new_engram_state, engram_signals = self.engram(
+                        h,
+                        input_ids,
+                        doc_ids=doc_ids,
+                        prev_tokens=prev_toks,
+                        conv_state=conv_st,
+                        use_cache=True,
+                        return_signals=True,
+                    )
+                else:
+                    h, new_engram_state = self.engram(
+                        h,
+                        input_ids,
+                        doc_ids=doc_ids,
+                        prev_tokens=prev_toks,
+                        conv_state=conv_st,
+                        use_cache=True,
+                    )
+
+        mem_features = (
+            self._compute_mem_features(engram_signals)
+            if (use_mgah and engram_signals is not None)
+            else None
+        )
+
+        exit_state, _, exit_steps = self.core.forward_inference(
+            h,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            kv_cache=None,
+            past_len=past_len,
+            early_exit_threshold=threshold,
+            use_cache=True,
+            mem_features=mem_features,
+            static_core_kv=ws.core_kv,
+        )
+
+        c_h = exit_state
+        for idx, block in enumerate(self.coda):
+            c_h, _ = block(
+                c_h,
+                cos=cos,
+                sin=sin,
+                attn_mask=attn_mask,
+                past_len=past_len,
+                use_cache=True,
+                static_kv=ws.coda_kv[idx],
+            )
+
+        logits = self.lm_head(self.final_norm(c_h))
+        new_cache = (
+            ws.build_cache_dict(kv_len=kv_len, engram_state=new_engram_state)
+            if build_cache_dict
+            else None
+        )
+        return {
+            "logits": logits,
+            "kv_cache": new_cache,
+            "engram_state": new_engram_state,
+            "exit_steps": exit_steps,
+        }
+
+    @staticmethod
+    def _sample_next_token_batch(
+        logits: torch.Tensor,
+        temperature: float,
+        top_p: float,
+        top_k: int = 0,
+        repetition_penalty: float = 1.0,
+        generated_histories: Optional[Sequence[Sequence[int]]] = None,
+        protected_token_ids: Optional[set[int]] = None,
+    ) -> torch.Tensor:
+        """Vectorized GPU sampling for `[B, V]` logits (greedy / temperature / top-k / top-p)."""
+        next_logits = logits.float().clone()
+        bsz, vocab_limit = next_logits.shape
+        protected = protected_token_ids or set()
+
+        if repetition_penalty != 1.0 and generated_histories is not None:
+            for row_idx in range(bsz):
+                hist = generated_histories[row_idx]
+                if not hist:
+                    continue
+                rep_set = {
+                    int(t) for t in hist if 0 <= int(t) < vocab_limit and int(t) not in protected
+                }
+                if rep_set:
+                    uid = torch.tensor(list(rep_set), device=next_logits.device, dtype=torch.long)
+                    sc = next_logits[row_idx, uid]
+                    next_logits[row_idx, uid] = torch.where(
+                        sc < 0,
+                        sc * repetition_penalty,
+                        sc / repetition_penalty,
+                    )
+
+        if temperature <= 0.0:
+            return torch.argmax(next_logits, dim=-1)
+
+        row_max = torch.where(
+            torch.isfinite(next_logits),
+            next_logits,
+            torch.full_like(next_logits, float("-inf")),
+        ).amax(dim=-1, keepdim=True)
+        row_max = torch.where(torch.isfinite(row_max), row_max, torch.zeros_like(row_max))
+        next_logits = (next_logits - row_max) / float(temperature)
+
+        k = int(top_k)
+        if 0 < k < vocab_limit:
+            cand_logits, cand_idx = torch.topk(next_logits, k, dim=-1)
+            if 0.0 < top_p < 1.0:
+                cand_probs = F.softmax(cand_logits, dim=-1)
+                cum_probs = torch.cumsum(cand_probs, dim=-1)
+                remove_mask = cum_probs > top_p
+                remove_mask[:, 1:] = remove_mask[:, :-1].clone()
+                remove_mask[:, 0] = False
+                cand_logits = cand_logits.masked_fill(remove_mask, float("-inf"))
+            probs = F.softmax(cand_logits, dim=-1)
+            bad = (~torch.isfinite(probs).all(dim=-1)) | (probs.sum(dim=-1) <= 0.0)
+            if bad.any():
+                safe_probs = torch.where(
+                    bad.unsqueeze(-1),
+                    F.one_hot(torch.argmax(cand_logits, dim=-1), num_classes=cand_logits.shape[-1]).float(),
+                    probs,
+                )
+                picked = torch.multinomial(safe_probs, num_samples=1)
+            else:
+                picked = torch.multinomial(probs, num_samples=1)
+            return cand_idx.gather(-1, picked).squeeze(-1)
+
+        if 0.0 < top_p < 1.0:
+            sorted_logits, sorted_idx = torch.sort(next_logits, dim=-1, descending=True)
+            sorted_probs = F.softmax(sorted_logits, dim=-1)
+            cum_probs = torch.cumsum(sorted_probs, dim=-1)
+            remove_mask = cum_probs > top_p
+            remove_mask[:, 1:] = remove_mask[:, :-1].clone()
+            remove_mask[:, 0] = False
+            sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
+            probs = F.softmax(sorted_logits, dim=-1)
+            bad = (~torch.isfinite(probs).all(dim=-1)) | (probs.sum(dim=-1) <= 0.0)
+            if bad.any():
+                safe_probs = torch.where(
+                    bad.unsqueeze(-1),
+                    F.one_hot(torch.argmax(sorted_logits, dim=-1), num_classes=vocab_limit).float(),
+                    probs,
+                )
+                picked = torch.multinomial(safe_probs, num_samples=1)
+            else:
+                picked = torch.multinomial(probs, num_samples=1)
+            return sorted_idx.gather(-1, picked).squeeze(-1)
+
+        probs = F.softmax(next_logits, dim=-1)
+        bad = (~torch.isfinite(probs).all(dim=-1)) | (probs.sum(dim=-1) <= 0.0)
+        if bad.any():
+            safe_probs = torch.where(
+                bad.unsqueeze(-1),
+                F.one_hot(torch.argmax(next_logits, dim=-1), num_classes=vocab_limit).float(),
+                probs,
+            )
+            return torch.multinomial(safe_probs, num_samples=1).squeeze(-1)
+        return torch.multinomial(probs, num_samples=1).squeeze(-1)
 
     @staticmethod
     def _sample_next_token(
@@ -2331,5 +2461,231 @@ class MyLLMLoopMoE(nn.Module):
                 "prefill_exit_steps": prefill_exit_steps,
             }
         finally:
+            if was_training:
+                self.train()
+
+    @torch.no_grad()
+    def generate_group(
+        self,
+        input_ids: torch.Tensor,
+        group_size: int = 4,
+        max_new_tokens: int = 128,
+        temperature: float = 0.8,
+        top_p: float = 0.95,
+        top_k: int = 0,
+        repetition_penalty: float = 1.0,
+        early_exit_threshold: Optional[float] = None,
+        eos_token_ids: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Batched shared-prefix KV-cache rollout generator for GRPO / RLVR.
+
+        Runs ONE `B=1` prompt prefill, broadcasts the prefilled KV & Mini-Engram state into
+        a temporary pre-allocated `B=group_size` static KV workspace (zero per-step `torch.cat`),
+        and decodes all `G` completions in parallel until all hit EOS or `max_new_tokens`.
+        """
+        if input_ids.ndim == 1:
+            input_ids = input_ids.unsqueeze(0)
+        if input_ids.shape[0] != 1:
+            raise ValueError("generate_group() expects a single shared prompt (batch_size=1).")
+        g = int(group_size)
+        if g < 1:
+            raise ValueError(f"group_size must be >= 1, got {group_size}")
+        if max_new_tokens <= 0:
+            return {
+                "tokens": [[] for _ in range(g)],
+                "stopped_by_eos": [False for _ in range(g)],
+            }
+
+        was_training = self.training
+        self.eval()
+        ws: Optional[_InferenceKVWorkspace] = None
+        try:
+            device = input_ids.device
+            prompt_len = int(input_ids.shape[1])
+            stop_ids = (
+                set(int(t) for t in eos_token_ids)
+                if eos_token_ids is not None
+                else {int(self.config.eos_token_id), int(self.config.im_end_token_id)}
+            )
+            protected_ids = stop_ids | {
+                int(self.config.pad_token_id),
+                int(self.config.bos_token_id),
+                int(self.config.eos_token_id),
+                int(self.config.im_start_token_id),
+                int(self.config.im_end_token_id),
+                int(self.config.unk_token_id),
+                int(self.config.think_start_token_id),
+                int(self.config.think_end_token_id),
+            }
+            threshold = (
+                float(early_exit_threshold)
+                if early_exit_threshold is not None
+                else float(self.config.early_exit_threshold)
+            )
+            pad_id = int(self.config.pad_token_id)
+
+            # 1) Shared-prefix prefill ONCE (B=1)
+            prefill_out = self.forward_inference(
+                input_ids,
+                kv_cache=None,
+                early_exit_threshold=threshold,
+                use_cache=True,
+            )
+            prefill_kv = prefill_out["kv_cache"]
+            assert prefill_kv is not None
+            prefill_logits = prefill_out["logits"][:, -1, :]  # [1, V]
+            engram_state = prefill_kv.get("engram_state")
+
+            # Expand Mini-Engram state [1, ...] -> [G, ...]
+            batched_engram: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+            if engram_state is not None:
+                prev_toks, conv_st = engram_state
+                b_prev = (
+                    prev_toks.expand(g, -1).contiguous()
+                    if prev_toks is not None
+                    else None
+                )
+                b_conv = (
+                    conv_st.expand(g, -1, -1).contiguous()
+                    if conv_st is not None
+                    else None
+                )
+                batched_engram = (b_prev, b_conv)  # type: ignore[assignment]
+
+            # 2) Pre-allocate temporary static KV workspace [G, H_kv, P + max_new, D_head]
+            #    when loop_kv_mode == "reuse_loop0" (zero per-step torch.cat allocations!)
+            use_static_ws = self.config.loop_kv_mode == "reuse_loop0"
+            eager_kv: Optional[Dict[str, Any]] = None
+            if use_static_ws:
+                sample_pair = next(
+                    (
+                        pair
+                        for grp in (
+                            prefill_kv.get("prelude_kv") or [],
+                            prefill_kv.get("core_kv") or [],
+                            prefill_kv.get("coda_kv") or [],
+                        )
+                        for pair in grp
+                        if pair is not None
+                    ),
+                    None,
+                )
+                kv_dtype = (
+                    sample_pair[0].dtype
+                    if sample_pair is not None
+                    else (
+                        torch.get_autocast_dtype(device.type)
+                        if torch.is_autocast_enabled(device.type)
+                        else self.tok_embeddings.weight.dtype
+                    )
+                )
+                ws = _InferenceKVWorkspace(
+                    bsz=g,
+                    kv_cap=prompt_len + int(max_new_tokens),
+                    device=device,
+                    dtype=kv_dtype,
+                    n_prelude=self.config.n_prelude,
+                    n_core=self.config.n_core_layers,
+                    n_coda=self.config.n_coda,
+                    n_kv_heads=self.config.n_kv_heads,
+                    head_dim=self.config.head_dim,
+                )
+                # Copy broadcasted [1, H, P, D] -> [G, H, :P, D] in-place
+                ws.load_external_kv(prefill_kv, past_len=prompt_len)
+                del prefill_kv
+            else:
+                def _expand_kv_group(
+                    grp: Sequence[Optional[Tuple[torch.Tensor, torch.Tensor]]],
+                ) -> List[Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+                    out_grp: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
+                    for pair in grp:
+                        if pair is None:
+                            out_grp.append(None)
+                        else:
+                            out_grp.append(
+                                (
+                                    pair[0].expand(g, -1, -1, -1).contiguous(),
+                                    pair[1].expand(g, -1, -1, -1).contiguous(),
+                                )
+                            )
+                    return out_grp
+
+                eager_kv = {
+                    "past_len": prompt_len,
+                    "prelude_kv": _expand_kv_group(prefill_kv.get("prelude_kv") or []),
+                    "core_kv": _expand_kv_group(prefill_kv.get("core_kv") or []),
+                    "coda_kv": _expand_kv_group(prefill_kv.get("coda_kv") or []),
+                    "engram_state": batched_engram,
+                }
+                del prefill_kv
+
+            # 3) Batched parallel decode loop across all G sequences
+            generated_lists: List[List[int]] = [[] for _ in range(g)]
+            stopped_by_eos: List[bool] = [False for _ in range(g)]
+            last_logits = prefill_logits.expand(g, -1)
+            cur_past_len = prompt_len
+
+            for step_idx in range(int(max_new_tokens)):
+                next_ids_t = self._sample_next_token_batch(
+                    last_logits,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    repetition_penalty=repetition_penalty,
+                    generated_histories=generated_lists if repetition_penalty != 1.0 else None,
+                    protected_token_ids=protected_ids,
+                )
+                next_ids_py = next_ids_t.tolist()
+
+                all_done = True
+                feed_ids: List[int] = []
+                for idx in range(g):
+                    if stopped_by_eos[idx]:
+                        feed_ids.append(pad_id)
+                        continue
+                    tid = int(next_ids_py[idx])
+                    if tid in stop_ids:
+                        stopped_by_eos[idx] = True
+                        feed_ids.append(pad_id)
+                    else:
+                        generated_lists[idx].append(tid)
+                        feed_ids.append(tid)
+                        all_done = False
+
+                if all_done or (step_idx + 1 >= int(max_new_tokens)):
+                    break
+
+                step_input = torch.tensor(feed_ids, device=device, dtype=torch.long).unsqueeze(1)
+                if use_static_ws:
+                    assert ws is not None
+                    step_out = self._forward_inference_static_eager(
+                        input_ids=step_input,
+                        ws=ws,
+                        past_len=cur_past_len,
+                        engram_state=batched_engram,
+                        threshold=threshold,
+                        build_cache_dict=False,
+                    )
+                    batched_engram = step_out["engram_state"]
+                    last_logits = step_out["logits"][:, -1, :]
+                else:
+                    step_out = self.forward_inference(
+                        step_input,
+                        kv_cache=eager_kv,
+                        early_exit_threshold=threshold,
+                        use_cache=True,
+                    )
+                    eager_kv = step_out["kv_cache"]
+                    last_logits = step_out["logits"][:, -1, :]
+                cur_past_len += 1
+
+            return {
+                "tokens": generated_lists,
+                "stopped_by_eos": stopped_by_eos,
+            }
+        finally:
+            if ws is not None:
+                ws.clear()
             if was_training:
                 self.train()

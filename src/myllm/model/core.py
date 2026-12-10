@@ -548,6 +548,46 @@ class RecurrentCore(nn.Module):
         ]
         use_reuse_mode = self.config.loop_kv_mode == "reuse_loop0"
 
+        # Zero-sync fixed-full-loop fast path (used by batched GRPO rollouts & disabled early-exit)
+        no_early_exit = (
+            (not self.config.use_early_exit)
+            or (not math.isfinite(float(early_exit_threshold)))
+            or float(early_exit_threshold) > 1.0
+        )
+        if no_early_exit:
+            for r in range(eff_loops):
+                if r >= 1:
+                    if self.config.residual_mode == "attnres":
+                        x = self.attnres_aggregate(history, self.depth_queries[r - 1])
+                    else:
+                        x = history[-1]
+                else:
+                    x = history[0]
+                x = self._run_inference_core_layers(
+                    x,
+                    r=r,
+                    cos=cos,
+                    sin=sin,
+                    attn_mask=attn_mask,
+                    kv_cache=kv_cache,
+                    new_core_kv=new_core_kv,
+                    past_len=past_len,
+                    use_cache=use_cache,
+                    use_reuse_mode=use_reuse_mode,
+                    static_core_kv=static_core_kv,
+                )
+                history.append(x)
+            if self.config.residual_mode == "attnres":
+                exit_state = self.attnres_aggregate(
+                    history, self.depth_queries[self.n_loops - 1 + (eff_loops - 1)]
+                )
+            else:
+                exit_state = history[-1]
+            exit_steps = torch.full((bsz, seq_len), eff_loops, dtype=torch.long, device=device)
+            if not use_cache:
+                new_core_kv = [None for _ in range(self.n_core_layers)]
+            return exit_state, new_core_kv, exit_steps
+
         if bsz == 1 and seq_len == 1:
             surv = torch.ones((1, 1, 1), dtype=torch.float32, device=device)
             cum_p = torch.zeros((1, 1, 1), dtype=torch.float32, device=device)

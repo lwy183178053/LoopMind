@@ -337,45 +337,49 @@ class GRPOTrainer:
     ) -> Tuple[List[List[int]], List[str]]:
         was_training = self.model.training
         self.model.eval()
-        max_ctx = max(2, int(self.mcfg.max_seq_len))
-        p_ids = list(prompt_ids)
-        if len(p_ids) >= max_ctx:
-            p_ids = p_ids[-(max_ctx - 1) :]
-        inp = torch.tensor([p_ids], dtype=torch.long, device=self.device)
-        stop_ids = [self.mcfg.eos_token_id, self.mcfg.im_end_token_id]
-        max_new = min(
-            int(self.tcfg.grpo_max_new_tokens),
-            max(1, max_ctx - len(p_ids)),
-        )
-        comp_id_list: List[List[int]] = []
-        comp_text_list: List[str] = []
+        try:
+            max_ctx = max(2, int(self.mcfg.max_seq_len))
+            p_ids = list(prompt_ids)
+            if len(p_ids) >= max_ctx:
+                p_ids = p_ids[-(max_ctx - 1) :]
+            inp = torch.tensor([p_ids], dtype=torch.long, device=self.device)
+            stop_ids = [self.mcfg.eos_token_id, self.mcfg.im_end_token_id]
+            max_new = min(
+                int(self.tcfg.grpo_max_new_tokens),
+                max(1, max_ctx - len(p_ids)),
+            )
 
-        for _ in range(group_size):
+            model_for_gen = unwrap_model(self.model)
             with torch.amp.autocast(
                 device_type=self.device.type, dtype=self.dtype, enabled=self.use_amp
             ):
-                gen = self.model.generate(
+                gen = model_for_gen.generate_group(
                     inp,
+                    group_size=max(1, int(group_size)),
                     max_new_tokens=max_new,
                     temperature=float(self.tcfg.grpo_temperature),
                     top_p=float(self.tcfg.grpo_top_p),
                     repetition_penalty=1.0,
-                    early_exit_threshold=1.0,
+                    early_exit_threshold=float("inf"),
                     eos_token_ids=stop_ids,
                 )
-            gen_ids = [int(t) for t in gen["tokens"]]
-            text = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
-            # Append im_end when rollout stopped cleanly before hitting max_new
-            if len(gen_ids) < max_new:
-                gen_ids = gen_ids + [int(self.mcfg.im_end_token_id)]
-            elif not gen_ids:
-                gen_ids = [int(self.mcfg.im_end_token_id)]
-            comp_id_list.append(gen_ids)
-            comp_text_list.append(text)
 
-        if was_training:
-            self.model.train()
-        return comp_id_list, comp_text_list
+            comp_id_list: List[List[int]] = []
+            comp_text_list: List[str] = []
+            for raw_ids, hit_eos in zip(gen["tokens"], gen["stopped_by_eos"]):
+                gen_ids = [int(t) for t in raw_ids]
+                text = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
+                # Append im_end when rollout stopped cleanly on an EOS/im_end token
+                if hit_eos:
+                    gen_ids = gen_ids + [int(self.mcfg.im_end_token_id)]
+                elif not gen_ids:
+                    gen_ids = [int(self.mcfg.im_end_token_id)]
+                comp_id_list.append(gen_ids)
+                comp_text_list.append(text)
+            return comp_id_list, comp_text_list
+        finally:
+            if was_training:
+                self.model.train()
 
     def _compute_prompt_grpo_loss(
         self,
