@@ -176,7 +176,8 @@ class SFTTrainer:
                     ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
                     orig_base = ts_data.get("base_checkpoint")
                     if isinstance(orig_base, str) and orig_base.strip():
-                        base_checkpoint = orig_base.strip()
+                        if (Path(orig_base.strip()) / "model.safetensors").is_file():
+                            base_checkpoint = orig_base.strip()
                 except Exception:
                     pass
 
@@ -299,6 +300,13 @@ class SFTTrainer:
                     if cand_json.is_file():
                         pre_ds = open_pretrain_dataset(cand_json, split="train")
                         break
+            if float(self.tcfg.sft_replay_ratio) > 0.0 and pre_ds is None:
+                logger.warning(
+                    "[SFT] sft_replay_ratio=%.4f > 0, but no pretrain replay dataset/buckets were found under %s; "
+                    "pretrain replay is disabled (0%% replay).",
+                    float(self.tcfg.sft_replay_ratio),
+                    proc_dir,
+                )
             train_dataset = SFTReplayDataset(
                 sft_dataset=sft_ds,
                 pretrain_dataset=pre_ds,

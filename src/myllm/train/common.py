@@ -57,8 +57,9 @@ def get_vram_gb(device: torch.device) -> Tuple[float, float]:
 
 def maybe_compile_model(model: nn.Module, enabled: bool, device: torch.device) -> nn.Module:
     """
-    Compile hot static regions of `MyLLMLoopMoE` in-place (Prelude/Coda blocks + Core `_run_loop_step`)
-    without wrapping modules in `_orig_mod`, preserving clean `state_dict()` keys for safetensors I/O.
+    Compile hot static regions of `MyLLMLoopMoE` in-place (Prelude/Coda blocks + Core `_run_loop_step` /
+    `_run_core_layer`) without wrapping modules in `_orig_mod`, preserving clean `state_dict()` keys
+    for safetensors I/O.
     """
     if not enabled or device.type != "cuda":
         return model
@@ -69,6 +70,18 @@ def maybe_compile_model(model: nn.Module, enabled: bool, device: torch.device) -
             for block in model.coda:
                 block.compile()
             model.core._run_loop_step = torch.compile(model.core._run_loop_step)
+            if hasattr(model.core, "_run_core_layer"):
+                n_needed = max(
+                    32,
+                    int(getattr(model.core, "n_core_layers", 8))
+                    * int(getattr(model.core, "n_loops", 3))
+                    * 2,
+                )
+                if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+                    cur_limit = int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+                    if cur_limit < n_needed:
+                        torch._dynamo.config.cache_size_limit = n_needed
+                model.core._run_core_layer = torch.compile(model.core._run_core_layer)
             return model
         return torch.compile(model)
     except Exception as exc:

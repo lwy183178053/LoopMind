@@ -15,6 +15,7 @@ from torch.utils.data import Dataset
 from myllm.config import AppConfig, DataConfig, ModelConfig, ServeConfig, TrainConfig
 from myllm.data.dpo_dataset import DPODataset
 from myllm.data.sft_dataset import SFTDataset, SFTReplayDataset
+from myllm.data.tokenizer import train_bilingual_tokenizer
 from myllm.model import MyLLMLoopMoE
 from myllm.train import (
     DPOTrainer,
@@ -804,3 +805,214 @@ def test_stage2_full_sft_and_stage4_full_dpo_end_to_end(tmp_path: Path):
     s4_final = tmp_path / "checkpoints/stage4/final/model.safetensors"
     assert s4_final.exists()
     assert hashlib.sha256(s4_final.read_bytes()).hexdigest() != hashlib.sha256(s2_final.read_bytes()).hexdigest()
+
+
+def test_sft_resume_auto_stale_base_checkpoint_fallback(tmp_path: Path) -> None:
+    pre_ds = _SyntheticPretrainDataset(n_samples=16, seq_len=16, seed=81)
+    cfg = _small_app_config(
+        tmp_path,
+        pretrain_total_steps=2,
+        pretrain_warmup_steps=1,
+        pretrain_save_interval=2,
+        sft_total_steps=2,
+        sft_warmup_steps=1,
+        sft_save_interval=1,
+        sft_replay_ratio=0.0,
+    )
+    PretrainTrainer(cfg, train_dataset=pre_ds).train()
+
+    sft_ds = SFTDataset(_make_synthetic_sft_records(n=16, seq_len=16), max_seq_len=32, pad_to_max_len=False)
+    sft_a = SFTTrainer(cfg, max_steps=1, train_dataset=sft_ds)
+    res_a = sft_a.train()
+    assert res_a["global_step"] == 1
+
+    ts_path = tmp_path / "checkpoints/stage2/step_000001/trainer_state.json"
+    ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
+    ts_data["base_checkpoint"] = str(tmp_path / "missing_vm_dir/checkpoints/stage1/final")
+    ts_path.write_text(json.dumps(ts_data, indent=2), encoding="utf-8")
+
+    sft_b = SFTTrainer(cfg, resume="auto", train_dataset=sft_ds)
+    assert sft_b.global_step == 1
+    assert Path(sft_b.base_checkpoint).resolve() == (tmp_path / "checkpoints/stage1/final").resolve()
+    res_b = sft_b.train()
+    assert res_b["global_step"] == 2
+    assert (tmp_path / "checkpoints/stage2/final/model.safetensors").is_file()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Stage 1A->1B->1C BF16 empirical test")
+def test_stage1_abc_cuda_bf16_use_bf16_weights_per_block_ckpt_and_probes(tmp_path: Path) -> None:
+    tok = train_bilingual_tokenizer(
+        ["Hello world! Deep learning loop transformer. 你好世界，循环思考与深度学习。"],
+        save_dir=tmp_path / "tokenizer",
+        vocab_size=256,
+        min_frequency=1,
+    )
+    try:
+        # Stage 1A: active_loops=1, BF16 weights + FP32 MuonAdamW master weights, coda_grad_checkpoint=True
+        ds_1a = _SyntheticPretrainDataset(n_samples=20, seq_len=16, vocab_size=tok.vocab_size, seed=101)
+        cfg_1a = _small_app_config(
+            tmp_path / "run_1a",
+            device="cuda",
+            dtype="bfloat16",
+            use_bf16_weights=True,
+            use_compile=False,
+            pretrain_total_steps=4,
+            pretrain_warmup_steps=1,
+            pretrain_phase_a_ratio=0.5,
+            pretrain_save_interval=2,
+            pretrain_eval_interval=2,
+            pretrain_probe_interval=2,
+            probe_prompts=["Hello world", "你好世界"],
+        )
+        cfg_1a.data.tokenizer_dir = str(tmp_path / "tokenizer")
+        cfg_1a.model.vocab_size = tok.vocab_size
+        cfg_1a.model.active_loops = 1
+        cfg_1a.model.grad_checkpoint = False
+        cfg_1a.model.coda_grad_checkpoint = True
+        cfg_1a.model.use_flash_causal_only = True
+
+        t_1a = PretrainTrainer(cfg_1a, max_steps=2, train_dataset=ds_1a, val_dataset=ds_1a, tokenizer=tok)
+        assert t_1a._raw_model.tok_embeddings.weight.dtype == torch.bfloat16
+        assert t_1a.use_amp is False
+        res_1a = t_1a.train()
+        assert res_1a["global_step"] == 2
+        assert all(np.isfinite(m["loss"]) for m in t_1a.metrics_history)
+        assert t_1a.metrics_history[-1].get("probes")
+        for _, st in t_1a.optimizer.state.items():
+            if "master_param" in st:
+                assert st["master_param"].dtype == torch.float32
+        for bname, buf in t_1a._raw_model.named_buffers():
+            if "load_bias" in bname or bname in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
+                assert buf.dtype == torch.float32
+        step2_dir = tmp_path / "run_1a/checkpoints/stage1/step_000002"
+        assert (step2_dir / "model.safetensors").is_file()
+
+        # Stage 1B: active_loops=None, reset_cursor=True, save stable_end at decay_start=4
+        ds_1b = _SyntheticPretrainDataset(n_samples=20, seq_len=16, vocab_size=tok.vocab_size, seed=102)
+        cfg_1b = _small_app_config(
+            tmp_path / "run_1b",
+            device="cuda",
+            dtype="bfloat16",
+            use_bf16_weights=True,
+            use_compile=False,
+            pretrain_total_steps=6,
+            pretrain_warmup_steps=1,
+            pretrain_phase_a_ratio=0.5,  # phase_a=3 -> step 3 is B
+            pretrain_decay_start_ratio=2.0 / 3.0,  # decay_start = 4
+            pretrain_save_stable_snapshot=True,
+            pretrain_save_interval=2,
+            pretrain_eval_interval=2,
+            pretrain_probe_interval=2,
+            probe_prompts=["Hello world"],
+        )
+        cfg_1b.data.tokenizer_dir = str(tmp_path / "tokenizer")
+        cfg_1b.model.vocab_size = tok.vocab_size
+        cfg_1b.model.active_loops = None
+        cfg_1b.model.grad_checkpoint = False
+        cfg_1b.model.coda_grad_checkpoint = True
+        cfg_1b.model.use_flash_causal_only = True
+
+        t_1b = PretrainTrainer(
+            cfg_1b,
+            resume=str(step2_dir),
+            reset_cursor=True,
+            max_steps=4,
+            train_dataset=ds_1b,
+            val_dataset=ds_1b,
+            tokenizer=tok,
+        )
+        assert t_1b.global_step == 2
+        assert t_1b.epoch == 0
+        assert t_1b.dataset_cursor == 0
+        res_1b = t_1b.train()
+        assert res_1b["global_step"] == 4
+        assert all(np.isfinite(m["loss"]) for m in t_1b.metrics_history)
+        stable_end_dir = tmp_path / "run_1b/checkpoints/stage1/stable_end"
+        assert (stable_end_dir / "model.safetensors").is_file()
+        assert (stable_end_dir / "optimizer.pt").is_file()
+        probes_1b = t_1b.run_probes(max_new_tokens=8)
+        assert len(probes_1b) == 1 and probes_1b[0]["avg_exit_steps"] >= 1.0
+
+        # Stage 1C: per-block grad_checkpoint=True + coda_grad_checkpoint=True + use_flash_causal_only=True
+        #           + use_bf16_weights=True + rope_theta extension
+        ds_1c = _SyntheticPretrainDataset(n_samples=20, seq_len=32, vocab_size=tok.vocab_size, seed=103)
+        cfg_1c = _small_app_config(
+            tmp_path / "run_1c",
+            device="cuda",
+            dtype="bfloat16",
+            use_bf16_weights=True,
+            use_compile=False,
+            pretrain_total_steps=6,
+            pretrain_warmup_steps=1,
+            pretrain_phase_a_ratio=0.5,
+            pretrain_decay_start_ratio=2.0 / 3.0,
+            pretrain_save_stable_snapshot=False,
+            pretrain_save_interval=2,
+            pretrain_eval_interval=2,
+            pretrain_probe_interval=2,
+            probe_prompts=["Hello world", "你好世界"],
+        )
+        cfg_1c.data.tokenizer_dir = str(tmp_path / "tokenizer")
+        cfg_1c.data.max_seq_len = 64
+        cfg_1c.model.vocab_size = tok.vocab_size
+        cfg_1c.model.max_seq_len = 64
+        cfg_1c.model.rope_theta = 200000.0
+        cfg_1c.model.active_loops = None
+        cfg_1c.model.grad_checkpoint = True
+        cfg_1c.model.coda_grad_checkpoint = True
+        cfg_1c.model.use_flash_causal_only = True
+
+        t_1c = PretrainTrainer(
+            cfg_1c,
+            resume=str(stable_end_dir),
+            reset_cursor=True,
+            train_dataset=ds_1c,
+            val_dataset=ds_1c,
+            tokenizer=tok,
+        )
+        assert t_1c.global_step == 4
+        assert t_1c.dataset_cursor == 0
+        assert t_1c._raw_model.rotary_emb.base == 200000.0
+        assert t_1c._raw_model.rotary_emb.max_position_embeddings == 64
+        assert t_1c._raw_model.rotary_emb.inv_freq.dtype == torch.float32
+
+        # Direct forward/backward check under per-block grad_checkpoint=True + BF16 weights
+        t_1c._raw_model.train()
+        t_1c.optimizer.zero_grad(set_to_none=True)
+        sample_b = ds_1c[0]
+        probe_out = t_1c._raw_model(
+            input_ids=sample_b["input_ids"].unsqueeze(0).to("cuda"),
+            labels=sample_b["labels"].unsqueeze(0).to("cuda"),
+            doc_ids=sample_b["doc_ids"].unsqueeze(0).to("cuda"),
+            attention_mask=sample_b["attention_mask"].unsqueeze(0).to("cuda"),
+            phase="B",
+            early_exit_beta=0.02,
+            p_prior=cfg_1c.train.phase_b_prior,
+        )
+        assert probe_out.loss is not None and torch.isfinite(probe_out.loss)
+        probe_out.loss.backward()
+        grads = [p.grad for p in t_1c._raw_model.parameters() if p.grad is not None]
+        assert len(grads) > 0 and all(torch.isfinite(g).all() for g in grads)
+        t_1c.optimizer.zero_grad(set_to_none=True)
+        t_1c._raw_model.reset_load_bias_accum()
+        t_1c._raw_model.reset_mgah_ema_accum()
+
+        res_1c = t_1c.train()
+        assert res_1c["global_step"] == 6
+        assert all(np.isfinite(m["loss"]) for m in t_1c.metrics_history)
+        assert (tmp_path / "run_1c/checkpoints/stage1/final/model.safetensors").is_file()
+        for _, st in t_1c.optimizer.state.items():
+            if "master_param" in st:
+                assert st["master_param"].dtype == torch.float32
+            for k in ("momentum_buffer", "exp_avg", "exp_avg_sq"):
+                if k in st:
+                    assert st[k].dtype == torch.float32
+        for bname, buf in t_1c._raw_model.named_buffers():
+            if "load_bias" in bname or bname in ("mgah_score_mean", "mgah_score_var", "mgah_ema_initialized"):
+                assert buf.dtype == torch.float32
+
+        probes_1c = t_1c.run_probes(max_new_tokens=8)
+        assert len(probes_1c) == 2
+        assert all(1.0 <= p["avg_exit_steps"] <= cfg_1c.model.n_loops for p in probes_1c)
+    finally:
+        torch.cuda.empty_cache()

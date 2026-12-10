@@ -851,3 +851,157 @@ def test_stage1b_stable_end_exact_step_alignment(tmp_path: Path) -> None:
     res_1c = trainer_1c.train()
     assert res_1c["global_step"] == 11
     assert trainer_1c.scheduler.lr_multiplier(11) == pytest.approx(app_1c.train.pretrain_min_lr_ratio)
+
+
+def test_per_block_grad_checkpoint_parity_and_moe_load_frac_invariance() -> None:
+    torch.manual_seed(77)
+    cfg_no_ckpt = _tiny_config(
+        n_prelude=2,
+        n_core_layers=3,
+        n_coda=2,
+        n_loops=3,
+        residual_mode="attnres",
+        loop_kv_mode="reuse_loop0",
+        use_moe=True,
+        use_engram=True,
+        use_gated_attn=True,
+        grad_checkpoint=False,
+        coda_grad_checkpoint=False,
+    )
+    cfg_ckpt = copy.deepcopy(cfg_no_ckpt)
+    cfg_ckpt.grad_checkpoint = True
+
+    m_ref = MyLLMLoopMoE(cfg_no_ckpt).train()
+    m_ckpt = MyLLMLoopMoE(cfg_ckpt).train()
+    m_ckpt.load_state_dict(m_ref.state_dict(), strict=True)
+
+    x = torch.randint(8, cfg_no_ckpt.vocab_size, (2, 16))
+    labels = x.clone()
+    doc_ids = torch.zeros_like(x)
+    doc_ids[0, 8:] = 1
+    attn_mask = torch.ones_like(x)
+
+    out_ref = m_ref(
+        x,
+        labels=labels,
+        doc_ids=doc_ids,
+        attention_mask=attn_mask,
+        phase="B",
+        early_exit_beta=0.02,
+        update_mgah_ema=False,
+    )
+    out_ckpt = m_ckpt(
+        x,
+        labels=labels,
+        doc_ids=doc_ids,
+        attention_mask=attn_mask,
+        phase="B",
+        early_exit_beta=0.02,
+        update_mgah_ema=False,
+    )
+
+    assert out_ref.loss is not None and out_ckpt.loss is not None
+    torch.testing.assert_close(out_ckpt.loss, out_ref.loss, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_ckpt.ce_loss, out_ref.ce_loss, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_ckpt.aux_loss, out_ref.aux_loss, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_ckpt.z_loss, out_ref.z_loss, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_ckpt.kl_loss, out_ref.kl_loss, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_ckpt.moe_loads, out_ref.moe_loads, atol=1e-5, rtol=1e-5)
+
+    out_ref.loss.backward()
+    out_ckpt.loss.backward()
+
+    # Exact parameter gradient parity across Prelude, Engram, Core (3-loop attnres + reuse_loop0 + MoE), and Coda
+    for (n_r, p_r), (n_c, p_c) in zip(m_ref.named_parameters(), m_ckpt.named_parameters()):
+        assert n_r == n_c
+        if p_r.grad is None:
+            assert p_c.grad is None, f"Unexpected grad on {n_c}"
+        else:
+            assert p_c.grad is not None, f"Missing grad on {n_c}"
+            torch.testing.assert_close(
+                p_c.grad,
+                p_r.grad,
+                atol=1e-4,
+                rtol=1e-4,
+                msg=lambda m, name=n_c: f"Grad mismatch for {name}: {m}",
+            )
+
+    # MoE load_frac & update_load_bias invariance under per-block use_reentrant=False recomputation
+    for l_idx, (l_r, l_c) in enumerate(zip(m_ref.core.layers, m_ckpt.core.layers)):
+        frac_r = l_r.moe._accum_counts / l_r.moe._accum_tokens.unsqueeze(-1).clamp_min(1.0)
+        frac_c = l_c.moe._accum_counts / l_c.moe._accum_tokens.unsqueeze(-1).clamp_min(1.0)
+        torch.testing.assert_close(frac_c, frac_r, atol=1e-6, rtol=1e-6)
+
+    m_ref.update_load_bias()
+    m_ckpt.update_load_bias()
+    for l_idx, (l_r, l_c) in enumerate(zip(m_ref.core.layers, m_ckpt.core.layers)):
+        torch.testing.assert_close(l_c.moe.load_bias, l_r.moe.load_bias, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for per-block grad_checkpoint VRAM benchmark")
+def test_cuda_bf16_per_block_grad_checkpoint_reduces_peak_vram() -> None:
+    def _measure_peak(grad_ckpt: bool) -> int:
+        torch.manual_seed(91)
+        cfg = _tiny_config(
+            d_model=256,
+            max_seq_len=2048,
+            n_q_heads=8,
+            n_kv_heads=4,
+            head_dim=32,
+            n_prelude=2,
+            n_core_layers=6,
+            n_coda=2,
+            n_loops=3,
+            d_ff_dense=512,
+            n_shared_experts=1,
+            d_ff_shared_expert=256,
+            n_routed_experts=8,
+            top_k=2,
+            d_ff_expert=256,
+            engram_buckets=256,
+            engram_dim=32,
+            grad_checkpoint=grad_ckpt,
+            coda_grad_checkpoint=True,
+            use_flash_causal_only=True,
+            use_chunked_ce=True,
+            ce_chunk_size=256,
+        )
+        model = MyLLMLoopMoE(cfg).to(device="cuda", dtype=torch.bfloat16).train()
+        x = torch.randint(8, cfg.vocab_size, (2, 2048), device="cuda")
+        labels = x.clone()
+        doc_ids = torch.zeros_like(x)
+        attn_mask = torch.ones_like(x)
+
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        base_mem = torch.cuda.memory_allocated()
+
+        out = model(
+            x,
+            labels=labels,
+            doc_ids=doc_ids,
+            attention_mask=attn_mask,
+            phase="B",
+            early_exit_beta=0.02,
+        )
+        assert out.loss is not None and torch.isfinite(out.loss)
+        out.loss.backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        assert len(grads) > 0 and all(torch.isfinite(g).all() for g in grads)
+        torch.cuda.synchronize()
+        peak_delta = int(torch.cuda.max_memory_allocated() - base_mem)
+
+        del model, out, grads, x, labels, doc_ids, attn_mask
+        torch.cuda.empty_cache()
+        return peak_delta
+
+    try:
+        peak_no_ckpt = _measure_peak(grad_ckpt=False)
+        peak_per_block_ckpt = _measure_peak(grad_ckpt=True)
+        assert peak_per_block_ckpt < peak_no_ckpt * 0.75, (
+            f"Expected per-block grad_checkpoint=True to reduce peak VRAM delta significantly: "
+            f"no_ckpt={peak_no_ckpt / (1024**2):.1f} MiB vs ckpt={peak_per_block_ckpt / (1024**2):.1f} MiB"
+        )
+    finally:
+        torch.cuda.empty_cache()

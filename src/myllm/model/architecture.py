@@ -835,8 +835,26 @@ class MyLLMLoopMoE(nn.Module):
         if torch.is_autocast_enabled(h.device.type):
             h = h.to(torch.get_autocast_dtype(h.device.type))
         engram_signals: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        use_ckpt = self.training and self.config.grad_checkpoint and torch.is_grad_enabled()
         for idx, block in enumerate(self.prelude):
-            h, _ = block(h, cos, sin, attn_mask=attn_mask)
+            if use_ckpt:
+                def _prelude_block(
+                    h_in: torch.Tensor,
+                    c_t: torch.Tensor,
+                    s_t: torch.Tensor,
+                    *opt_mask: torch.Tensor,
+                    _block: DenseBlock = block,
+                ) -> torch.Tensor:
+                    am = opt_mask[0] if len(opt_mask) > 0 else None
+                    out_h, _ = _block(h_in, c_t, s_t, attn_mask=am)
+                    return out_h
+
+                ckpt_args: List[torch.Tensor] = [h, cos, sin]
+                if attn_mask is not None:
+                    ckpt_args.append(attn_mask)
+                h = checkpoint(_prelude_block, *ckpt_args, use_reentrant=False)
+            else:
+                h, _ = block(h, cos, sin, attn_mask=attn_mask)
             if idx == 0 and self.engram is not None:
                 if return_signals:
                     h, engram_signals = self.engram(
@@ -2495,6 +2513,7 @@ class MyLLMLoopMoE(nn.Module):
             return {
                 "tokens": [[] for _ in range(g)],
                 "stopped_by_eos": [False for _ in range(g)],
+                "stop_tokens": [None for _ in range(g)],
             }
 
         was_training = self.training
@@ -2623,6 +2642,7 @@ class MyLLMLoopMoE(nn.Module):
             # 3) Batched parallel decode loop across all G sequences
             generated_lists: List[List[int]] = [[] for _ in range(g)]
             stopped_by_eos: List[bool] = [False for _ in range(g)]
+            stop_tokens: List[Optional[int]] = [None for _ in range(g)]
             last_logits = prefill_logits.expand(g, -1)
             cur_past_len = prompt_len
 
@@ -2647,6 +2667,7 @@ class MyLLMLoopMoE(nn.Module):
                     tid = int(next_ids_py[idx])
                     if tid in stop_ids:
                         stopped_by_eos[idx] = True
+                        stop_tokens[idx] = tid
                         feed_ids.append(pad_id)
                     else:
                         generated_lists[idx].append(tid)
@@ -2683,6 +2704,7 @@ class MyLLMLoopMoE(nn.Module):
             return {
                 "tokens": generated_lists,
                 "stopped_by_eos": stopped_by_eos,
+                "stop_tokens": stop_tokens,
             }
         finally:
             if ws is not None:

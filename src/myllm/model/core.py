@@ -165,6 +165,113 @@ class RecurrentCore(nn.Module):
         alpha = F.softmax(logits, dim=0).to(h_stack.dtype).unsqueeze(-1)
         return (alpha * h_stack).sum(dim=0)
 
+    def _run_core_layer_impl(
+        self,
+        x: torch.Tensor,
+        l_idx: int,
+        loop_idx: int,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        token_mask: Optional[torch.Tensor],
+        reuse_k: Optional[torch.Tensor],
+        reuse_v: Optional[torch.Tensor],
+        cache_loop0: bool,
+        mask_f: Optional[torch.Tensor] = None,
+        denom: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, ...]:
+        block = self.layers[l_idx]
+        ctrl_r = loop_idx if self.config.loop_independent_norm else 0
+        reuse_kv = (reuse_k, reuse_v) if (reuse_k is not None and reuse_v is not None) else None
+
+        attn_in = self.pre_attn_norms[ctrl_r][l_idx](x)
+        u, kv_out = block.attn(
+            attn_in,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            reuse_kv=reuse_kv,
+            use_cache=cache_loop0,
+        )
+
+        u_post = self.post_attn_norms[ctrl_r][l_idx](u)
+
+        if self.config.loop_gated_update:
+            if mask_f is None and token_mask is not None:
+                mask_f = token_mask.float()
+                denom = mask_f.sum().clamp_min(1.0)
+            g_a = torch.sigmoid(self.gate_a[loop_idx][l_idx](x).float())
+            x = x + g_a.to(x.dtype) * u_post
+            if mask_f is not None and denom is not None:
+                g_a_mean = ((g_a.squeeze(-1) * mask_f).sum() / denom).detach()
+            else:
+                g_a_mean = g_a.mean().detach()
+        else:
+            x = x + u_post
+            g_a_mean = torch.ones((), device=x.device, dtype=torch.float32)
+
+        moe_in = self.pre_moe_norms[ctrl_r][l_idx](x)
+        if block.use_moe:
+            m, stats = block.moe(moe_in, loop_idx=loop_idx, token_mask=token_mask)
+            aux_l = stats["aux_loss"]
+            z_l = stats["z_loss"]
+            ent_l = stats["entropy"]
+            load_l = stats["load_frac"]
+        else:
+            m = block.ffn(moe_in)
+            aux_l = torch.zeros((), device=x.device, dtype=torch.float32)
+            z_l = torch.zeros((), device=x.device, dtype=torch.float32)
+            ent_l = torch.zeros((), device=x.device, dtype=torch.float32)
+            load_l = torch.zeros(
+                self.config.n_routed_experts,
+                device=x.device,
+                dtype=torch.float32,
+            )
+
+        m_post = self.post_moe_norms[ctrl_r][l_idx](m)
+        if self.config.loop_gated_update:
+            g_m = torch.sigmoid(self.gate_m[loop_idx][l_idx](x).float())
+            x = x + g_m.to(x.dtype) * m_post
+            if mask_f is not None and denom is not None:
+                g_m_mean = ((g_m.squeeze(-1) * mask_f).sum() / denom).detach()
+            else:
+                g_m_mean = g_m.mean().detach()
+        else:
+            x = x + m_post
+            g_m_mean = torch.ones((), device=x.device, dtype=torch.float32)
+
+        gate_pair = torch.stack((g_a_mean, g_m_mean))
+        if cache_loop0:
+            assert kv_out is not None
+            return (x, aux_l, z_l, ent_l, load_l, gate_pair, kv_out[0], kv_out[1])
+        return (x, aux_l, z_l, ent_l, load_l, gate_pair)
+
+    def _run_core_layer(
+        self,
+        x: torch.Tensor,
+        l_idx: int,
+        loop_idx: int,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        token_mask: Optional[torch.Tensor],
+        reuse_k: Optional[torch.Tensor],
+        reuse_v: Optional[torch.Tensor],
+        cache_loop0: bool,
+    ) -> Tuple[torch.Tensor, ...]:
+        return self._run_core_layer_impl(
+            x=x,
+            l_idx=l_idx,
+            loop_idx=loop_idx,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            token_mask=token_mask,
+            reuse_k=reuse_k,
+            reuse_v=reuse_v,
+            cache_loop0=cache_loop0,
+        )
+
     def _run_loop_step(
         self,
         loop_idx: int,
@@ -185,7 +292,6 @@ class RecurrentCore(nn.Module):
         else:
             x = history[0]
 
-        ctrl_r = loop_idx if self.config.loop_independent_norm else 0
         flat_new_kvs: List[torch.Tensor] = []
 
         aux_losses: List[torch.Tensor] = []
@@ -196,74 +302,38 @@ class RecurrentCore(nn.Module):
 
         use_reuse_mode = self.config.loop_kv_mode == "reuse_loop0"
         cache_loop0 = use_reuse_mode and loop_idx == 0
-        mask_f = token_mask.float() if token_mask is not None else None
+        mask_f = token_mask.float() if (self.config.loop_gated_update and token_mask is not None) else None
         denom = mask_f.sum().clamp_min(1.0) if mask_f is not None else None
 
-        for l_idx, block in enumerate(self.layers):
-            reuse_kv = None
+        for l_idx in range(self.n_core_layers):
+            rk_l: Optional[torch.Tensor] = None
+            rv_l: Optional[torch.Tensor] = None
             if use_reuse_mode and loop_idx >= 1 and reuse_pairs is not None:
-                reuse_kv = reuse_pairs[l_idx]
+                rk_l, rv_l = reuse_pairs[l_idx]
 
-            attn_in = self.pre_attn_norms[ctrl_r][l_idx](x)
-            u, kv_out = block.attn(
-                attn_in,
+            layer_out = self._run_core_layer_impl(
+                x=x,
+                l_idx=l_idx,
+                loop_idx=loop_idx,
                 cos=cos,
                 sin=sin,
                 attn_mask=attn_mask,
-                reuse_kv=reuse_kv,
-                use_cache=cache_loop0,
+                token_mask=token_mask,
+                reuse_k=rk_l,
+                reuse_v=rv_l,
+                cache_loop0=cache_loop0,
+                mask_f=mask_f,
+                denom=denom,
             )
+            x, aux_l, z_l, ent_l, load_l, gate_l = layer_out[:6]
             if cache_loop0:
-                assert kv_out is not None
-                flat_new_kvs.append(kv_out[0])
-                flat_new_kvs.append(kv_out[1])
-
-            u_post = self.post_attn_norms[ctrl_r][l_idx](u)
-
-            if self.config.loop_gated_update:
-                g_a = torch.sigmoid(self.gate_a[loop_idx][l_idx](x).float())
-                x = x + g_a.to(x.dtype) * u_post
-                if mask_f is not None and denom is not None:
-                    g_a_mean = ((g_a.squeeze(-1) * mask_f).sum() / denom).detach()
-                else:
-                    g_a_mean = g_a.mean().detach()
-            else:
-                x = x + u_post
-                g_a_mean = torch.ones((), device=x.device, dtype=torch.float32)
-
-            moe_in = self.pre_moe_norms[ctrl_r][l_idx](x)
-            if block.use_moe:
-                m, stats = block.moe(moe_in, loop_idx=loop_idx, token_mask=token_mask)
-                aux_losses.append(stats["aux_loss"])
-                z_losses.append(stats["z_loss"])
-                entropies.append(stats["entropy"])
-                loads.append(stats["load_frac"])
-            else:
-                m = block.ffn(moe_in)
-                aux_losses.append(torch.zeros((), device=x.device, dtype=torch.float32))
-                z_losses.append(torch.zeros((), device=x.device, dtype=torch.float32))
-                entropies.append(torch.zeros((), device=x.device, dtype=torch.float32))
-                loads.append(
-                    torch.zeros(
-                        self.config.n_routed_experts,
-                        device=x.device,
-                        dtype=torch.float32,
-                    )
-                )
-
-            m_post = self.post_moe_norms[ctrl_r][l_idx](m)
-            if self.config.loop_gated_update:
-                g_m = torch.sigmoid(self.gate_m[loop_idx][l_idx](x).float())
-                x = x + g_m.to(x.dtype) * m_post
-                if mask_f is not None and denom is not None:
-                    g_m_mean = ((g_m.squeeze(-1) * mask_f).sum() / denom).detach()
-                else:
-                    g_m_mean = g_m.mean().detach()
-            else:
-                x = x + m_post
-                g_m_mean = torch.ones((), device=x.device, dtype=torch.float32)
-
-            gate_vals.append(torch.stack((g_a_mean, g_m_mean)))
+                flat_new_kvs.append(layer_out[6])
+                flat_new_kvs.append(layer_out[7])
+            aux_losses.append(aux_l)
+            z_losses.append(z_l)
+            entropies.append(ent_l)
+            loads.append(load_l)
+            gate_vals.append(gate_l)
 
         lambda_r = self.exit_gate(x, mem_features=mem_features, loop_idx=loop_idx)
         aux_sum = torch.stack(aux_losses).sum()
@@ -315,50 +385,105 @@ class RecurrentCore(nn.Module):
         eff_loops = self.effective_n_loops
         for r in range(eff_loops):
             if use_ckpt:
-                def _fn(
-                    *tensors: torch.Tensor,
-                    _r: int = r,
-                    _has_mask: bool = attn_mask is not None,
-                    _has_tmask: bool = token_mask is not None,
-                    _has_mem: bool = mem_features is not None,
-                    _has_reuse: bool = (r >= 1 and use_reuse_mode),
-                ) -> Tuple[torch.Tensor, ...]:
-                    idx = 0
-                    c_t = tensors[idx]; idx += 1
-                    s_t = tensors[idx]; idx += 1
-                    am = tensors[idx] if _has_mask else None
-                    if _has_mask:
-                        idx += 1
-                    tm = tensors[idx] if _has_tmask else None
-                    if _has_tmask:
-                        idx += 1
-                    mf = tensors[idx] if _has_mem else None
-                    if _has_mem:
-                        idx += 1
-                    if _has_reuse:
-                        kv_slice = tensors[idx : idx + n_kv_tensors]
-                        idx += n_kv_tensors
-                        rp = [
-                            (kv_slice[2 * li], kv_slice[2 * li + 1])
-                            for li in range(self.n_core_layers)
-                        ]
+                if r >= 1:
+                    if self.config.residual_mode == "attnres":
+                        x = self.attnres_aggregate(history, self.depth_queries[r - 1])
                     else:
-                        rp = None
-                    hist_t = tensors[idx:]
-                    return self._run_loop_step(_r, c_t, s_t, am, tm, rp, mf, *hist_t)
+                        x = history[-1]
+                else:
+                    x = history[0]
 
-                ckpt_inputs: List[torch.Tensor] = [cos, sin]
-                if attn_mask is not None:
-                    ckpt_inputs.append(attn_mask)
-                if token_mask is not None:
-                    ckpt_inputs.append(token_mask)
-                if mem_features is not None:
-                    ckpt_inputs.append(mem_features)
-                if r >= 1 and use_reuse_mode:
+                cache_loop0 = use_reuse_mode and r == 0
+                has_reuse = r >= 1 and use_reuse_mode
+                if has_reuse:
                     assert reuse_kv_flat is not None and len(reuse_kv_flat) == n_kv_tensors
-                    ckpt_inputs.extend(reuse_kv_flat)
-                ckpt_inputs.extend(history)
-                out = checkpoint(_fn, *ckpt_inputs, use_reentrant=False)
+
+                kv_l0_list: List[torch.Tensor] = []
+                aux_losses: List[torch.Tensor] = []
+                z_losses: List[torch.Tensor] = []
+                entropies: List[torch.Tensor] = []
+                loads: List[torch.Tensor] = []
+                gate_vals: List[torch.Tensor] = []
+
+                for l_idx in range(self.n_core_layers):
+                    rk_l: Optional[torch.Tensor] = (
+                        reuse_kv_flat[2 * l_idx] if (has_reuse and reuse_kv_flat is not None) else None
+                    )
+                    rv_l: Optional[torch.Tensor] = (
+                        reuse_kv_flat[2 * l_idx + 1] if (has_reuse and reuse_kv_flat is not None) else None
+                    )
+
+                    def _layer_fn(
+                        *tensors: torch.Tensor,
+                        _l_idx: int = l_idx,
+                        _r: int = r,
+                        _has_mask: bool = attn_mask is not None,
+                        _has_tmask: bool = token_mask is not None,
+                        _has_reuse: bool = (rk_l is not None and rv_l is not None),
+                        _cache_loop0: bool = cache_loop0,
+                    ) -> Tuple[torch.Tensor, ...]:
+                        idx = 0
+                        x_t = tensors[idx]; idx += 1
+                        c_t = tensors[idx]; idx += 1
+                        s_t = tensors[idx]; idx += 1
+                        am = tensors[idx] if _has_mask else None
+                        if _has_mask:
+                            idx += 1
+                        tm = tensors[idx] if _has_tmask else None
+                        if _has_tmask:
+                            idx += 1
+                        if _has_reuse:
+                            rk_t: Optional[torch.Tensor] = tensors[idx]
+                            rv_t: Optional[torch.Tensor] = tensors[idx + 1]
+                        else:
+                            rk_t = None
+                            rv_t = None
+                        return self._run_core_layer(
+                            x_t,
+                            _l_idx,
+                            _r,
+                            c_t,
+                            s_t,
+                            am,
+                            tm,
+                            rk_t,
+                            rv_t,
+                            _cache_loop0,
+                        )
+
+                    layer_inputs: List[torch.Tensor] = [x, cos, sin]
+                    if attn_mask is not None:
+                        layer_inputs.append(attn_mask)
+                    if token_mask is not None:
+                        layer_inputs.append(token_mask)
+                    if rk_l is not None and rv_l is not None:
+                        layer_inputs.append(rk_l)
+                        layer_inputs.append(rv_l)
+
+                    layer_out = checkpoint(_layer_fn, *layer_inputs, use_reentrant=False)
+                    x, aux_l, z_l, ent_l, load_l, gate_l = layer_out[:6]
+                    if cache_loop0:
+                        kv_l0_list.append(layer_out[6])
+                        kv_l0_list.append(layer_out[7])
+                    aux_losses.append(aux_l)
+                    z_losses.append(z_l)
+                    entropies.append(ent_l)
+                    loads.append(load_l)
+                    gate_vals.append(gate_l)
+
+                x_r = x
+                lambda_r = self.exit_gate(x_r, mem_features=mem_features, loop_idx=r)
+                aux_sum = torch.stack(aux_losses).sum()
+                z_sum = torch.stack(z_losses).sum()
+                entropy_layer = torch.stack(entropies)
+                loads_layer = torch.stack(loads)
+                gates_layer = torch.stack(gate_vals)
+                if cache_loop0:
+                    assert len(kv_l0_list) == n_kv_tensors, (
+                        f"Expected {n_kv_tensors} Loop-0 KV tensors for {self.n_core_layers} core layers, "
+                        f"got {len(kv_l0_list)}"
+                    )
+                    reuse_kv_flat = kv_l0_list
             else:
                 rp_eager = (
                     [
@@ -379,14 +504,14 @@ class RecurrentCore(nn.Module):
                     *history,
                 )
 
-            x_r, lambda_r, aux_sum, z_sum, entropy_layer, loads_layer, gates_layer = out[:7]
-            if r == 0 and use_reuse_mode:
-                kv_returned = list(out[7:])
-                assert len(kv_returned) == n_kv_tensors, (
-                    f"Expected {n_kv_tensors} Loop-0 KV tensors for {self.n_core_layers} core layers, "
-                    f"got {len(kv_returned)}"
-                )
-                reuse_kv_flat = kv_returned
+                x_r, lambda_r, aux_sum, z_sum, entropy_layer, loads_layer, gates_layer = out[:7]
+                if r == 0 and use_reuse_mode:
+                    kv_returned = list(out[7:])
+                    assert len(kv_returned) == n_kv_tensors, (
+                        f"Expected {n_kv_tensors} Loop-0 KV tensors for {self.n_core_layers} core layers, "
+                        f"got {len(kv_returned)}"
+                    )
+                    reuse_kv_flat = kv_returned
 
             h_prev = history[-1]
             with torch.no_grad():

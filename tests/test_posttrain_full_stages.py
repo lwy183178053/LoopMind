@@ -10,6 +10,7 @@ from myllm.config import AppConfig
 from myllm.data.dpo_dataset import tokenize_dpo_pair
 from myllm.data.grpo_dataset import (
     GRPODataset,
+    _verify_tool_call,
     format_grpo_prompt,
     score_think_format,
     verify_rlvr_completion,
@@ -535,5 +536,282 @@ def test_grpo_trainer_uses_batched_generate_group_once_per_prompt(tmp_path: Path
     assert gen_calls["group"] == 1
     assert gen_calls["serial"] == 0
     assert len(comp_ids) == 4 and len(comp_texts) == 4
+
+
+def test_generate_group_stop_tokens_and_grpo_rollout_appends_exact_stop_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tok = train_bilingual_tokenizer(
+        ["Hello world 1 + 1 = 2."],
+        save_dir=tmp_path / "tok",
+        vocab_size=256,
+        min_frequency=1,
+    )
+    cfg = _make_tiny_config(tmp_path, tok.vocab_size)
+    cfg.train.grpo_group_size = 4
+    cfg.train.grpo_max_new_tokens = 3
+
+    model = MyLLMLoopMoE(cfg.model).eval()
+    prompt = torch.tensor([[3, 10, 20, 30]], dtype=torch.long)
+
+    # max_new_tokens=0 early return must include stop_tokens of length group_size
+    empty_gen = model.generate_group(prompt, group_size=3, max_new_tokens=0, eos_token_ids=[2, 4])
+    assert empty_gen["tokens"] == [[], [], []]
+    assert empty_gen["stopped_by_eos"] == [False, False, False]
+    assert empty_gen["stop_tokens"] == [None, None, None]
+
+    # Row 0 stops on eos=2 at step 1; Row 1 stops on im_end=4 at step 0;
+    # Row 2 stops on eos=2 at step 2; Row 3 exhausts max_new_tokens=3 (stop_token=None).
+    step_outputs = [
+        torch.tensor([11, 4, 15, 21]),
+        torch.tensor([2, 99, 16, 22]),
+        torch.tensor([99, 99, 2, 23]),
+    ]
+    call_idx = {"n": 0}
+
+    def _fake_sample(logits, **kw):
+        i = call_idx["n"]
+        call_idx["n"] += 1
+        return step_outputs[i].to(logits.device)
+
+    monkeypatch.setattr(model, "_sample_next_token_batch", _fake_sample)
+    out = model.generate_group(
+        prompt,
+        group_size=4,
+        max_new_tokens=3,
+        temperature=0.8,
+        top_p=0.95,
+        early_exit_threshold=float("inf"),
+        eos_token_ids=[2, 4],
+    )
+    assert out["tokens"] == [[11], [], [15, 16], [21, 22, 23]]
+    assert out["stopped_by_eos"] == [True, True, True, False]
+    assert out["stop_tokens"] == [2, 4, 2, None]
+
+    # Verify GRPOTrainer._sample_group_rollouts appends the exact sampled stop token per row
+    proc = tmp_path / "proc"
+    proc.mkdir(parents=True, exist_ok=True)
+    CheckpointManager(cfg.train.checkpoints_dir, stage=2).save_checkpoint(
+        model=MyLLMLoopMoE(cfg.model), optimizer=None, scheduler=None, global_step=1, config=cfg, is_final=True
+    )
+    grpo_rec = {
+        "id": "m0",
+        "domain": "math",
+        "prompt": [{"role": "user", "content": "1+1?"}],
+        "verifier": {"type": "math_exact", "answer": "2"},
+    }
+    (proc / "grpo_train.jsonl").write_text(json.dumps(grpo_rec) + "\n", encoding="utf-8")
+    trainer = GRPOTrainer(cfg, tokenizer=tok)
+
+    trainer_idx = {"n": 0}
+
+    def _trainer_fake_sample(logits, **kw):
+        i = trainer_idx["n"]
+        trainer_idx["n"] += 1
+        return step_outputs[i].to(logits.device)
+
+    monkeypatch.setattr(trainer.model, "_sample_next_token_batch", _trainer_fake_sample)
+    comp_ids, _ = trainer._sample_group_rollouts([3, 10, 20, 30], group_size=4)
+    assert comp_ids == [[11, 2], [4], [15, 16, 2], [21, 22, 23]]
+
+
+def test_verify_tool_call_blocks_think_tag_spoofing() -> None:
+    verifier = {
+        "type": "tool_call",
+        "expected_tool": "calculator",
+        "required_arg_values": ["(120 * 15) + 10"],
+    }
+
+    # (a) Spoofed <tool_call> inside <think>...</think> followed by non-tool visible text -> 0.0
+    spoof_visible = (
+        '<think>\nMaybe call <tool_call>{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}</tool_call>\n</think>\n'
+        "Here is my final answer without calling any tool: 1810."
+    )
+    assert _verify_tool_call(spoof_visible, verifier) == 0.0
+    _, task_a, _ = verify_rlvr_completion(spoof_visible, verifier)
+    assert task_a == 0.0
+
+    # (b) <think><tool_call>...</tool_call></think> with empty post-think text -> 0.0
+    spoof_empty_post = (
+        '<think><tool_call>{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}</tool_call></think>'
+    )
+    assert _verify_tool_call(spoof_empty_post, verifier) == 0.0
+    _, task_b, _ = verify_rlvr_completion(spoof_empty_post, verifier)
+    assert task_b == 0.0
+
+    # (c) Unclosed <think><tool_call>... -> 0.0
+    spoof_unclosed = (
+        '<think>\nReasoning without closing tag.\n<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>'
+    )
+    assert _verify_tool_call(spoof_unclosed, verifier) == 0.0
+    _, task_c, _ = verify_rlvr_completion(spoof_unclosed, verifier)
+    assert task_c == 0.0
+
+    # (d) Nested unbalanced <think><think>...</think> -> 0.0
+    nested_unbalanced_open = (
+        '<think><think>inner</think>\n<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>'
+    )
+    assert _verify_tool_call(nested_unbalanced_open, verifier) == 0.0
+    _, task_d_unbal, _ = verify_rlvr_completion(nested_unbalanced_open, verifier)
+    assert task_d_unbal == 0.0
+
+    # (e) Leading unmatched </think> -> 0.0
+    leading_unmatched_close = (
+        '</think>\n<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>'
+    )
+    assert _verify_tool_call(leading_unmatched_close, verifier) == 0.0
+    _, task_e_close, _ = verify_rlvr_completion(leading_unmatched_close, verifier)
+    assert task_e_close == 0.0
+
+    # (f) Valid <think>...</think>\n<tool_call>...</tool_call> -> 1.0
+    valid = (
+        "<think>\nLet us compute 120 * 15 + 10 accurately with the calculator tool.\n</think>\n"
+        '<tool_call>\n{"name":"calculator","arguments":{"expression":"120 * 15 + 10"}}\n</tool_call>'
+    )
+    assert _verify_tool_call(valid, verifier) == 1.0
+    _, task_d, fmt_d = verify_rlvr_completion(valid, verifier)
+    assert task_d == 1.0 and fmt_d == 1.0
+
+
+def test_grpo_resume_auto_stale_base_checkpoint_fallback(tmp_path: Path) -> None:
+    tok = train_bilingual_tokenizer(
+        ["Hello world 1 + 1 = 2."],
+        save_dir=tmp_path / "tok",
+        vocab_size=256,
+        min_frequency=1,
+    )
+    cfg = _make_tiny_config(tmp_path, tok.vocab_size)
+    cfg.train.grpo_total_steps = 2
+    cfg.train.grpo_save_interval = 1
+
+    proc = tmp_path / "proc"
+    proc.mkdir(parents=True, exist_ok=True)
+    CheckpointManager(cfg.train.checkpoints_dir, stage=2).save_checkpoint(
+        model=MyLLMLoopMoE(cfg.model), optimizer=None, scheduler=None, global_step=1, config=cfg, is_final=True
+    )
+    grpo_rec = {
+        "id": "m0",
+        "domain": "math",
+        "prompt": [{"role": "user", "content": "1+1?"}],
+        "verifier": {"type": "math_exact", "answer": "2"},
+    }
+    (proc / "grpo_train.jsonl").write_text("\n".join([json.dumps(grpo_rec)] * 4) + "\n", encoding="utf-8")
+
+    t3a = GRPOTrainer(cfg, tokenizer=tok, max_steps=1)
+    res_a = t3a.train()
+    assert res_a["global_step"] == 1
+
+    # Poison base_checkpoint in trainer_state.json to simulate resuming on another VM/workdir
+    ts_path = Path(cfg.train.checkpoints_dir) / "stage3" / "step_000001" / "trainer_state.json"
+    ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
+    ts_data["base_checkpoint"] = str(tmp_path / "stale_removed_vm" / "checkpoints" / "stage2" / "final")
+    ts_path.write_text(json.dumps(ts_data, indent=2), encoding="utf-8")
+
+    t3b = GRPOTrainer(cfg, tokenizer=tok, resume="auto")
+    expected_s2 = (Path(cfg.train.checkpoints_dir) / "stage2" / "final").resolve()
+    assert Path(t3b.base_checkpoint).resolve() == expected_s2
+    assert t3b.global_step == 1
+    res_b = t3b.train()
+    assert res_b["global_step"] == 2
+    assert (Path(cfg.train.checkpoints_dir) / "stage3" / "final" / "model.safetensors").is_file()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for BF16 GRPO empirical test")
+def test_cuda_bf16_generate_group_greedy_parity_and_grpo_step(tmp_path: Path) -> None:
+    tok = train_bilingual_tokenizer(
+        ["Hello world 1 + 1 = 2. Deep learning loop transformer."],
+        save_dir=tmp_path / "tok",
+        vocab_size=256,
+        min_frequency=1,
+    )
+    try:
+        # 1) Greedy generate_group vs generate parity in CUDA BF16 across loop_kv_mode
+        for kv_mode in ("reuse_loop0", "recompute"):
+            torch.manual_seed(321)
+            cfg_g = _make_tiny_config(tmp_path, tok.vocab_size)
+            cfg_g.model.loop_kv_mode = kv_mode
+            model = MyLLMLoopMoE(cfg_g.model).to(device="cuda", dtype=torch.bfloat16).eval()
+            prompt = torch.tensor([[3, 12, 25, 41, 7, 19]], dtype=torch.long, device="cuda")
+
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                ref = model.generate(
+                    prompt,
+                    max_new_tokens=10,
+                    temperature=0.0,
+                    top_p=1.0,
+                    repetition_penalty=1.0,
+                    early_exit_threshold=float("inf"),
+                    eos_token_ids=[2, 4],
+                )
+                batched = model.generate_group(
+                    prompt,
+                    group_size=4,
+                    max_new_tokens=10,
+                    temperature=0.0,
+                    top_p=1.0,
+                    repetition_penalty=1.0,
+                    early_exit_threshold=float("inf"),
+                    eos_token_ids=[2, 4],
+                )
+            assert len(batched["tokens"]) == 4
+            assert len(batched["stopped_by_eos"]) == 4
+            assert len(batched["stop_tokens"]) == 4
+            for row_tokens, hit_eos, stop_tok in zip(
+                batched["tokens"], batched["stopped_by_eos"], batched["stop_tokens"]
+            ):
+                assert row_tokens == ref["tokens"]
+                assert row_tokens == batched["tokens"][0]
+                assert hit_eos == batched["stopped_by_eos"][0]
+                assert stop_tok == batched["stop_tokens"][0]
+                if hit_eos:
+                    assert stop_tok in (2, 4)
+                else:
+                    assert stop_tok is None and len(row_tokens) == 10
+            del model
+
+        # 2) End-to-end GRPOTrainer loss + backward + train step on CUDA BF16
+        cfg = _make_tiny_config(tmp_path, tok.vocab_size)
+        cfg.train.device = "cuda"
+        cfg.train.dtype = "bfloat16"
+        cfg.train.grpo_total_steps = 1
+        cfg.train.grpo_save_interval = 1
+        cfg.train.grpo_group_size = 2
+        cfg.train.grpo_max_new_tokens = 8
+        cfg.train.grpo_kl_beta = 0.04
+
+        proc = tmp_path / "proc"
+        proc.mkdir(parents=True, exist_ok=True)
+        CheckpointManager(cfg.train.checkpoints_dir, stage=2).save_checkpoint(
+            model=MyLLMLoopMoE(cfg.model), optimizer=None, scheduler=None, global_step=1, config=cfg, is_final=True
+        )
+        grpo_rec = {
+            "id": "m0",
+            "domain": "math",
+            "prompt": [{"role": "user", "content": "What is 1+1?"}],
+            "verifier": {"type": "math_exact", "answer": "2"},
+        }
+        (proc / "grpo_train.jsonl").write_text("\n".join([json.dumps(grpo_rec)] * 4) + "\n", encoding="utf-8")
+
+        trainer = GRPOTrainer(cfg, tokenizer=tok)
+        assert trainer.device.type == "cuda"
+        assert trainer.ref_model is not None
+
+        trainer.model.train()
+        trainer.optimizer.zero_grad(set_to_none=True)
+        loss, stats = trainer._compute_prompt_grpo_loss(trainer.train_dataset[0])
+        assert torch.isfinite(loss)
+        loss.backward()
+        grads = [p.grad for p in trainer.model.parameters() if p.grad is not None]
+        assert len(grads) > 0
+        assert all(torch.isfinite(g).all() for g in grads)
+        trainer.optimizer.zero_grad(set_to_none=True)
+
+        res = trainer.train()
+        assert res["global_step"] == 1
+        assert len(trainer.metrics_history) == 1
+        assert torch.isfinite(torch.tensor(trainer.metrics_history[0]["loss"]))
+        assert (Path(cfg.train.checkpoints_dir) / "stage3" / "final" / "model.safetensors").is_file()
+    finally:
+        torch.cuda.empty_cache()
 
 

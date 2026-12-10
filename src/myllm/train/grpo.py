@@ -175,7 +175,8 @@ class GRPOTrainer:
                     ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
                     orig_base = ts_data.get("base_checkpoint")
                     if isinstance(orig_base, str) and orig_base.strip():
-                        base_checkpoint = orig_base.strip()
+                        if (Path(orig_base.strip()) / "model.safetensors").is_file():
+                            base_checkpoint = orig_base.strip()
                 except Exception:
                     pass
 
@@ -366,12 +367,14 @@ class GRPOTrainer:
 
             comp_id_list: List[List[int]] = []
             comp_text_list: List[str] = []
-            for raw_ids, hit_eos in zip(gen["tokens"], gen["stopped_by_eos"]):
+            stop_toks = gen.get("stop_tokens") or [None for _ in gen["tokens"]]
+            for raw_ids, hit_eos, stop_tok in zip(gen["tokens"], gen["stopped_by_eos"], stop_toks):
                 gen_ids = [int(t) for t in raw_ids]
                 text = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
-                # Append im_end when rollout stopped cleanly on an EOS/im_end token
+                # Append the exact sampled stop token when rollout stopped cleanly on EOS/im_end
                 if hit_eos:
-                    gen_ids = gen_ids + [int(self.mcfg.im_end_token_id)]
+                    append_tok = int(stop_tok) if stop_tok is not None else int(self.mcfg.im_end_token_id)
+                    gen_ids = gen_ids + [append_tok]
                 elif not gen_ids:
                     gen_ids = [int(self.mcfg.im_end_token_id)]
                 comp_id_list.append(gen_ids)

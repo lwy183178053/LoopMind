@@ -243,7 +243,17 @@ def _verify_tool_call(completion: str, verifier: Dict[str, Any]) -> float:
         if bad and bad in full:
             return 0.0
 
-    calls = parse_tool_calls(full)
+    if (
+        full.count("<think>") != full.count("</think>")
+        or ("<think>" in full and full.rfind("<think>") > full.rfind("</think>"))
+    ):
+        return 0.0
+
+    visible = strip_think_tags(full)
+    if not visible:
+        return 0.0
+
+    calls = parse_tool_calls(visible)
     if not calls:
         return 0.0
 
