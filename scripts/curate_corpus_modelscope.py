@@ -571,29 +571,44 @@ def ensure_ms_readme_has_pretrain(ms_api: Any, ms_repo: str, work: Path) -> None
     return
 
 
-def list_remote_shards(ms_api: Any, hf_api: Any, src: Dict[str, Any]) -> List[str]:
+def list_remote_shards(ms_api: Any, hf_api: Any, src: Dict[str, Any], *, page_size: int = 1000, max_attempts: int = 4) -> List[str]:
     exts = tuple(src["ext"])
     roots = list(src["roots"]) if src.get("roots") else [src.get("root") or ""]
     if src["hub"] == "ms":
         out: List[str] = []
+        eff_page_size = max(1, int(page_size))
         for root in roots:
             page = 1
+            seen_in_root: set[str] = set()
             while True:
-                items = ms_api.get_dataset_files(
-                    repo_id=src["repo"],
-                    root_path=root or "/",
-                    recursive=True,
-                    page_number=page,
-                    page_size=100,
-                )
+                items = None
+                for attempt in range(1, max_attempts + 1):
+                    try:
+                        items = ms_api.get_dataset_files(
+                            repo_id=src["repo"],
+                            root_path=root or "/",
+                            recursive=True,
+                            page_number=page,
+                            page_size=eff_page_size,
+                        )
+                        break
+                    except Exception as e:
+                        if attempt == max_attempts:
+                            raise
+                        wait = min(20.0, 2.0 * attempt + random.uniform(0.5, 2.0))
+                        print(f"[list_ms] {src['repo']}/{root} p={page} attempt {attempt}/{max_attempts} warn: {str(e)[:120]}; retrying in {wait:.1f}s...", flush=True)
+                        time.sleep(wait)
                 if not items:
                     break
+                added_new = 0
                 for f in items:
-                    if f.get("Type") == "blob":
-                        p = str(f.get("Path") or "")
-                        if p.endswith(exts):
-                            out.append(p)
-                if len(items) < 100:
+                    p = str(f.get("Path") or "")
+                    if p and p not in seen_in_root:
+                        seen_in_root.add(p)
+                        added_new += 1
+                    if f.get("Type") == "blob" and p.endswith(exts):
+                        out.append(p)
+                if len(items) < eff_page_size or added_new == 0:
                     break
                 page += 1
         return sorted(set(out))
@@ -602,12 +617,45 @@ def list_remote_shards(ms_api: Any, hf_api: Any, src: Dict[str, Any]) -> List[st
         kw: Dict[str, Any] = {"repo_id": src["repo"], "repo_type": "dataset", "recursive": True}
         if root:
             kw["path_in_repo"] = root
-        for it in hf_api.list_repo_tree(**kw):
-            p = getattr(it, "path", "")
-            sz = getattr(it, "size", None)
-            if sz is not None and p.endswith(exts):
-                out.append(p)
+        for attempt in range(1, max_attempts + 1):
+            try:
+                batch_paths: List[str] = []
+                for it in hf_api.list_repo_tree(**kw):
+                    p = getattr(it, "path", "")
+                    sz = getattr(it, "size", None)
+                    if sz is not None and p.endswith(exts):
+                        batch_paths.append(p)
+                out.extend(batch_paths)
+                break
+            except Exception as e:
+                if attempt == max_attempts:
+                    raise
+                wait = min(20.0, 2.0 * attempt + random.uniform(0.5, 2.0))
+                print(f"[list_hf] {src['repo']}/{root} attempt {attempt}/{max_attempts} warn: {str(e)[:120]}; retrying in {wait:.1f}s...", flush=True)
+                time.sleep(wait)
     return sorted(set(out))
+
+
+def _should_commit_phase2(
+    *,
+    pending_upload_shards: int,
+    uncommitted_shards_count: int,
+    buffered_chars: int,
+    elapsed_since_commit: float,
+    force: bool = False,
+) -> bool:
+    """Decide whether Phase 2 should flush & upload a ModelScope batch without spamming tiny commits."""
+    if force:
+        return True
+    if pending_upload_shards >= 2:
+        return True
+    if uncommitted_shards_count >= 4 and buffered_chars >= 120_000_000:
+        return True
+    if uncommitted_shards_count >= 32 and (buffered_chars > 0 or pending_upload_shards > 0):
+        return True
+    if elapsed_since_commit >= 900.0 and (buffered_chars >= 10_000_000 or pending_upload_shards > 0):
+        return True
+    return False
 
 
 def _write_status(work: Path, *, slot_id: int, phase: str, state: str, msg: str) -> None:
@@ -670,6 +718,8 @@ def iter_shard_texts(local_path: Path, fields: Sequence[str], title_field: Optio
                     obj = json.loads(line)
                 except Exception:
                     continue
+                if not isinstance(obj, dict):
+                    continue
                 for f in fields:
                     if obj.get(f):
                         yield str(obj[f])
@@ -683,11 +733,15 @@ def iter_shard_texts(local_path: Path, fields: Sequence[str], title_field: Optio
                     obj = json.loads(line)
                 except Exception:
                     continue
+                if not isinstance(obj, dict):
+                    continue
                 for f in fields:
                     if obj.get(f):
                         yield str(obj[f])
                         break
     elif name.endswith(".zst"):
+        if _zstd is None:
+            raise RuntimeError("zstandard is required to read .zst shards")
         dctx = _zstd.ZstdDecompressor()
         with local_path.open("rb") as raw_fh:
             with dctx.stream_reader(raw_fh) as reader:
@@ -698,6 +752,8 @@ def iter_shard_texts(local_path: Path, fields: Sequence[str], title_field: Optio
                     try:
                         obj = json.loads(line)
                     except Exception:
+                        continue
+                    if not isinstance(obj, dict):
                         continue
                     for f in fields:
                         if obj.get(f):
@@ -992,6 +1048,7 @@ def run_phase2_100b(
     dom_rows: Dict[str, List[Dict[str, Any]]] = {d: [] for d in DOMAINS}
     dom_chars: Dict[str, int] = {d: 0 for d in DOMAINS}
     pending_upload_shards = 0
+    last_commit_ts = time.time()
 
     def _flush_domain(dom: str, src_name: str, src_state: Dict[str, Any]) -> None:
         nonlocal pending_upload_shards
@@ -1012,8 +1069,14 @@ def run_phase2_100b(
 
     def _commit_and_upload(src_name: str, src_state: Dict[str, Any], uncommitted_shards: List[str], *, force: bool = False) -> None:
         """Flush buffered rows, upload staged shards to ModelScope, and ONLY THEN commit done_shards."""
-        nonlocal pending_upload_shards
-        if not force and pending_upload_shards < 2 and len(uncommitted_shards) < 4:
+        nonlocal pending_upload_shards, last_commit_ts
+        if not _should_commit_phase2(
+            pending_upload_shards=pending_upload_shards,
+            uncommitted_shards_count=len(uncommitted_shards),
+            buffered_chars=sum(dom_chars.values()),
+            elapsed_since_commit=time.time() - last_commit_ts,
+            force=force,
+        ):
             return
         # Always flush in-memory rows before committing uncommitted_shards so zero documents are lost on VM rotation
         for dom in DOMAINS:
@@ -1033,6 +1096,7 @@ def run_phase2_100b(
             )
             shutil.rmtree(out_stage, ignore_errors=True)
         pending_upload_shards = 0
+        last_commit_ts = time.time()
         if uncommitted_shards:
             src_state["done_shards"].extend(uncommitted_shards)
             uncommitted_shards.clear()
@@ -1079,14 +1143,24 @@ def run_phase2_100b(
                     shutil.rmtree(tmp_dl, ignore_errors=True)
                 tmp_dl.mkdir(parents=True, exist_ok=True)
                 t_sh = time.time()
-                try:
-                    if src["hub"] == "ms":
-                        lp = Path(dataset_file_download(src["repo"], remote_shard, local_dir=str(tmp_dl)))
-                    else:
-                        lp = Path(hf_hub_download(repo_id=src["repo"], repo_type="dataset", token=hf_token, filename=remote_shard, local_dir=str(tmp_dl)))
-                except Exception as e:
-                    print(f"[PHASE2] Download warn {sname} shard {remote_shard}: {str(e)[:160]}; skipping shard", flush=True)
-                    shutil.rmtree(tmp_dl, ignore_errors=True)
+                lp: Optional[Path] = None
+                for dl_att in range(1, 4):
+                    try:
+                        if src["hub"] == "ms":
+                            lp = Path(dataset_file_download(src["repo"], remote_shard, local_dir=str(tmp_dl)))
+                        else:
+                            lp = Path(hf_hub_download(repo_id=src["repo"], repo_type="dataset", token=hf_token, filename=remote_shard, local_dir=str(tmp_dl)))
+                        break
+                    except Exception as e:
+                        if dl_att == 3:
+                            print(f"[PHASE2] Download warn {sname} shard {remote_shard}: {str(e)[:160]}; skipping shard", flush=True)
+                            shutil.rmtree(tmp_dl, ignore_errors=True)
+                            lp = None
+                        else:
+                            wait = 3.0 * dl_att + random.uniform(1.0, 4.0)
+                            print(f"[PHASE2] Download retry {dl_att}/3 {sname} {remote_shard}: {str(e)[:120]}; waiting {wait:.1f}s...", flush=True)
+                            time.sleep(wait)
+                if lp is None or not lp.is_file():
                     continue
 
                 batch: List[str] = []
@@ -1125,8 +1199,11 @@ def run_phase2_100b(
                             if dom_chars[dom] >= shard_target_chars:
                                 _flush_domain(dom, sname, st)
 
+                parse_ok = False
+                seen_rows = 0
                 try:
                     for raw_txt in iter_shard_texts(lp, src["fields"], src.get("title_field"), src.get("min_score")):
+                        seen_rows += 1
                         batch.append(raw_txt)
                         if len(batch) >= 2048:
                             inflight.append(pool.submit(_process_text_batch, (batch, src["dom"], 120)))
@@ -1139,13 +1216,15 @@ def run_phase2_100b(
                     if batch and st["kept_tokens"] < target_tok:
                         inflight.append(pool.submit(_process_text_batch, (batch, src["dom"], 120)))
                     _consume(inflight)
+                    parse_ok = True
                 except Exception as e:
-                    print(f"[PHASE2] Parse warn {sname} shard {remote_shard}: {str(e)[:160]}", flush=True)
+                    print(f"[PHASE2] Parse warn {sname} shard {remote_shard} (seen={seen_rows}): {str(e)[:160]}", flush=True)
                 finally:
                     shutil.rmtree(tmp_dl, ignore_errors=True)
 
-                uncommitted_shards.append(remote_shard)
-                done_set.add(remote_shard)
+                if parse_ok or seen_rows > 0:
+                    uncommitted_shards.append(remote_shard)
+                    done_set.add(remote_shard)
                 prev_uncommitted = len(uncommitted_shards)
                 _commit_and_upload(sname, st, uncommitted_shards, force=False)
                 if prev_uncommitted > 0 and not uncommitted_shards:

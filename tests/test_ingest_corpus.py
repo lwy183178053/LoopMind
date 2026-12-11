@@ -268,3 +268,66 @@ def test_curate_corpus_modelscope_recipe_hygiene_and_streaming_merge(tmp_path: P
     exp = np.unique(np.concatenate(refs))
     assert cnt == exp.size
     assert np.array_equal(got, exp)
+
+
+def test_curate_corpus_list_shards_iter_formats_and_commit_batching(tmp_path: Path) -> None:
+    import gzip
+    import pyarrow as pa
+    import curate_corpus_modelscope as ccm
+
+    # 1. list_remote_shards: retries transient errors, uses page_size=1000, and stops if server repeats a page
+    class _FakeMsApi:
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, int]] = []
+            self.failed_once = False
+
+        def get_dataset_files(self, *, repo_id: str, root_path: str, recursive: bool, page_number: int, page_size: int):
+            self.calls.append((page_number, page_size))
+            if page_number == 1 and not self.failed_once:
+                self.failed_once = True
+                raise ConnectionError("transient 502")
+            if page_number == 1:
+                return [{"Type": "blob", "Path": f"{root_path}/a.parquet"}, {"Type": "blob", "Path": f"{root_path}/b.parquet"}]
+            # Simulate buggy server repeating page 1 forever
+            return [{"Type": "blob", "Path": f"{root_path}/a.parquet"}, {"Type": "blob", "Path": f"{root_path}/b.parquet"}]
+
+    fake_ms = _FakeMsApi()
+    shards = ccm.list_remote_shards(
+        fake_ms,
+        None,
+        {"hub": "ms", "repo": "org/ds", "root": "sub", "ext": (".parquet",)},
+        page_size=2,
+        max_attempts=3,
+    )
+    assert shards == ["sub/a.parquet", "sub/b.parquet"]
+    assert fake_ms.calls == [(1, 2), (1, 2), (2, 2)]
+
+    # Verify default page_size is 1000
+    fake_ms_def = _FakeMsApi()
+    ccm.list_remote_shards(fake_ms_def, None, {"hub": "ms", "repo": "org/ds", "root": "sub", "ext": (".parquet",)})
+    assert fake_ms_def.calls[-1][1] == 1000
+
+    # 2. iter_shard_texts: parquet (title_field + min_score), jsonl (with non-dict lines), json.gz
+    pq_path = tmp_path / "sample.parquet"
+    pq.write_table(
+        pa.Table.from_pydict({"title": ["T1", "T2"], "text": ["body1", "body2"], "int_score": [2, 4]}),
+        pq_path,
+    )
+    assert list(ccm.iter_shard_texts(pq_path, ("text",), title_field="title", min_score=3)) == ["== T2 ==\n\nbody2"]
+
+    jsonl_path = tmp_path / "mixed.jsonl"
+    jsonl_path.write_text('["not_a_dict"]\n123\n{bad json\n{"content": "hello world"}\n', encoding="utf-8")
+    assert list(ccm.iter_shard_texts(jsonl_path, ("text", "content"))) == ["hello world"]
+
+    gz_path = tmp_path / "sample.json.gz"
+    with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+        fh.write('"str_line"\n{"text": "gz_doc"}\n')
+    assert list(ccm.iter_shard_texts(gz_path, ("text",))) == ["gz_doc"]
+
+    # 3. _should_commit_phase2: prevents tiny-shard commit storm while still flushing large/aged batches
+    assert ccm._should_commit_phase2(pending_upload_shards=0, uncommitted_shards_count=4, buffered_chars=5_000_000, elapsed_since_commit=60.0) is False
+    assert ccm._should_commit_phase2(pending_upload_shards=0, uncommitted_shards_count=4, buffered_chars=120_000_000, elapsed_since_commit=60.0) is True
+    assert ccm._should_commit_phase2(pending_upload_shards=2, uncommitted_shards_count=1, buffered_chars=0, elapsed_since_commit=10.0) is True
+    assert ccm._should_commit_phase2(pending_upload_shards=0, uncommitted_shards_count=32, buffered_chars=1_000, elapsed_since_commit=60.0) is True
+    assert ccm._should_commit_phase2(pending_upload_shards=0, uncommitted_shards_count=2, buffered_chars=15_000_000, elapsed_since_commit=905.0) is True
+    assert ccm._should_commit_phase2(pending_upload_shards=0, uncommitted_shards_count=0, buffered_chars=0, elapsed_since_commit=0.0, force=True) is True
