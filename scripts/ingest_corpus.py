@@ -102,6 +102,7 @@ RL_SCHEMA = pa.schema(
     [
         ("id", pa.string()),
         ("domain", pa.string()),
+        ("difficulty", pa.string()),
         ("source", pa.string()),
         ("prompt", pa.list_(MESSAGE_STRUCT)),
         ("prompt_text", pa.string()),
@@ -109,6 +110,13 @@ RL_SCHEMA = pa.schema(
         ("verifier_json", pa.string()),
     ]
 )
+
+_VALID_RL_DIFFICULTIES = {"easy", "medium", "hard"}
+
+
+def _normalize_rl_difficulty(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in _VALID_RL_DIFFICULTIES else "medium"
 
 # ---------------- Fast Deterministic 5-Domain Pretrain Classifier ----------------
 
@@ -652,6 +660,7 @@ def build_posttrain_parquet(
                 rec = {
                     "id": str(obj.get("id") or f"rl_tr_{dom}_{idx:05d}"),
                     "domain": dom,
+                    "difficulty": _normalize_rl_difficulty(obj.get("difficulty")),
                     "source": sanitize_source_tag(str(obj.get("source") or "unknown")),
                     "prompt": p_msgs,
                     "prompt_text": _messages_to_text(p_msgs),
@@ -681,6 +690,7 @@ def build_posttrain_parquet(
                 rec = {
                     "id": str(obj.get("id") or f"rl_va_{dom}_{idx:05d}"),
                     "domain": dom,
+                    "difficulty": _normalize_rl_difficulty(obj.get("difficulty")),
                     "source": sanitize_source_tag(str(obj.get("source") or "unknown")),
                     "prompt": p_msgs,
                     "prompt_text": _messages_to_text(p_msgs),
@@ -988,6 +998,7 @@ def ingest_new_corpus(
                 row = {
                     "id": str(rec.get("id") or f"rl_{tag}_{idx:06d}"),
                     "domain": dom,
+                    "difficulty": _normalize_rl_difficulty(rec.get("difficulty")),
                     "source": sanitize_source_tag(str(rec.get("source") or clean_source)),
                     "prompt": p_msgs,
                     "prompt_text": _messages_to_text(p_msgs),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,15 +23,46 @@ _NUM_EXTRACT_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?(?:/\d+)?")
 _WS_RE = re.compile(r"\s+")
 
 _UNITTEST_RUNNER = r"""
-import builtins, contextlib, io, json, sys
+import bisect, builtins, collections, contextlib, datetime, decimal, fractions, functools, heapq, io, itertools, json, math, re, string, sys
+from typing import Any, Callable, DefaultDict, Deque, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 builtins.input = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("input disabled"))
 payload = json.loads(sys.stdin.read())
+setup_code = payload.get("setup_code") or ""
 code = payload["code"]
 test_code = payload["test_code"]
-ns = {"__name__": "__main__"}
+ns = {
+    "__name__": "__main__",
+    "Any": Any,
+    "Callable": Callable,
+    "DefaultDict": DefaultDict,
+    "Deque": Deque,
+    "Dict": Dict,
+    "Iterable": Iterable,
+    "Iterator": Iterator,
+    "List": List,
+    "Optional": Optional,
+    "Sequence": Sequence,
+    "Set": Set,
+    "Tuple": Tuple,
+    "Union": Union,
+    "math": math,
+    "collections": collections,
+    "heapq": heapq,
+    "bisect": bisect,
+    "itertools": itertools,
+    "functools": functools,
+    "re": re,
+    "string": string,
+    "json": json,
+    "datetime": datetime,
+    "decimal": decimal,
+    "fractions": fractions,
+}
 buf = io.StringIO()
 try:
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        if setup_code:
+            exec(compile(setup_code, "<setup>", "exec"), ns)
         exec(compile(code, "<candidate>", "exec"), ns)
         exec(compile(test_code, "<test>", "exec"), ns)
     sys.stdout.write("PASS")
@@ -105,13 +137,45 @@ def _extract_last_boxed(text: str) -> Optional[str]:
     return val or None
 
 
+def _strip_tex_text_wrappers(s: str) -> str:
+    """Unwrap balanced `\\text{...}` / `\\mathrm{...}` groups without corrupting later braces."""
+    out: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        matched_prefix: Optional[str] = None
+        for prefix in ("\\text{", "\\mathrm{"):
+            if s.startswith(prefix, i):
+                matched_prefix = prefix
+                break
+        if matched_prefix is None:
+            out.append(s[i])
+            i += 1
+            continue
+        j = i + len(matched_prefix)
+        depth = 1
+        while j < n and depth > 0:
+            ch = s[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            j += 1
+        if depth == 0:
+            inner = s[i + len(matched_prefix) : j - 1]
+            out.append(_strip_tex_text_wrappers(inner))
+            i = j
+        else:
+            out.append(s[i:])
+            break
+    return "".join(out)
+
+
 def _normalize_math_str(raw: str) -> str:
     s = str(raw or "").strip()
     if s.startswith("$") and s.endswith("$") and len(s) >= 2:
         s = s[1:-1].strip()
-    for prefix in ("\\text{", "\\mathrm{"):
-        if s.startswith(prefix) and s.endswith("}"):
-            s = s[len(prefix) : -1].strip()
+    s = _strip_tex_text_wrappers(s).strip()
     s = s.rstrip(".").replace(",", "").strip()
     s = _WS_RE.sub("", s)
     s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
@@ -131,20 +195,226 @@ def _try_as_fraction(s: str) -> Optional[Fraction]:
         return None
 
 
+_ADVERSARIAL_POW_RE = re.compile(r"(?:\*\*|\^)\s*\{?\s*\d{3,}")
+_ADVERSARIAL_KW_RE = re.compile(r"(?:factorial|sum\s*\(|prod\s*\(|eval|exec|import|lambda|\\sum|\\prod|\\int|\\lim)", re.IGNORECASE)
+_MATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+_SYMPY_TEST_POINTS = (0.37, 1.23, 2.71)
+
+
+def _is_safe_math_expr_str(s: str) -> bool:
+    if not s or len(s) > 100:
+        return False
+    if "!" in s or "__" in s:
+        return False
+    if _ADVERSARIAL_POW_RE.search(s):
+        return False
+    if _ADVERSARIAL_KW_RE.search(s):
+        return False
+    if len(_MATH_TOKEN_RE.findall(s)) > 64:
+        return False
+    return True
+
+
+def _convert_braced_exponents(s: str) -> str:
+    """Convert balanced `^{...}` groups to `**(...)` for non-backslash `parse_expr` fallback."""
+    out: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s.startswith("^{", i):
+            j = i + 2
+            depth = 1
+            while j < n and depth > 0:
+                if s[j] == "{":
+                    depth += 1
+                elif s[j] == "}":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                inner = _convert_braced_exponents(s[i + 2 : j - 1])
+                out.append(f"**({inner})")
+                i = j
+                continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def _parse_math_expr_safe(s: str) -> Optional[Any]:
+    if not _is_safe_math_expr_str(s):
+        return None
+    try:
+        import sympy
+        from sympy.parsing.sympy_parser import (
+            convert_xor,
+            implicit_multiplication_application,
+            parse_expr,
+            standard_transformations,
+        )
+    except Exception:
+        return None
+
+    try:
+        expr = None
+        use_latex = "\\" in s or "^{" in s or "_{" in s
+        if use_latex:
+            try:
+                from latex2sympy2_extended import latex2sympy  # type: ignore
+
+                expr = latex2sympy(s)
+            except Exception:
+                expr = None
+            if expr is None:
+                try:
+                    from sympy.parsing.latex import parse_latex
+
+                    expr = parse_latex(s)
+                except Exception:
+                    expr = None
+            if expr is None and "\\" in s:
+                return None
+
+        if expr is None:
+            if "_{" in s:
+                return None
+            expr_src = _convert_braced_exponents(s) if "^{" in s else s
+            if "{" in expr_src or "}" in expr_src:
+                return None
+            safe_globals = {
+                "__builtins__": {},
+                "Integer": sympy.Integer,
+                "Float": sympy.Float,
+                "Rational": sympy.Rational,
+                "Symbol": sympy.Symbol,
+                "Add": sympy.Add,
+                "Mul": sympy.Mul,
+                "Pow": sympy.Pow,
+            }
+            safe_locals = {
+                "pi": sympy.pi,
+                "E": sympy.E,
+                "e": sympy.E,
+                "I": sympy.I,
+                "i": sympy.I,
+                "sqrt": sympy.sqrt,
+                "abs": sympy.Abs,
+                "Abs": sympy.Abs,
+                "sin": sympy.sin,
+                "cos": sympy.cos,
+                "tan": sympy.tan,
+                "log": sympy.log,
+                "ln": sympy.log,
+                "exp": sympy.exp,
+                "a": sympy.Symbol("a"),
+                "b": sympy.Symbol("b"),
+                "c": sympy.Symbol("c"),
+                "k": sympy.Symbol("k"),
+                "n": sympy.Symbol("n"),
+                "t": sympy.Symbol("t"),
+                "x": sympy.Symbol("x"),
+                "y": sympy.Symbol("y"),
+                "z": sympy.Symbol("z"),
+            }
+            transforms = standard_transformations + (implicit_multiplication_application, convert_xor)
+            expr = parse_expr(
+                expr_src,
+                local_dict=safe_locals,
+                global_dict=safe_globals,
+                transformations=transforms,
+                evaluate=False,
+            )
+
+        if not isinstance(expr, sympy.Expr):
+            return None
+        if expr.atoms(sympy.Set):
+            return None
+        if len(expr.free_symbols) > 1:
+            return None
+        if sympy.count_ops(expr) > 64:
+            return None
+        forbidden_types = (sympy.factorial, sympy.Sum, sympy.Product, sympy.Integral, sympy.Derivative)
+        if any(expr.has(ft) for ft in forbidden_types):
+            return None
+        for p in expr.atoms(sympy.Pow):
+            if p.exp.has(sympy.Pow):
+                return None
+            if not p.exp.free_symbols:
+                try:
+                    exp_val = complex(p.exp.evalf(5))
+                    if not (math.isfinite(exp_val.real) and math.isfinite(exp_val.imag)) or abs(exp_val) > 100:
+                        return None
+                except Exception:
+                    return None
+        return expr
+    except Exception:
+        return None
+
+
+def _math_exprs_numerically_equal(expr_p: Any, expr_t: Any) -> bool:
+    try:
+        free = expr_p.free_symbols | expr_t.free_symbols
+        if len(free) > 1:
+            return False
+        if not free:
+            vp = complex(expr_p.evalf(15))
+            vt = complex(expr_t.evalf(15))
+            if not (
+                math.isfinite(vp.real)
+                and math.isfinite(vp.imag)
+                and math.isfinite(vt.real)
+                and math.isfinite(vt.imag)
+            ):
+                return False
+            return abs(vp - vt) <= 1e-6
+        sym = next(iter(free))
+        for pt in _SYMPY_TEST_POINTS:
+            vp = complex(expr_p.subs(sym, pt).evalf(15))
+            vt = complex(expr_t.subs(sym, pt).evalf(15))
+            if not (
+                math.isfinite(vp.real)
+                and math.isfinite(vp.imag)
+                and math.isfinite(vt.real)
+                and math.isfinite(vt.imag)
+            ):
+                return False
+            if abs(vp - vt) > 1e-6:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _math_answers_match(pred: str, targets: Sequence[str]) -> bool:
     p_norm = _normalize_math_str(pred)
     if not p_norm:
         return False
     p_frac = _try_as_fraction(p_norm)
+    norm_targets: List[str] = []
     for tgt in targets:
         t_norm = _normalize_math_str(tgt)
         if not t_norm:
             continue
+        norm_targets.append(t_norm)
         if p_norm.lower() == t_norm.lower():
             return True
         if p_frac is not None:
             t_frac = _try_as_fraction(t_norm)
             if t_frac is not None and p_frac == t_frac:
+                return True
+
+    if len(p_norm) <= 100 and _is_safe_math_expr_str(p_norm):
+        expr_p = None
+        parsed_p = False
+        for t_norm in norm_targets:
+            if len(t_norm) > 100 or not _is_safe_math_expr_str(t_norm):
+                continue
+            if not parsed_p:
+                expr_p = _parse_math_expr_safe(p_norm)
+                parsed_p = True
+            if expr_p is None:
+                break
+            expr_t = _parse_math_expr_safe(t_norm)
+            if expr_t is not None and _math_exprs_numerically_equal(expr_p, expr_t):
                 return True
     return False
 
@@ -184,24 +454,74 @@ def _verify_math_exact(completion: str, verifier: Dict[str, Any]) -> float:
     return 0.0
 
 
+def _parse_entry_point(entry_point: str) -> Tuple[str, str]:
+    ep = (entry_point or "").strip()
+    if not ep:
+        return "", ""
+    if "." in ep:
+        cls_part, method_part = ep.split(".", 1)
+        cls_name = cls_part.replace("()", "").strip()
+        return cls_name, method_part.strip()
+    return "", ep
+
+
 def _extract_python_code(completion: str, entry_point: str = "") -> Optional[str]:
     visible = strip_think_tags(completion) or str(completion or "")
+    cls_name, method_name = _parse_entry_point(entry_point)
+    cls_target = cls_name or "Solution"
+
+    cls_def_re = re.compile(rf"(?m)^[ \t]*class\s+{re.escape(cls_target)}\s*(?:\([^)]*\))?\s*:")
+    cls_any_re = re.compile(rf"\bclass\s+{re.escape(cls_target)}\b")
+    method_def_re = (
+        re.compile(rf"(?m)^[ \t]*def\s+{re.escape(method_name)}\s*\(")
+        if method_name
+        else None
+    )
+    method_any_re = (
+        re.compile(rf"\bdef\s+{re.escape(method_name)}\s*\(")
+        if method_name
+        else None
+    )
+
     blocks = _CODE_BLOCK_RE.findall(visible)
     if blocks:
         if entry_point:
+            if cls_name and method_any_re is not None:
+                for blk in reversed(blocks):
+                    if cls_any_re.search(blk) and method_any_re.search(blk):
+                        return blk.strip()
             for blk in reversed(blocks):
-                if f"def {entry_point}" in blk:
+                has_method = bool(
+                    method_name and ((method_any_re is not None and method_any_re.search(blk)) or f"def {method_name}" in blk)
+                )
+                has_cls = bool(cls_any_re.search(blk))
+                if has_method or has_cls:
                     return blk.strip()
         return blocks[-1].strip()
-    if entry_point and f"def {entry_point}" in visible:
-        idx = visible.find(f"def {entry_point}")
-        return visible[idx:].strip()
+
+    if entry_point:
+        cls_m = cls_def_re.search(visible)
+        def_m = method_def_re.search(visible) if method_def_re is not None else None
+        if cls_m and (def_m is None or cls_m.start() <= def_m.start()):
+            if cls_name or (def_m is not None and def_m.group(0)[0] in (" ", "\t")):
+                return visible[cls_m.start() :].strip()
+        if def_m:
+            return visible[def_m.start() :].strip()
+        if method_name and f"def {method_name}" in visible:
+            def_idx = visible.find(f"def {method_name}")
+            cls_idx = visible.find(f"class {cls_target}")
+            if cls_idx >= 0 and cls_idx < def_idx:
+                return visible[cls_idx:].strip()
+            return visible[def_idx:].strip()
+        if cls_name and cls_m:
+            return visible[cls_m.start() :].strip()
     return None
 
 
 def _verify_python_unittest(completion: str, verifier: Dict[str, Any], timeout_s: float = 3.0) -> float:
     test_code = str(verifier.get("test_code") or "").strip()
     entry_point = str(verifier.get("entry_point") or "").strip()
+    setup_code = str(verifier.get("setup_code") or "").strip()
     if not test_code:
         return 0.0
     code = _extract_python_code(completion, entry_point=entry_point)
@@ -222,7 +542,7 @@ def _verify_python_unittest(completion: str, verifier: Dict[str, Any], timeout_s
         with tempfile.TemporaryDirectory(prefix="myllm_rlvr_") as tmp_cwd:
             proc = subprocess.run(
                 [sys.executable, "-I", "-c", _UNITTEST_RUNNER],
-                input=json.dumps({"code": code, "test_code": test_code}),
+                input=json.dumps({"code": code, "test_code": test_code, "setup_code": setup_code}),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -356,10 +676,16 @@ class GRPODataset(Dataset):
         jsonl_path: str | Path,
         tokenizer: BilingualTokenizer,
         max_prompt_len: int = 2048,
+        allowed_difficulties: Optional[Sequence[str]] = None,
     ) -> None:
         self.path = Path(jsonl_path)
         self.tokenizer = tokenizer
         self.max_prompt_len = int(max_prompt_len)
+        self.allowed_difficulties: Optional[set[str]] = (
+            {str(d).strip().lower() for d in allowed_difficulties if str(d).strip()}
+            if allowed_difficulties is not None
+            else None
+        )
         self.items: List[Dict[str, Any]] = []
         if not self.path.exists():
             raise FileNotFoundError(f"GRPO dataset not found: {self.path}")
@@ -374,6 +700,9 @@ class GRPODataset(Dataset):
                 verifier = obj.get("verifier")
                 if not isinstance(prompt_msgs, list) or not prompt_msgs or not isinstance(verifier, dict):
                     continue
+                difficulty = str(obj.get("difficulty") or "medium").strip().lower()
+                if self.allowed_difficulties is not None and difficulty not in self.allowed_difficulties:
+                    continue
                 prompt_text = format_grpo_prompt(prompt_msgs)
                 prompt_ids = tokenizer.encode(prompt_text, add_bos=False)
                 if len(prompt_ids) < 2 or len(prompt_ids) > self.max_prompt_len:
@@ -382,6 +711,7 @@ class GRPODataset(Dataset):
                     {
                         "id": str(obj.get("id", f"grpo_{len(self.items)}")),
                         "domain": str(obj.get("domain", "general")),
+                        "difficulty": difficulty,
                         "source": str(obj.get("source", "unknown")),
                         "prompt_messages": prompt_msgs,
                         "prompt_ids": prompt_ids,

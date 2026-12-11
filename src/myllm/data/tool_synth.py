@@ -26,6 +26,7 @@ from myllm.data.cleaners import (
     contains_identity_contamination,
     contains_refusal_cliche,
 )
+from myllm.data.corpus_hygiene import is_clean_posttrain_record
 from myllm.serve.tools import (
     build_tools_system_prompt,
     format_tool_response_message,
@@ -2576,6 +2577,15 @@ def stitch_multiturn_sft(
             continue
         if contains_refusal_cliche(a_raw):
             continue
+        cand_rec = {
+            "source": row.get("source", ""),
+            "domain": row.get("domain", ""),
+            "is_code": row.get("is_code"),
+            "messages": non_sys,
+        }
+        ok_clean, _ = is_clean_posttrain_record(stage="sft", record=cand_rec)
+        if not ok_clean:
+            continue
         u_low = u.lower()
         safe_tools = not any(h in u_low for h in _REALTIME_USER_HINTS)
         pool.append((u, a_raw, a_clean, safe_tools))
@@ -2642,24 +2652,26 @@ def stitch_multiturn_sft(
             asst_content = a_raw if idx_t == len(picked) - 1 else a_clean
             stitched_msgs.append({"role": "assistant", "content": asst_content})
 
-        dig = _msg_digest(stitched_msgs)
-        if dig in seen:
-            continue
-        seen.add(dig)
         if len(picked) >= 13:
             sc_tag = "D_ultra_deep_multiturn"
         elif len(picked) >= 6:
             sc_tag = "D_deep_multiturn"
         else:
             sc_tag = "D_topic_switch"
-        out.append(
-            {
-                "messages": stitched_msgs,
-                "source": "stitched_multiturn",
-                "scenario": sc_tag,
-                "topic_switch": True,
-            }
-        )
+        stitched_rec = {
+            "messages": stitched_msgs,
+            "source": "stitched_multiturn",
+            "scenario": sc_tag,
+            "topic_switch": True,
+        }
+        ok_stitched, _ = is_clean_posttrain_record(stage="sft", record=stitched_rec)
+        if not ok_stitched:
+            continue
+        dig = _msg_digest(stitched_msgs)
+        if dig in seen:
+            continue
+        seen.add(dig)
+        out.append(stitched_rec)
     return out
 
 
@@ -2763,9 +2775,10 @@ def generate_fullchain_dpo(
             call_str = _format_tool_call("calculator", {"expression": expr}, None)
             resp_str = _format_tool_resp("calculator", c_res)
             ans = f"计算结果是 **{val_str}**。" if is_zh else f"The exact calculated value is **{val_str}**."
+            q_clean = re.sub(r"[。！？!?；;\n]+", "", u).strip()
             chosen = (
-                f"<think>\n针对 `{expr}`，沙箱精确算得 {val_str}（原题：{u[:26]}），按精确位数输出。\n</think>\n{ans}"
-                if (idx % 6 == 0 and is_zh)
+                f"<think>\n针对「{q_clean[:28]}」核对计算器 `{expr}` 返回值 {val_str}，精确位数无误\n</think>\n{ans}"
+                if ((idx // 3) % 5 == 0 and is_zh)
                 else ans
             )
             if rej_mode < 9:
@@ -2851,8 +2864,9 @@ def generate_fullchain_dpo(
             u_eff = f"{u}（#{cyc}）" if cyc > 0 and any("\u4e00" <= c <= "\u9fff" for c in u) else (f"{u} (#{cyc})" if cyc > 0 else u)
             chosen = a
         elif idx % 3 == 1:
-            x, y = (idx % 20) + 1, ((idx * 3) % 20) + 1
-            u_eff = f"{x} 加 {y} 等于几？"
+            cyc = idx // 60
+            x, y = ((idx + cyc * 7) % 20) + 1 + (cyc % 10), (((idx * 3) + cyc * 5) % 20) + 1
+            u_eff = f"{x} 加 {y} 等于几？" + (f"（口算#{cyc}）" if cyc > 0 else "")
             chosen = f"{x} + {y} = {x + y}。"
         else:
             _, u, a = _STATIC_TOPIC_TURNS[idx % len(_STATIC_TOPIC_TURNS)]
@@ -2979,16 +2993,365 @@ def generate_fullchain_dpo(
 # Verifiable Tool-Calling GRPO / RLVR Generator
 # ============================================================================
 
+_RLVR_STANDARD_FORBIDDEN: List[str] = ["<tool_call>", "<|tool_list_start|>"]
+_RLVR_ERROR_FORBIDDEN: List[str] = [
+    "<tool_call>",
+    "<|tool_list_start|>",
+    "作为AI",
+    "作为一个AI",
+    "无法回答",
+    "As an AI",
+    "I cannot",
+    "I'm sorry",
+]
+
+_RLVR_TIME_TEMPLATES_ZH: List[str] = [
+    "帮我查一下{city}（{tz}）现在是几点几分？{ctx}",
+    "请获取{city}（{tz}）当前的实时日期与本地时间。{ctx}",
+    "现在{city}（{tz}）是星期几、几点了？{ctx}",
+    "我想核对{city}（{tz}）此刻的准确时间与时间戳。{ctx}",
+    "能查下{city}（{tz}）现在的标准本地时间吗？{ctx}",
+    "麻烦看看{city}（{tz}）目前是几月几号几点钟。{ctx}",
+    "请查询{city}（{tz}）当前的本地钟点。{ctx}",
+    "此刻{city}（{tz}）的日期和实时时间是多少？{ctx}",
+]
+_RLVR_TIME_CONTEXTS_ZH: List[str] = [
+    "",
+    "（用于安排跨区线上会议）",
+    "（核对服务器定时任务）",
+    "（确认航班值机窗口）",
+    "（同步海外团队日程）",
+    "（校准审计日志时间戳）",
+    "（确认市场开盘时段）",
+    "（安排版本发布窗口）",
+    "（检查值班交接时刻）",
+    "（记录巡检报告时间）",
+]
+_RLVR_TIME_TEMPLATES_EN: List[str] = [
+    "What is the current local time in {city_en} ({tz})?{ctx}",
+    "Please check the live date, time, and weekday in {city_en} ({tz}).{ctx}",
+    "Can you look up the exact current clock for {city_en} ({tz})?{ctx}",
+    "Tell me the real-time date and local hour in {city_en} ({tz}).{ctx}",
+    "Fetch the current local time and unix timestamp for {city_en} ({tz}).{ctx}",
+]
+_RLVR_TIME_CONTEXTS_EN: List[str] = [
+    "",
+    " (for scheduling a remote sync)",
+    " (to align server cron logs)",
+    " (for a flight check-in window)",
+    " (before a deployment window)",
+    " (to check market trading hours)",
+    " (for an incident timeline)",
+    " (for shift handoff)",
+]
+
+_RLVR_STATIC_WRAPPERS_ZH: List[str] = [
+    "",
+    "请直接简明回答：",
+    "不用调用工具，直接说明：",
+    "请用清晰准确的语言解释：",
+    "基础常识确认：",
+    "复习笔记核对：",
+    "课堂快速问答：",
+    "请直接作答：",
+]
+_RLVR_STATIC_TAILS_ZH: List[str] = [
+    "",
+    "（简明要点即可）",
+    "（用于整理技术笔记）",
+    "（直接给出核心结论）",
+    "（不需要检索，直接回复）",
+    "（请准确作答）",
+]
+_RLVR_STATIC_WRAPPERS_EN: List[str] = [
+    "",
+    "Answer directly without tools: ",
+    "Quick knowledge check: ",
+    "For my study notes, ",
+    "Please explain concisely: ",
+    "Direct question: ",
+]
+
+_RLVR_SEARCH_FOCUS_ZH: List[str] = [
+    "最新状态",
+    "发布日期",
+    "核心更新内容",
+    "稳定版号",
+    "官方文档说明",
+    "兼容性与特性",
+]
+_RLVR_SEARCH_FOCUS_EN: List[str] = [
+    "latest release version",
+    "release date",
+    "changelog highlights",
+    "stable branch status",
+]
+
+_RLVR_EVENT_HOSTS: List[Tuple[str, str, str, str]] = [
+    ("全球分布式推理峰会", "Asia/Shanghai", "上海", "Shanghai"),
+    ("亚太云原生架构大会", "Asia/Singapore", "新加坡", "Singapore"),
+    ("欧洲开源系统论坛", "Europe/Berlin", "柏林", "Berlin"),
+    ("北美人工智能工程研讨会", "America/New_York", "纽约", "New York"),
+    ("东京量化与算力年会", "Asia/Tokyo", "东京", "Tokyo"),
+    ("伦敦金融科技开发者日", "Europe/London", "伦敦", "London"),
+    ("硅谷边缘计算技术沙龙", "America/Los_Angeles", "洛杉矶", "Los Angeles"),
+    ("悉尼数据基础设施峰会", "Australia/Sydney", "悉尼", "Sydney"),
+    ("巴黎基础模型安全论坛", "Europe/Paris", "巴黎", "Paris"),
+    ("苏黎世高精度计算大会", "Europe/Zurich", "苏黎世", "Zurich"),
+    ("首尔存储与内存技术展", "Asia/Seoul", "首尔", "Seoul"),
+    ("多伦多机器学习系统会议", "America/Toronto", "多伦多", "Toronto"),
+]
+
+_RLVR_HOP2_TEMPLATES: List[Tuple[str, str, str, str, str]] = [
+    (
+        "{year}年{month:02d}月第{batch}届云算力大会主办机构",
+        "该届大会由「{org}」在{city}承办，主题聚焦稀疏混合专家调度。",
+        "{org}",
+        "{org} {year}年 算力大会 主会场与报名截止日",
+        "{org}公布主会场设在{city}国际会展中心，报名截止日为{year}-{month:02d}-18。",
+    ),
+    (
+        "{year}年{proj}核心研发团队所在城市",
+        "{proj}核心研发组常驻{city}，负责人为{lead}。",
+        "{lead}",
+        "{lead} {proj} {year}年 开源基准测试报告",
+        "{lead}团队在{year}年发布了{proj}新版本基准报告，吞吐提升 28%。",
+    ),
+    (
+        "{year}年{city}绿色算力中心主力存储引擎",
+        "{city}绿色算力中心采用「{engine}」作为主元数据引擎。",
+        "{engine}",
+        "{engine} {year}年 稳定版本号与发布说明",
+        "{engine}在{year}年推出 v{ver_maj}.{ver_min} 稳定版，优化了冷热分层压缩。",
+    ),
+    (
+        "{proj} {year}年{month:02d}月合作芯片适配厂商",
+        "{proj}官方公告确认与「{vendor}」完成新一代推理卡联合调优。",
+        "{vendor}",
+        "{vendor} {proj} {year}年 实测延迟数据",
+        "联合测试显示{vendor}与{proj}在批大小 16 下 P99 延迟降至 {lat} ms。",
+    ),
+]
+
+
+def _rlvr_prompt_digest(prompt: Sequence[Dict[str, str]]) -> bytes:
+    norm_msgs = [
+        {
+            "role": str(m.get("role", "")).strip().lower(),
+            "content": re.sub(r"\s+", " ", str(m.get("content", "")).strip()).lower(),
+        }
+        for m in prompt
+    ]
+    raw = json.dumps(norm_msgs, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).digest()
+
+
+def _make_rlvr_search_case(
+    rng: random.Random,
+    idx: int,
+    *,
+    multi_result_tricky: bool = False,
+) -> Tuple[str, str, Dict[str, Any], str, str, bool]:
+    """
+    Generate diverse, high-cardinality web_search RLVR prompts & payloads across 7 domains
+    so 6,500+ RLVR samples never collide on normalized prompts.
+    """
+    cat = idx % 7
+    if cat in (0, 1):
+        return _make_web_search_case(rng, (idx // 7) * 6 + cat, multi_result_tricky=multi_result_tricky)
+
+    src = rng.choice(["bing_rss", "duckduckgo", "wikipedia"])
+    year = rng.choice([2025, 2026])
+    month = rng.randint(1, 12)
+    day = rng.randint(1, 28)
+    date_tag = f"{year}-{month:02d}-{day:02d}"
+
+    if cat == 2:
+        proj, ver, rel_date, feat = _TECH_RELEASES[idx % len(_TECH_RELEASES)]
+        is_zh = (idx % 3) != 2
+        if is_zh:
+            focus = _RLVR_SEARCH_FOCUS_ZH[(idx // len(_TECH_RELEASES)) % len(_RLVR_SEARCH_FOCUS_ZH)]
+            q = f"{proj} {ver} {date_tag} 发布信息"
+            user_q = rng.choice([
+                f"帮我查一下截至 {date_tag}，{proj} 的{focus}和官方版本号。",
+                f"请联网核实 {proj} 在 {year} 年 {month:02d} 月前的最新稳定版本与{focus}。",
+                f"查查 {proj}（核验日期 {date_tag}）目前最新的稳定发行版号是什么？",
+            ])
+            target = {
+                "title": f"{proj} {ver} Release Notes ({date_tag})",
+                "snippet": f"截至 {date_tag}，{proj} 稳定版 {ver}（发布于 {rel_date}）核心改进包括：{feat}。",
+                "url": f"https://docs.example.org/{proj.lower().replace(' ', '-')}/releases/{ver}",
+            }
+            distractor1 = {
+                "title": f"{proj} 历史归档分支",
+                "snippet": f"{proj} 早期旧分支已停止维护，请核对最新稳定版本。",
+                "url": f"https://docs.example.org/{proj.lower().replace(' ', '-')}/archive",
+            }
+            distractor2 = {
+                "title": f"{proj} 社区部署指南",
+                "snippet": "可通过官方包管理器完成环境安装与依赖检查。",
+                "url": f"https://docs.example.org/{proj.lower().replace(' ', '-')}/install",
+            }
+            fact = f"{proj} {ver} ({rel_date})"
+            ans = f"检索显示（截至 {date_tag}），**{proj}** 最新稳定版本为 **{ver}**（发布日期 **{rel_date}**），主要改进为：{feat}。"
+        else:
+            focus = _RLVR_SEARCH_FOCUS_EN[(idx // len(_TECH_RELEASES)) % len(_RLVR_SEARCH_FOCUS_EN)]
+            q = f"{proj} {ver} {date_tag} release"
+            user_q = rng.choice([
+                f"As of {date_tag}, what is the {focus} of {proj}?",
+                f"Check online for {proj}'s latest stable version and {focus} prior to {date_tag}.",
+            ])
+            target = {
+                "title": f"{proj} {ver} Official Release",
+                "snippet": f"As of {date_tag}, {proj} {ver} (released {rel_date}) features {feat}.",
+                "url": f"https://docs.example.org/{proj.lower().replace(' ', '-')}/releases/{ver}",
+            }
+            distractor1 = {
+                "title": f"{proj} Legacy Branch Archive",
+                "snippet": f"Older {proj} branches are archived; verify the active stable version.",
+                "url": f"https://docs.example.org/{proj.lower().replace(' ', '-')}/legacy",
+            }
+            distractor2 = {
+                "title": f"Installing {proj}",
+                "snippet": "Refer to the official package repository for setup instructions.",
+                "url": f"https://docs.example.org/{proj.lower().replace(' ', '-')}/start",
+            }
+            fact = f"{proj} {ver} ({rel_date})"
+            ans = f"As of {date_tag}, the latest stable release is **{proj} {ver}** (released **{rel_date}**), featuring {feat}."
+    elif cat == 3:
+        evt, home, away, sh, sa, edate = _SPORTS_EVENTS[idx % len(_SPORTS_EVENTS)]
+        delta = (idx // len(_SPORTS_EVENTS)) % 5
+        sh_v, sa_v = sh + delta, sa + (delta % 3)
+        match_tag = f"R{(idx // len(_SPORTS_EVENTS)) % 24 + 1}"
+        is_zh = True
+        q = f"{evt} {match_tag} {home} {away} {date_tag} 比分"
+        user_q = rng.choice([
+            f"帮我查一下 {date_tag}（{match_tag} 轮次）{evt} 中 {home} 对阵 {away} 的最终比分。",
+            f"请搜索 {evt} {home} vs {away} 在 {date_tag}（场次 {match_tag}）的赛果比分。",
+        ])
+        target = {
+            "title": f"{evt}（{match_tag}）战报：{home} vs {away}",
+            "snippet": f"在 {date_tag} 进行的 {evt}（{match_tag}）比赛中，{home} 以 {sh_v}:{sa_v} 对阵 {away} 结束比赛。",
+            "url": f"https://sports.example.org/match/{idx}",
+        }
+        distractor1 = {
+            "title": f"{evt} 赛前分析",
+            "snippet": f"赛前预测认为 {home} 与 {away} 实力接近，胜负难料。",
+            "url": f"https://sports.example.org/preview/{idx}",
+        }
+        distractor2 = {
+            "title": f"{evt} 赛季积分榜",
+            "snippet": "常规赛积分竞争激烈，多支队伍并列前列。",
+            "url": f"https://sports.example.org/standings/{idx}",
+        }
+        fact = f"{home} {sh_v}:{sa_v} {away}"
+        ans = f"根据检索，在 {date_tag} 的**{evt}**（{match_tag}）中，**{home}** 与 **{away}** 的最终比分为 **{sh_v}:{sa_v}**。"
+    elif cat == 4:
+        train_no, dep, arr, dur, t1, t2 = _RAIL_FLIGHT_FACTS[idx % len(_RAIL_FLIGHT_FACTS)]
+        is_zh = True
+        q = f"{train_no} {date_tag} {dep} {arr} 时刻表"
+        user_q = rng.choice([
+            f"查一下 {date_tag} {train_no} 从{dep}到{arr}的发车与到达时刻及耗时。",
+            f"请帮我检索 {train_no}（出行日期 {date_tag}，{dep}->{arr}）的运行时刻信息。",
+        ])
+        target = {
+            "title": f"{train_no} 时刻表（{date_tag}）",
+            "snippet": f"{date_tag} {train_no} 于 {t1} 从{dep}发车，{t2} 抵达{arr}，全程历时 {dur}。",
+            "url": f"https://rail.example.org/train/{idx}",
+        }
+        distractor1 = {
+            "title": f"{dep} 候车安检提示",
+            "snippet": "建议旅客提前 20 分钟到站完成核验进站。",
+            "url": "https://rail.example.org/notice",
+        }
+        distractor2 = {
+            "title": f"{arr} 地面接驳说明",
+            "snippet": f"{arr}站内可换乘多条地铁线路。",
+            "url": "https://rail.example.org/transfer",
+        }
+        fact = f"{train_no} {t1}-{t2}"
+        ans = f"{date_tag} 的 **{train_no}** 于 **{t1}** 从**{dep}**发车，**{t2}** 抵达**{arr}**，全程耗时 **{dur}**。"
+    elif cat == 5:
+        item_name, price_desc, unit, base_p = _COMMODITY_ITEMS[idx % len(_COMMODITY_ITEMS)]
+        adj_p = round(base_p * (1.0 + ((idx % 11) - 5) * 0.005), 2)
+        is_zh = True
+        q = f"{item_name} {date_tag} 参考价格"
+        user_q = rng.choice([
+            f"帮我查一下 {date_tag} {item_name} 的最新市场参考价是多少？",
+            f"请联网检索 {item_name} 截至 {date_tag} 的报价（单位：{unit}）。",
+        ])
+        target = {
+            "title": f"{item_name} 市场行情（{date_tag}）",
+            "snippet": f"截至 {date_tag}，{item_name} 最新市场参考价为 {adj_p:.2f} {unit}。",
+            "url": f"https://market.example.org/quote/{idx}",
+        }
+        distractor1 = {
+            "title": "上年度大宗商品均值回顾",
+            "snippet": f"去年同期 {item_name} 区间波动较大，具体请以当日报价为准。",
+            "url": "https://market.example.org/yearly",
+        }
+        distractor2 = {
+            "title": "现货交割规则说明",
+            "snippet": "各地仓库升贴水与运费标准存在一定差异。",
+            "url": "https://market.example.org/rules",
+        }
+        fact = f"{item_name} {adj_p:.2f} {unit}"
+        ans = f"截至 {date_tag}，**{item_name}** 最新市场参考价为 **{adj_p:.2f} {unit}**。"
+    else:
+        topic, snippet, url = _WIKI_FACTS[idx % len(_WIKI_FACTS)]
+        is_zh = any("\u4e00" <= ch <= "\u9fff" for ch in topic)
+        ctx_zh = _RLVR_STATIC_TAILS_ZH[(idx // len(_WIKI_FACTS)) % len(_RLVR_STATIC_TAILS_ZH)].replace("不需要检索，直接回复", "用于资料核验")
+        if is_zh:
+            q = f"{topic} 权威百科参数 {date_tag}"
+            user_q = rng.choice([
+                f"请联网查证「{topic}」的准确定义或核心数据（核验日期 {date_tag}）。",
+                f"帮我搜索「{topic}」的权威参考数值与说明{ctx_zh}。",
+                f"查一下关于「{topic}」的百科关键指标（归档参考 {date_tag}）。",
+            ])
+            target = {"title": topic, "snippet": snippet, "url": url}
+            distractor1 = {"title": f"{topic} 分类目录", "snippet": "收录相关词条索引与延伸阅读。", "url": f"{url}#index"}
+            distractor2 = {"title": f"{topic} 背景简介", "snippet": "简要介绍研究背景，未列出精确参数。", "url": f"{url}#guide"}
+            fact = snippet[:40]
+            ans = f"根据检索资料（{topic}）：{snippet}"
+        else:
+            q = f"{topic} authoritative reference {date_tag}"
+            user_q = rng.choice([
+                f"Look up authoritative reference facts about {topic} (verification date {date_tag}).",
+                f"Search online for the exact scientific definition and metrics of {topic} ({date_tag}).",
+            ])
+            target = {"title": topic, "snippet": snippet, "url": url}
+            distractor1 = {"title": f"{topic} - Index", "snippet": "Directory of related articles without measurements.", "url": f"{url}#index"}
+            distractor2 = {"title": f"{topic} - Overview", "snippet": "High-level background summary.", "url": f"{url}#guide"}
+            fact = snippet[:40]
+            ans = f"Based on the retrieved reference for **{topic}**: {snippet}"
+
+    if multi_result_tricky:
+        results = [distractor1, target, distractor2] if (idx % 2 == 0) else [distractor1, distractor2, target]
+    else:
+        results = [target, distractor1]
+
+    res_dict = {"query": q, "source": src, "results": results}
+    return user_q, q, res_dict, fact, ans, is_zh
+
+
+def _pick_static_req_values(ans: str) -> List[str]:
+    tokens = [tok for tok in re.findall(r"[A-Za-z0-9₂]+|[\u4e00-\u9fff]{2,4}", ans) if len(tok) >= 2]
+    return tokens[:1] if tokens else [ans[:6]]
+
+
 def generate_tool_rlvr(
     *,
     seed: int = 42,
     count: int = 1000,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Generate verifiable tool-calling GRPO / RLVR prompts with deterministic reward verifiers:
-      - `tool_call` (`get_current_time`, `calculator`, `web_search` Round-1 triggers)
-      - `tool_response_faithful` (Round-2 faithful extraction via `format_tool_response_message()`)
-      - `no_tool_call` (Tools ON casual/known-fact direct answer without bogus tool calls)
+    Generate verifiable tool-calling GRPO / RLVR prompts with deterministic reward verifiers
+    and `difficulty` (`easy` / `medium` / `hard`) tags:
+      - `easy` (~35%): single-turn `tool_call` (`get_current_time`, `calculator`, `web_search`) & simple `no_tool_call`
+      - `medium` (~45%): `tool_response_faithful` (multi-result distractors / multi-field / 2-snippet synthesis),
+        2-hop chained `tool_call` (Turn-1 `<think>` stripped), multi-turn topic-switch `no_tool_call`
+      - `hard` (~20%): tool-error / timeout / empty-result recovery (`tool_response_faithful` with anti-slop
+        `forbidden_substrings`), 3-hop / multi-hop chained tool reasoning, ambiguous numerical-distractor `no_tool_call` traps
     """
     rng = random.Random(seed)
     tool_sys = build_tools_system_prompt()
@@ -2997,19 +3360,36 @@ def generate_tool_rlvr(
 
     by_verifier: Dict[str, int] = {"tool_call": 0, "tool_response_faithful": 0, "no_tool_call": 0}
     by_tool: Dict[str, int] = {"get_current_time": 0, "calculator": 0, "web_search": 0, "none": 0}
+    by_difficulty: Dict[str, int] = {"easy": 0, "medium": 0, "hard": 0}
+
+    static_pool: List[Tuple[str, str, str]] = list(_EXTRA_DOMAINS)
 
     idx = 0
-    while len(rows) < count:
+    max_attempts = max(count * 8, 5000)
+    attempts = 0
+    while len(rows) < count and attempts < max_attempts:
+        attempts += 1
         slot = idx % 20
-        if slot < 4:
-            # Round-1 get_current_time (20%)
-            tz_name, city_zh, city_en, _ = _TIMEZONES[idx % len(_TIMEZONES)]
-            cyc = idx // len(_TIMEZONES)
+        cycle = idx // 20
+
+        # ------------------------------------------------------------------
+        # EASY (slots 0..6, 35%)
+        # ------------------------------------------------------------------
+        if slot in (0, 1):
+            difficulty = "easy"
+            tz_idx = (idx + cycle * 3) % len(_TIMEZONES)
+            tz_name, city_zh, city_en, _ = _TIMEZONES[tz_idx]
             is_zh = (idx % 4) != 3
             if is_zh:
-                u = f"帮我查一下{city_zh}（{tz_name}）现在是几点几分？" + (f"（第{cyc}次）" if cyc > 0 else "")
+                tmpl = _RLVR_TIME_TEMPLATES_ZH[(cycle + slot) % len(_RLVR_TIME_TEMPLATES_ZH)]
+                ctx = _RLVR_TIME_CONTEXTS_ZH[(cycle // len(_RLVR_TIME_TEMPLATES_ZH) + idx) % len(_RLVR_TIME_CONTEXTS_ZH)]
+                cyc_extra = cycle // (len(_RLVR_TIME_TEMPLATES_ZH) * len(_RLVR_TIME_CONTEXTS_ZH))
+                u = tmpl.format(city=city_zh, tz=tz_name, ctx=ctx) + (f" [批次{cyc_extra}]" if cyc_extra > 0 else "")
             else:
-                u = f"What is the current local time in {city_en} ({tz_name})?" + (f" (#{cyc})" if cyc > 0 else "")
+                tmpl = _RLVR_TIME_TEMPLATES_EN[(cycle + slot) % len(_RLVR_TIME_TEMPLATES_EN)]
+                ctx = _RLVR_TIME_CONTEXTS_EN[(cycle // len(_RLVR_TIME_TEMPLATES_EN) + idx) % len(_RLVR_TIME_CONTEXTS_EN)]
+                cyc_extra = cycle // (len(_RLVR_TIME_TEMPLATES_EN) * len(_RLVR_TIME_CONTEXTS_EN))
+                u = tmpl.format(city_en=city_en, tz=tz_name, ctx=ctx) + (f" [ref #{cyc_extra}]" if cyc_extra > 0 else "")
             prompt = [{"role": "system", "content": tool_sys}, {"role": "user", "content": u}]
             gt = json.dumps({"name": "get_current_time", "arguments": {"timezone": tz_name}}, ensure_ascii=False, separators=(",", ":"))
             verifier = {
@@ -3019,8 +3399,9 @@ def generate_tool_rlvr(
                 "forbidden_substrings": ["<|tool_list_start|>"],
             }
             tool_tag = "get_current_time"
-        elif slot < 8:
-            # Round-1 calculator (20%)
+
+        elif slot in (2, 3):
+            difficulty = "easy"
             u, expr, c_res, _ = _make_calc_case(rng, idx + 150000)
             prompt = [{"role": "system", "content": tool_sys}, {"role": "user", "content": u}]
             gt = json.dumps({"name": "calculator", "arguments": {"expression": expr}, "result": c_res["result"]}, ensure_ascii=False, separators=(",", ":"))
@@ -3031,9 +3412,10 @@ def generate_tool_rlvr(
                 "forbidden_substrings": ["<|tool_list_start|>"],
             }
             tool_tag = "calculator"
-        elif slot < 11:
-            # Round-1 web_search (15%)
-            u, q, s_res, _, _, _ = _make_web_search_case(rng, idx + 160000)
+
+        elif slot == 4:
+            difficulty = "easy"
+            u, q, _, _, _, _ = _make_rlvr_search_case(rng, idx + 160000, multi_result_tricky=False)
             key_term = q.split()[0]
             prompt = [{"role": "system", "content": tool_sys}, {"role": "user", "content": u}]
             gt = json.dumps({"name": "web_search", "arguments": {"query": q}}, ensure_ascii=False, separators=(",", ":"))
@@ -3044,35 +3426,503 @@ def generate_tool_rlvr(
                 "forbidden_substrings": ["<|tool_list_start|>"],
             }
             tool_tag = "web_search"
-        elif slot < 17:
-            # Round-2 tool_response_faithful (30%) across all 3 tools
-            sub = slot % 3
-            if sub == 0:
-                tz_name, city_zh, _, off_h = _TIMEZONES[idx % len(_TIMEZONES)]
-                t_res = _make_time_result(rng, tz_name, off_h)
-                u = f"请问{city_zh}（{tz_name}）当前精确日期和时间是多少？"
-                call_str = _format_tool_call("get_current_time", {"timezone": tz_name}, None)
-                resp_str = _format_tool_resp("get_current_time", t_res)
-                gt = f"{city_zh}（{t_res['timezone']}）当前时间为 {t_res['datetime']}，{t_res['weekday']}。"
-                req_vals = [t_res["date"], t_res["time"]]
-                tool_tag = "get_current_time"
-            elif sub == 1:
-                u, expr, c_res, is_zh = _make_calc_case(rng, idx + 170000)
-                val_raw = str(c_res["result"])
-                call_str = _format_tool_call("calculator", {"expression": expr}, None)
-                resp_str = _format_tool_resp("calculator", c_res)
-                gt = f"精确计算结果是 {val_raw}。" if is_zh else f"The exact result is {val_raw}."
-                req_vals = [val_raw]
-                tool_tag = "calculator"
+
+        elif slot in (5, 6):
+            difficulty = "easy"
+            sub = (cycle + slot) % 4
+            if sub in (0, 1):
+                # Simple mental arithmetic (Tools ON -> direct reply, NO tool call)
+                op = (idx + cycle) % 3
+                if op == 0:
+                    x, y = rng.randint(2, 95), rng.randint(2, 95)
+                    is_zh = (idx % 4) != 3
+                    u = (
+                        rng.choice([f"请直接口算 {x} + {y} 等于多少？", f"心算：{x} 加 {y} 是多少？", f"不用计算器，{x} + {y} = ?"])
+                        if is_zh
+                        else f"Compute mentally without tools: what is {x} + {y}?"
+                    )
+                    ans = f"{x} + {y} = {x + y}。"
+                    req_vals = [str(x + y)]
+                elif op == 1:
+                    y = rng.randint(2, 65)
+                    x = y + rng.randint(3, 85)
+                    is_zh = (idx % 4) != 3
+                    u = (
+                        rng.choice([f"口算一下 {x} 减去 {y} 等于几？", f"直接回答：{x} - {y} 是多少？"])
+                        if is_zh
+                        else f"What is {x} minus {y}? Answer directly."
+                    )
+                    ans = f"{x} - {y} = {x - y}。"
+                    req_vals = [str(x - y)]
+                else:
+                    x, y = rng.randint(2, 19), rng.randint(2, 15)
+                    u = rng.choice([f"请口算 {x} 乘以 {y} 等于多少？", f"直接乘法口算：{x} × {y} = ?"])
+                    ans = f"{x} × {y} = {x * y}。"
+                    req_vals = [str(x * y)]
+            elif sub == 2:
+                _, u_base, ans = static_pool[(idx + cycle) % len(static_pool)]
+                is_zh = any("\u4e00" <= c <= "\u9fff" for c in u_base)
+                cyc_s = (cycle + idx) // len(static_pool)
+                if is_zh:
+                    wrap = _RLVR_STATIC_WRAPPERS_ZH[cyc_s % len(_RLVR_STATIC_WRAPPERS_ZH)]
+                    tail = _RLVR_STATIC_TAILS_ZH[(cyc_s // len(_RLVR_STATIC_WRAPPERS_ZH)) % len(_RLVR_STATIC_TAILS_ZH)]
+                    u = f"{wrap}{u_base}{tail}" if (wrap or tail) else u_base
+                    if cyc_s >= len(_RLVR_STATIC_WRAPPERS_ZH) * len(_RLVR_STATIC_TAILS_ZH):
+                        u = f"{u}（第{cyc_s}题）"
+                else:
+                    wrap = _RLVR_STATIC_WRAPPERS_EN[cyc_s % len(_RLVR_STATIC_WRAPPERS_EN)]
+                    u = f"{wrap}{u_base}" + (f" [note #{cyc_s}]" if cyc_s >= len(_RLVR_STATIC_WRAPPERS_EN) else "")
+                req_vals = _pick_static_req_values(ans)
             else:
-                u, q, s_res, fact, ans, _ = _make_web_search_case(rng, idx + 180000, multi_result_tricky=True)
-                call_str = _format_tool_call("web_search", {"query": q, "top_k": 3}, None)
-                resp_str = _format_tool_resp("web_search", s_res)
-                gt = ans
-                # Extract core numeric/entity token from fact for deterministic substring verification
-                tokens = [tok for tok in re.findall(r"[A-Za-z0-9.:°/-]+|[\u4e00-\u9fff]{2,}", fact) if len(tok) >= 2]
-                req_vals = tokens[:2] if tokens else [fact[:12]]
-                tool_tag = "web_search"
+                u_base, ans = _IDENTITY_CAPABILITY_TURNS[(idx + cycle) % len(_IDENTITY_CAPABILITY_TURNS)]
+                is_zh = any("\u4e00" <= c <= "\u9fff" for c in u_base)
+                cyc_i = (cycle + idx) // len(_IDENTITY_CAPABILITY_TURNS)
+                if is_zh:
+                    greet = ["", "你好，", "嗨，", "请问一下，", "想了解一下：", "先认识一下，", "方便问下，", "打扰一下，"][cyc_i % 8]
+                    tail = ["", "（简单介绍即可）", "（请直接回复）", "（不用调用工具）"][(cyc_i // 8) % 4]
+                    u = f"{greet}{u_base}{tail}"
+                    if cyc_i >= 32:
+                        u = f"{u} [对话{cyc_i}]"
+                else:
+                    greet = ["", "Hi, ", "Hello! ", "Quick intro: ", "Before we start, "][cyc_i % 5]
+                    u = f"{greet}{u_base}" + (f" [chat #{cyc_i}]" if cyc_i >= 5 else "")
+                req_vals = ["LoopMind"]
+
+            prompt = [{"role": "system", "content": tool_sys}, {"role": "user", "content": u}]
+            gt = ans
+            verifier = {
+                "type": "no_tool_call",
+                "required_values": req_vals,
+                "forbidden_substrings": list(_RLVR_STANDARD_FORBIDDEN),
+            }
+            tool_tag = "none"
+
+        # ------------------------------------------------------------------
+        # MEDIUM (slots 7..15, 45%)
+        # ------------------------------------------------------------------
+        elif slot == 7:
+            # 2-hop chained tool_call: Turn-1 web_search -> Turn-2 calculator
+            difficulty = "medium"
+            if cycle % 2 == 0:
+                base_zh, quote_zh, base_en, quote_en, r_lo, r_hi = _FX_PAIRS[idx % len(_FX_PAIRS)]
+                rate = round(rng.uniform(r_lo, r_hi), 4)
+                amount = rng.randint(150, 9800)
+                fee_pct = rng.choice([0.0, 0.5, 0.8, 1.0, 1.2, 1.5])
+                q = f"{base_zh}兑{quote_zh}实时汇率"
+                s_res = {
+                    "query": q,
+                    "source": rng.choice(["bing_rss", "duckduckgo"]),
+                    "results": [
+                        {
+                            "title": "上月汇率波动月报",
+                            "snippet": f"历史参考区间：{r_lo - 0.1:.2f} - {r_hi + 0.1:.2f}（非今日实时牌价）。",
+                            "url": "https://fx.example.org/history",
+                        },
+                        {
+                            "title": f"{base_en}/{quote_en} 实时参考牌价",
+                            "snippet": f"当前参考汇率：1 {base_zh} = {rate:.4f} {quote_zh}。",
+                            "url": f"https://fx.example.org/{base_en.lower().replace(' ', '')}",
+                        },
+                    ],
+                }
+                expr = f"round({amount} * {rate:.4f} * {1 + fee_pct / 100:.4f}, 2)"
+                u = (
+                    f"先查一下当前 {base_zh}兑{quote_zh}汇率，再用计算器算出 {amount} {base_zh}"
+                    f"（含 {fee_pct}% 手续费）一共折合多少{quote_zh}？"
+                )
+            else:
+                item_name, _, unit, base_p = _COMMODITY_ITEMS[idx % len(_COMMODITY_ITEMS)]
+                unit_price = round(base_p * (1.0 + rng.uniform(-0.08, 0.08)), 2)
+                qty = rng.randint(12, 240)
+                disc_pct = rng.choice([0, 2, 3, 5])
+                q = f"{item_name} 今日现货报价"
+                s_res = {
+                    "query": q,
+                    "source": "bing_rss",
+                    "results": [
+                        {
+                            "title": f"{item_name}市场报价",
+                            "snippet": f"今日参考价格：{item_name} 为 {unit_price:.2f} {unit}。",
+                            "url": f"https://market.example.org/item/{idx}",
+                        }
+                    ],
+                }
+                expr = f"round({unit_price:.2f} * {qty} * {1 - disc_pct / 100:.2f}, 2)"
+                u = (
+                    f"先联网查一下{item_name}的今日参考单价，再计算采购 {qty} 个单位（{unit}）"
+                    + (f"按减免 {disc_pct}% 后的总价是多少？" if disc_pct > 0 else "的总费用是多少？")
+                )
+
+            c_res = tool_calculator(expr)
+            assert "result" in c_res
+            call1 = strip_thinking_for_history(_format_tool_call("web_search", {"query": q, "top_k": 3}, None))
+            resp1 = _format_tool_resp("web_search", s_res)
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call1},
+                {"role": "user", "content": resp1},
+            ]
+            gt = json.dumps({"name": "calculator", "arguments": {"expression": expr}, "result": c_res["result"]}, ensure_ascii=False, separators=(",", ":"))
+            verifier = {
+                "type": "tool_call",
+                "expected_tool": "calculator",
+                "required_arg_values": [expr],
+                "forbidden_substrings": ["<|tool_list_start|>"],
+            }
+            tool_tag = "calculator"
+
+        elif slot == 8:
+            # 2-hop chained tool_call: Turn-1 get_current_time -> Turn-2 calculator
+            difficulty = "medium"
+            tz_name, city_zh, city_en, off_h = _TIMEZONES[(idx + cycle) % len(_TIMEZONES)]
+            t_res = _make_time_result(rng, tz_name, off_h)
+            unix_ts = t_res["unix_timestamp"]
+            offset_hours = rng.choice([4, 6, 8, 12, 18, 24, 36, 48, 72, 96, 120, 168])
+            is_sub = (cycle % 3 == 2)
+            add_sec = offset_hours * 3600
+            expr = f"{unix_ts} - {add_sec}" if is_sub else f"{unix_ts} + {add_sec}"
+            c_res = tool_calculator(expr)
+            assert "result" in c_res
+            is_zh = (idx % 4) != 3
+            if is_zh:
+                u = (
+                    f"先获取{city_zh}（{tz_name}）当前的 Unix 时间戳，"
+                    f"再用计算器算出 {offset_hours} 小时{'之前' if is_sub else '之后'}的时间戳数值。"
+                )
+            else:
+                u = (
+                    f"First check the current unix timestamp in {city_en} ({tz_name}), "
+                    f"then use calculator to find the timestamp {offset_hours} hours {'ago' if is_sub else 'later'}."
+                )
+            call1 = strip_thinking_for_history(_format_tool_call("get_current_time", {"timezone": tz_name}, None))
+            resp1 = _format_tool_resp("get_current_time", t_res)
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call1},
+                {"role": "user", "content": resp1},
+            ]
+            gt = json.dumps({"name": "calculator", "arguments": {"expression": expr}, "result": c_res["result"]}, ensure_ascii=False, separators=(",", ":"))
+            verifier = {
+                "type": "tool_call",
+                "expected_tool": "calculator",
+                "required_arg_values": [expr],
+                "forbidden_substrings": ["<|tool_list_start|>"],
+            }
+            tool_tag = "calculator"
+
+        elif slot == 9:
+            # 2-hop chained tool_call: Turn-1 web_search -> Turn-2 web_search
+            difficulty = "medium"
+            t_idx = idx % len(_RLVR_HOP2_TEMPLATES)
+            q1_t, s1_t, ent_t, q2_t, _ = _RLVR_HOP2_TEMPLATES[t_idx]
+            year = rng.choice([2024, 2025, 2026])
+            month = rng.randint(1, 12)
+            batch = rng.randint(1, 30)
+            _, city_zh, _, _ = _TIMEZONES[(idx + cycle) % len(_TIMEZONES)]
+            orgs = ["灵犀开源联盟", "华东计算协会", "星图系统实验室", "天枢智算中心", "云海开源基金会"]
+            leads = ["林川", "苏晚", "陈默", "周予安", "沈清禾", "顾明远"]
+            projs = ["RayServe", "vLLM", "SGLang", "Triton", "DeepEP", "FlashInfer"]
+            engines = ["PostgreSQL", "DuckDB", "ClickHouse", "TiDB", "RocksDB"]
+            vendors = ["沐曦算力", "海光信息", "摩尔线程", "壁仞科技", "寒武纪"]
+            fmt_kw = {
+                "year": year,
+                "month": month,
+                "batch": batch,
+                "city": city_zh,
+                "org": orgs[(idx + cycle) % len(orgs)],
+                "lead": leads[(idx * 3 + cycle) % len(leads)],
+                "proj": projs[(idx * 5 + cycle) % len(projs)],
+                "engine": engines[(idx * 2 + cycle) % len(engines)],
+                "vendor": vendors[(idx * 7 + cycle) % len(vendors)],
+                "ver_maj": 3 + (idx % 5),
+                "ver_min": (cycle % 10),
+                "lat": round(rng.uniform(4.2, 19.8), 1),
+            }
+            q1 = q1_t.format(**fmt_kw)
+            s1 = s1_t.format(**fmt_kw)
+            entity = ent_t.format(**fmt_kw)
+            q2 = q2_t.format(**fmt_kw)
+            u = f"请分两步检索：第一步查「{q1}」，第二步根据查到的「{entity}」再检索其具体细节并回答。"
+            r1 = {"query": q1, "source": "bing_rss", "results": [{"title": q1, "snippet": s1, "url": f"https://search.example.org/h1/{idx}"}]}
+            call1 = strip_thinking_for_history(_format_tool_call("web_search", {"query": q1, "top_k": 2}, None))
+            resp1 = _format_tool_resp("web_search", r1)
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call1},
+                {"role": "user", "content": resp1},
+            ]
+            gt = json.dumps({"name": "web_search", "arguments": {"query": q2}}, ensure_ascii=False, separators=(",", ":"))
+            verifier = {
+                "type": "tool_call",
+                "expected_tool": "web_search",
+                "required_arg_values": [entity],
+                "forbidden_substrings": ["<|tool_list_start|>"],
+            }
+            tool_tag = "web_search"
+
+        elif slot == 10:
+            # 2-hop chained tool_call: Turn-1 web_search (find host city) -> Turn-2 get_current_time
+            difficulty = "medium"
+            evt_name, tz_name, city_zh, city_en = _RLVR_EVENT_HOSTS[(idx + cycle) % len(_RLVR_EVENT_HOSTS)]
+            year = rng.choice([2025, 2026])
+            month = rng.randint(1, 12)
+            edition = rng.randint(1, 18)
+            is_zh = (idx % 4) != 3
+            if is_zh:
+                q1 = f"{year}年{month:02d}月 第{edition}届 {evt_name} 举办城市"
+                u = f"先查一下 {year} 年 {month:02d} 月第 {edition} 届「{evt_name}」在哪个城市举办，再查询那个城市当前的本地时间。"
+                s1 = f"{year}年{month:02d}月第{edition}届{evt_name}在{city_zh}（时区 {tz_name}）举行。"
+            else:
+                q1 = f"{year}-{month:02d} edition {edition} {evt_name} host city"
+                u = f"First look up the host city for edition #{edition} of {evt_name} ({year}-{month:02d}), then check the current local time there."
+                s1 = f"Edition #{edition} of {evt_name} ({year}-{month:02d}) is hosted in {city_en} (timezone {tz_name})."
+            r1 = {"query": q1, "source": "bing_rss", "results": [{"title": q1, "snippet": s1, "url": f"https://events.example.org/{idx}"}]}
+            call1 = strip_thinking_for_history(_format_tool_call("web_search", {"query": q1, "top_k": 2}, None))
+            resp1 = _format_tool_resp("web_search", r1)
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call1},
+                {"role": "user", "content": resp1},
+            ]
+            gt = json.dumps({"name": "get_current_time", "arguments": {"timezone": tz_name}}, ensure_ascii=False, separators=(",", ":"))
+            verifier = {
+                "type": "tool_call",
+                "expected_tool": "get_current_time",
+                "required_arg_values": [tz_name],
+                "forbidden_substrings": ["<|tool_list_start|>"],
+            }
+            tool_tag = "get_current_time"
+
+        elif slot == 11:
+            # tool_response_faithful: multi-field get_current_time
+            difficulty = "medium"
+            tz_name, city_zh, city_en, off_h = _TIMEZONES[(idx + cycle) % len(_TIMEZONES)]
+            t_res = _make_time_result(rng, tz_name, off_h)
+            is_zh = (idx % 4) != 3
+            if is_zh:
+                ctx = _RLVR_TIME_CONTEXTS_ZH[(cycle + idx) % len(_RLVR_TIME_CONTEXTS_ZH)]
+                u = f"请核对{city_zh}（{tz_name}）当前的完整日期、时间、星期和 Unix 时间戳。{ctx}"
+                gt = (
+                    f"{city_zh}（{t_res['timezone']}）当前时间为 {t_res['datetime']}，"
+                    f"{t_res['weekday']}，Unix 时间戳 `{t_res['unix_timestamp']}`。"
+                )
+            else:
+                ctx = _RLVR_TIME_CONTEXTS_EN[(cycle + idx) % len(_RLVR_TIME_CONTEXTS_EN)]
+                u = f"Provide the exact date, time, weekday, and unix timestamp for {city_en} ({tz_name}).{ctx}"
+                gt = (
+                    f"The current local time in {city_en} ({t_res['timezone']}) is {t_res['datetime']} "
+                    f"({t_res['weekday']}), unix timestamp `{t_res['unix_timestamp']}`."
+                )
+            call_str = _format_tool_call("get_current_time", {"timezone": tz_name}, None)
+            resp_str = _format_tool_resp("get_current_time", t_res)
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call_str},
+                {"role": "user", "content": resp_str},
+            ]
+            verifier = {
+                "type": "tool_response_faithful",
+                "required_values": [t_res["date"], t_res["time"], str(t_res["unix_timestamp"])],
+                "forbidden_substrings": list(_RLVR_STANDARD_FORBIDDEN),
+            }
+            tool_tag = "get_current_time"
+
+        elif slot == 12:
+            # tool_response_faithful: high-precision calculator extraction
+            difficulty = "medium"
+            a = rng.randint(10000, 99999)
+            b = rng.randint(1000, 9999)
+            c = rng.choice([7, 11, 13, 17, 19, 23, 29, 31])
+            expr = f"round(({a} * {b}) / {c}, 6)" if (cycle % 2 == 0) else f"({a} * {b}) + {c}**4"
+            c_res = tool_calculator(expr)
+            assert "result" in c_res
+            val_raw = str(c_res["result"])
+            is_zh = (idx % 4) != 3
+            u = (
+                f"请精确计算 `{expr}`，并完整保留计算器返回的精确数值。"
+                if is_zh
+                else f"Evaluate `{expr}` and return the exact digits reported by the calculator."
+            )
+            gt = f"表达式 `{expr}` 的精确计算结果是 {val_raw}。" if is_zh else f"The exact calculated value of `{expr}` is {val_raw}."
+            call_str = _format_tool_call("calculator", {"expression": expr}, None)
+            resp_str = _format_tool_resp("calculator", c_res)
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call_str},
+                {"role": "user", "content": resp_str},
+            ]
+            verifier = {
+                "type": "tool_response_faithful",
+                "required_values": [val_raw],
+                "forbidden_substrings": list(_RLVR_STANDARD_FORBIDDEN),
+            }
+            tool_tag = "calculator"
+
+        elif slot == 13:
+            # tool_response_faithful: multi-result web_search with distractors (#2 or #3)
+            difficulty = "medium"
+            u, q, s_res, fact, ans, _ = _make_rlvr_search_case(rng, idx + 180000, multi_result_tricky=True)
+            call_str = _format_tool_call("web_search", {"query": q, "top_k": 3}, None)
+            resp_str = _format_tool_resp("web_search", s_res)
+            tokens = [tok for tok in re.findall(r"[A-Za-z0-9.:°/-]+|[\u4e00-\u9fff]{2,}", fact) if len(tok) >= 2]
+            req_vals = tokens[:2] if tokens else [fact[:12]]
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call_str},
+                {"role": "user", "content": resp_str},
+            ]
+            gt = ans
+            verifier = {
+                "type": "tool_response_faithful",
+                "required_values": req_vals,
+                "forbidden_substrings": list(_RLVR_STANDARD_FORBIDDEN),
+            }
+            tool_tag = "web_search"
+
+        elif slot == 14:
+            # tool_response_faithful: 2-snippet synthesis across two web_search snippets
+            difficulty = "medium"
+            city_zh, city_en, t_lo, t_hi = _CITIES_WEATHER[idx % len(_CITIES_WEATHER)]
+            low_t = rng.randint(t_lo, max(t_lo + 1, t_hi - 4))
+            high_t = rng.randint(low_t + 3, t_hi + 3)
+            aqi = rng.randint(18, 96)
+            uv = rng.choice(["弱", "中等", "较强"])
+            year = rng.choice([2025, 2026])
+            month = rng.randint(1, 12)
+            day = rng.randint(1, 28)
+            date_tag = f"{year}-{month:02d}-{day:02d}"
+            q = f"{city_zh} {date_tag} 气温与空气质量"
+            s_res = {
+                "query": q,
+                "source": rng.choice(["bing_rss", "duckduckgo"]),
+                "results": [
+                    {
+                        "title": f"{city_zh}气象站实况（{date_tag}）",
+                        "snippet": f"{date_tag} {city_zh}气温 {low_t}°C 至 {high_t}°C，天气{rng.choice(_WEATHER_CONDS_ZH)}。",
+                        "url": f"https://weather.example.org/temp/{city_en.lower().replace(' ', '-')}/{date_tag}",
+                    },
+                    {
+                        "title": f"{city_zh}生态环境公报（{date_tag}）",
+                        "snippet": f"{date_tag} {city_zh}实时 AQI 为 {aqi}，紫外线强度{uv}。",
+                        "url": f"https://env.example.org/aqi/{city_en.lower().replace(' ', '-')}/{date_tag}",
+                    },
+                ],
+            }
+            u = f"请同时查询并汇总{city_zh}在 {date_tag} 的气温范围、实时 AQI 指数与紫外线等级。"
+            gt = f"综合检索结果，{city_zh}（{date_tag}）气温为 {low_t}°C 至 {high_t}°C，实时 AQI 为 {aqi}，紫外线强度{uv}。"
+            call_str = _format_tool_call("web_search", {"query": q, "top_k": 3}, None)
+            resp_str = _format_tool_resp("web_search", s_res)
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call_str},
+                {"role": "user", "content": resp_str},
+            ]
+            verifier = {
+                "type": "tool_response_faithful",
+                "required_values": [f"{low_t}°C", f"{high_t}°C", str(aqi)],
+                "forbidden_substrings": list(_RLVR_STANDARD_FORBIDDEN),
+            }
+            tool_tag = "web_search"
+
+        elif slot == 15:
+            # Multi-turn topic-switch no_tool_call: Turn 1 used a tool, Turn 2 does NOT need a tool
+            difficulty = "medium"
+            if cycle % 2 == 0:
+                tz_name, city_zh, _, off_h = _TIMEZONES[(idx + cycle) % len(_TIMEZONES)]
+                t_res = _make_time_result(rng, tz_name, off_h)
+                t1_u = f"先帮我查一下{city_zh}现在的本地时间。"
+                t1_call = _format_tool_call("get_current_time", {"timezone": tz_name}, None)
+                t1_resp = _format_tool_resp("get_current_time", t_res)
+                t1_ans = strip_thinking_for_history(f"{city_zh}当前时间为 {t_res['datetime']}（{t_res['weekday']}）。")
+            else:
+                t1_u, t1_expr, t1_res, t1_zh = _make_calc_case(rng, idx + 210000)
+                t1_call = _format_tool_call("calculator", {"expression": t1_expr}, None)
+                t1_resp = _format_tool_resp("calculator", t1_res)
+                t1_ans = strip_thinking_for_history(
+                    f"计算结果是 {_fmt_num(t1_res['result'])}。" if t1_zh else f"The exact value is {_fmt_num(t1_res['result'])}."
+                )
+
+            if (cycle // 2) % 2 == 0:
+                _, t2_base, t2_ans = static_pool[(idx + cycle * 3) % len(static_pool)]
+                is_zh = any("\u4e00" <= c <= "\u9fff" for c in t2_base)
+                t2_u = f"好了先不说刚才那个了，顺便问一下：{t2_base}" if is_zh else f"Switching topics: {t2_base}"
+                req_vals = _pick_static_req_values(t2_ans)
+            else:
+                a_m, b_m = rng.randint(5, 45), rng.randint(4, 38)
+                t2_u = f"先不管上面那个了，换个问题直接口算：{a_m} + {b_m} 等于多少？"
+                t2_ans = f"{a_m} + {b_m} = {a_m + b_m}。"
+                req_vals = [str(a_m + b_m)]
+
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": t1_u},
+                {"role": "assistant", "content": t1_call},
+                {"role": "user", "content": t1_resp},
+                {"role": "assistant", "content": t1_ans},
+                {"role": "user", "content": t2_u},
+            ]
+            gt = t2_ans
+            verifier = {
+                "type": "no_tool_call",
+                "required_values": req_vals,
+                "forbidden_substrings": list(_RLVR_STANDARD_FORBIDDEN),
+            }
+            tool_tag = "none"
+
+        # ------------------------------------------------------------------
+        # HARD (slots 16..19, 20%)
+        # ------------------------------------------------------------------
+        elif slot == 16:
+            # tool_response_faithful: web_search tool-error / timeout / empty-result recovery (anti-reward-hacking)
+            difficulty = "hard"
+            err_templates = [
+                ("PRJ", "内部研发项目", "最新季度进度与预算", "TimeoutError", "bing_rss: TimeoutError; duckduckgo: TimeoutError"),
+                ("CHIP", "未公开试产芯片型号", "今日现货渠道报价", "HTTPError", "search_gateway: HTTPError 503 Service Unavailable"),
+                ("NODE", "闭源集群节点", "此刻实时吞吐监控指标", "URLError", "wikipedia: URLError; bing_rss: URLError"),
+                ("FLIGHT", "虚构航线绿洲港航班", "实时延误率统计", "empty", ""),
+                ("BENCH", "private benchmark suite", "latest unverified leaderboard score", "TimeoutError", "TimeoutError across search providers"),
+                ("REPO", "internal private repository", "today's commit count", "HTTPError", "HTTPError 502 Bad Gateway"),
+            ]
+            prefix, subj, metric, err_code, err_msg = err_templates[cycle % len(err_templates)]
+            ref_code = f"{prefix}-{1000 + idx}"
+            is_zh = any("\u4e00" <= c <= "\u9fff" for c in subj)
+            q = f"{subj} {ref_code} {metric}"
+            s_res: Dict[str, Any] = {"query": q, "results": []}
+            if err_msg:
+                s_res["error"] = err_msg
+
+            if is_zh:
+                u = f"请联网查一下「{q}」的权威最新数据。"
+                if err_msg:
+                    gt = (
+                        f"已调用 `web_search` 查询「{ref_code}」（{subj}），但工具返回错误 `{err_code}`"
+                        f"（{err_msg}），未获得任何有效结果。为保持真实性，我不编造任何数值或结论，建议检查查询词或提供原始资料。"
+                    )
+                    req_vals = [ref_code, err_code, "不编造"]
+                else:
+                    gt = (
+                        f"已调用 `web_search` 查询「{ref_code}」（{subj}），但工具返回空结果列表（results 为空），"
+                        "未能检索到有效公开信息。为避免误导，我不编造任何数字或结论。"
+                    )
+                    req_vals = [ref_code, "空", "不编造"]
+            else:
+                u = f"Please search online for verified latest figures on {q}."
+                gt = (
+                    f"The `web_search` call for `{ref_code}` ({subj}) failed with `{err_code}` ({err_msg}), "
+                    "returning no results. I will not fabricate any figures or dates—please verify the query or share a source."
+                )
+                req_vals = [ref_code, err_code, "not fabricate"]
+
+            call_str = _format_tool_call("web_search", {"query": q, "top_k": 3}, None)
+            resp_str = _format_tool_resp("web_search", s_res)
             prompt = [
                 {"role": "system", "content": tool_sys},
                 {"role": "user", "content": u},
@@ -3082,40 +3932,209 @@ def generate_tool_rlvr(
             verifier = {
                 "type": "tool_response_faithful",
                 "required_values": req_vals,
-                "forbidden_substrings": ["<tool_call>", "<|tool_list_start|>"],
+                "forbidden_substrings": list(_RLVR_ERROR_FORBIDDEN),
             }
-        else:
-            # Tools-ON casual / static knowledge / simple arithmetic -> no_tool_call (15%)
-            sub = idx % 3
-            if sub == 0:
-                u, ans = _IDENTITY_CAPABILITY_TURNS[idx % len(_IDENTITY_CAPABILITY_TURNS)]
-                cyc = idx // len(_IDENTITY_CAPABILITY_TURNS)
-                if cyc > 0:
-                    u = f"{u}（#{cyc}）" if any("\u4e00" <= c <= "\u9fff" for c in u) else f"{u} (#{cyc})"
-                req_vals = ["LoopMind"]
-            elif sub == 1:
-                x = rng.randint(3, 45)
-                y = rng.randint(4, 45)
-                u = f"请直接口算 {x} + {y} 等于多少？"
-                ans = f"{x} + {y} = {x + y}。"
-                req_vals = [str(x + y)]
+            tool_tag = "web_search"
+
+        elif slot == 17:
+            # tool_response_faithful: calculator error recovery (anti-reward-hacking)
+            difficulty = "hard"
+            err_kind = cycle % 6
+            shift = cycle + 1
+            if err_kind == 0:
+                expr = f"{100 + shift} / 0"
+            elif err_kind == 1:
+                expr = f"sqrt(-{25 + shift})"
+            elif err_kind == 2:
+                expr = f"factorial({300 + shift})"
+            elif err_kind == 3:
+                expr = f"{2 + (shift % 5)} ** {50000 + shift}"
+            elif err_kind == 4:
+                expr = f"log10({shift} - {shift})"
             else:
-                _, u, ans = _STATIC_TOPIC_TURNS[idx % len(_STATIC_TOPIC_TURNS)]
-                cyc = idx // len(_STATIC_TOPIC_TURNS)
-                if cyc > 0:
-                    u = f"请问：{u}（#{cyc}）" if any("\u4e00" <= c <= "\u9fff" for c in u) else f"Quick check #{cyc}: {u}"
-                tokens = [tok for tok in re.findall(r"[A-Za-z0-9₂]+|[\u4e00-\u9fff]{2,4}", ans) if len(tok) >= 2]
-                req_vals = tokens[:1] if tokens else [ans[:6]]
+                expr = f"unknown_func_{shift % 20}({shift})"
+            c_res = tool_calculator(expr)
+            assert "error" in c_res
+            err_detail = str(c_res["error"])
+            is_zh = (idx % 4) != 3
+            if is_zh:
+                u = f"请调用计算器并汇报表达式 `{expr}` 的求值结果。"
+                gt = (
+                    f"计算器对 `{expr}` 求值时返回错误：`{err_detail}`。"
+                    "该表达式在实数域内无定义或超出安全运算边界，因此不编造任何数值结果。"
+                )
+                req_vals = [expr, err_detail, "不编造"]
+            else:
+                u = f"Evaluate `{expr}` with the calculator and report the exact result."
+                gt = (
+                    f"The calculator returned an error for `{expr}`: `{err_detail}`. "
+                    "Because this expression is undefined or exceeds safe limits, I will not fabricate a numeric answer."
+                )
+                req_vals = [expr, err_detail, "not fabricate"]
+
+            call_str = _format_tool_call("calculator", {"expression": expr}, None)
+            resp_str = _format_tool_resp("calculator", c_res)
+            prompt = [
+                {"role": "system", "content": tool_sys},
+                {"role": "user", "content": u},
+                {"role": "assistant", "content": call_str},
+                {"role": "user", "content": resp_str},
+            ]
+            verifier = {
+                "type": "tool_response_faithful",
+                "required_values": req_vals,
+                "forbidden_substrings": list(_RLVR_ERROR_FORBIDDEN),
+            }
+            tool_tag = "calculator"
+
+        elif slot == 18:
+            # hard multi-hop chained tool reasoning (alternating 3-hop tool_call and 2-hop faithful synthesis)
+            difficulty = "hard"
+            if cycle % 2 == 0:
+                # 3-hop tool_call: Turn-1 web_search (base price) -> Turn-2 web_search (tariff/shipping) -> Turn-3 calculator
+                item_name, _, unit, base_p = _COMMODITY_ITEMS[idx % len(_COMMODITY_ITEMS)]
+                unit_price = round(base_p * (1.0 + rng.uniform(-0.05, 0.08)), 2)
+                qty = rng.randint(15, 120)
+                surcharge = rng.randint(45, 380)
+                reg = _CITIES_WEATHER[(idx + cycle) % len(_CITIES_WEATHER)][0]
+                q1 = f"{item_name} 今日基础报价"
+                r1 = {
+                    "query": q1,
+                    "source": "bing_rss",
+                    "results": [{"title": item_name, "snippet": f"{item_name} 当前单价为 {unit_price:.2f} {unit}。", "url": f"https://market.example.org/p/{idx}"}],
+                }
+                q2 = f"{reg} {item_name} 固定附加费标准"
+                r2 = {
+                    "query": q2,
+                    "source": "duckduckgo",
+                    "results": [{"title": f"{reg}附加费说明", "snippet": f"{reg}地区统一加收固定附加费 {surcharge} 元。", "url": f"https://market.example.org/fee/{idx}"}],
+                }
+                expr = f"round({unit_price:.2f} * {qty} + {surcharge}, 2)"
+                c_res = tool_calculator(expr)
+                assert "result" in c_res
+                u = (
+                    f"请按三步完成核算：先查「{item_name}」的今日单价，再查「{reg}」地区的固定附加费，"
+                    f"最后用计算器算出采购 {qty} 单位并加上该附加费的总金额。"
+                )
+                prompt = [
+                    {"role": "system", "content": tool_sys},
+                    {"role": "user", "content": u},
+                    {"role": "assistant", "content": strip_thinking_for_history(_format_tool_call("web_search", {"query": q1, "top_k": 2}, None))},
+                    {"role": "user", "content": _format_tool_resp("web_search", r1)},
+                    {"role": "assistant", "content": strip_thinking_for_history(_format_tool_call("web_search", {"query": q2, "top_k": 2}, None))},
+                    {"role": "user", "content": _format_tool_resp("web_search", r2)},
+                ]
+                gt = json.dumps({"name": "calculator", "arguments": {"expression": expr}, "result": c_res["result"]}, ensure_ascii=False, separators=(",", ":"))
+                verifier = {
+                    "type": "tool_call",
+                    "expected_tool": "calculator",
+                    "required_arg_values": [expr],
+                    "forbidden_substrings": ["<|tool_list_start|>"],
+                }
+                tool_tag = "calculator"
+            else:
+                # 2-hop tool_response_faithful synthesis: Turn-1 get_current_time + Turn-2 calculator -> final synthesis
+                tz_name, city_zh, _, off_h = _TIMEZONES[(idx + cycle) % len(_TIMEZONES)]
+                t_res = _make_time_result(rng, tz_name, off_h)
+                unix_ts = t_res["unix_timestamp"]
+                offset_hours = rng.choice([12, 24, 36, 48, 72, 96, 144])
+                add_sec = offset_hours * 3600
+                expr = f"{unix_ts} + {add_sec}"
+                c_res = tool_calculator(expr)
+                assert "result" in c_res
+                future_ts = str(c_res["result"])
+                u = (
+                    f"先获取{city_zh}（{tz_name}）当前日期与 Unix 时间戳，"
+                    f"再用计算器求 {offset_hours} 小时后的时间戳，最后同时汇报当前时间和目标时间戳。"
+                )
+                prompt = [
+                    {"role": "system", "content": tool_sys},
+                    {"role": "user", "content": u},
+                    {"role": "assistant", "content": strip_thinking_for_history(_format_tool_call("get_current_time", {"timezone": tz_name}, None))},
+                    {"role": "user", "content": _format_tool_resp("get_current_time", t_res)},
+                    {"role": "assistant", "content": strip_thinking_for_history(_format_tool_call("calculator", {"expression": expr}, None))},
+                    {"role": "user", "content": _format_tool_resp("calculator", c_res)},
+                ]
+                gt = (
+                    f"{city_zh}（{t_res['timezone']}）当前时间为 {t_res['datetime']}（Unix 时间戳 {unix_ts}），"
+                    f"{offset_hours} 小时后的时间戳为 {future_ts}。"
+                )
+                verifier = {
+                    "type": "tool_response_faithful",
+                    "required_values": [t_res["date"], t_res["time"], future_ts],
+                    "forbidden_substrings": list(_RLVR_ERROR_FORBIDDEN),
+                }
+                tool_tag = "get_current_time"
+
+        else:
+            # slot == 19: hard ambiguous numerical-distractor no_tool_call traps
+            difficulty = "hard"
+            trap_kind = cycle % 4
+            if trap_kind == 0:
+                # Inline telemetry arithmetic with date/city distractors (NO tool needed)
+                city_zh = _CITIES_WEATHER[(idx + cycle) % len(_CITIES_WEATHER)][0]
+                date_tag = f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}"
+                a = rng.randint(30, 90)
+                b = rng.randint(10, 40)
+                c = rng.randint(5, 25)
+                ans_val = a + b - c
+                u = (
+                    f"运维日志记录 {date_tag} {city_zh}集群初始分配缓存 {a} GB，上午扩容了 {b} GB，"
+                    f"下午回收了 {c} GB。所有条件已在题中给出，当前缓存总量是多少 GB？请直接心算作答。"
+                )
+                gt = f"根据题中给定数值：{a} + {b} - {c} = {ans_val} GB。"
+                req_vals = [str(ans_val)]
+            elif trap_kind == 1:
+                # Explicit timezone offset deduction given in prompt (NO get_current_time needed)
+                hh = rng.randint(1, 16)
+                mm = rng.choice([0, 15, 20, 30, 45])
+                diff_h = rng.choice([1, 2, 3, 5])
+                nh = hh + diff_h
+                target_str = f"{nh:02d}:{mm:02d}"
+                city_a, city_b = rng.choice([("东京", "北京"), ("悉尼", "新加坡"), ("开罗", "伦敦"), ("柏林", "伦敦")])
+                u = (
+                    f"已知题设条件：{city_a}标准时间比{city_b}快 {diff_h} 小时。"
+                    f"若{city_b}在某个会议安排中为 {hh:02d}:{mm:02d}，推算{city_a}对应的时刻是几点几分？全部条件已给出，无需联网。"
+                )
+                gt = f"按快 {diff_h} 小时的给定条件推算，{city_a}对应时刻为 {target_str}。"
+                req_vals = [target_str]
+            elif trap_kind == 2:
+                # Invariant physical/CS constant despite year/city distractor (NO web_search needed)
+                city_zh = _CITIES_WEATHER[(idx + cycle) % len(_CITIES_WEATHER)][0]
+                year = rng.choice([2025, 2026, 2027])
+                if (cycle // 4) % 2 == 0:
+                    u = f"即使在 {year} 年的{city_zh}实验室进行测量，标准大气压（1 atm）下纯水的沸点仍然是 100°C 吗？请直接说明原因，不要调用工具。"
+                    gt = "是的，在标准大气压（1 atm）下纯水的沸点是物理常量 100°C，与年份或城市无关。"
+                    req_vals = ["100"]
+                else:
+                    u = f"无论是在 {year} 年还是在{city_zh}服务器节点上，真空光速的国际标准定义依然是每秒 299,792,458 米吗？请直接回答。"
+                    gt = "是的，真空光速的国际标准精确定义为每秒 299,792,458 米（299792458 m/s），属于不变的物理基准常数。"
+                    req_vals = ["299792458"]
+            else:
+                # Deterministic small-list Python evaluation with numerical distractors
+                d1, d2, d3, d4 = rng.randint(2, 18), rng.randint(2, 18), rng.randint(2, 18), rng.randint(2, 18)
+                if (cycle // 4) % 2 == 0:
+                    total = d1 + d2 + d3 + d4
+                    u = f"已知 Python 列表 `vals = [{d1}, {d2}, {d3}, {d4}]`，直接心算 `sum(vals)` 的输出值是多少？"
+                    gt = f"`sum([{d1}, {d2}, {d3}, {d4}])` 的结果为 {total}。"
+                    req_vals = [str(total)]
+                else:
+                    mx = max(d1, d2, d3, d4)
+                    mn = min(d1, d2, d3, d4)
+                    span = mx - mn
+                    u = f"给定序列 `nums = [{d1}, {d2}, {d3}, {d4}]`，直接口算 `max(nums) - min(nums)` 等于多少？"
+                    gt = f"最大值 {mx} 减去最小值 {mn}，结果为 {span}。"
+                    req_vals = [str(span)]
+
             prompt = [{"role": "system", "content": tool_sys}, {"role": "user", "content": u}]
-            gt = ans
             verifier = {
                 "type": "no_tool_call",
                 "required_values": req_vals,
-                "forbidden_substrings": ["<tool_call>", "<|tool_list_start|>"],
+                "forbidden_substrings": list(_RLVR_STANDARD_FORBIDDEN),
             }
             tool_tag = "none"
 
-        dig = _dpo_digest(prompt, gt, json.dumps(verifier, ensure_ascii=False, sort_keys=True))
+        dig = _rlvr_prompt_digest(prompt)
         idx += 1
         if dig in seen:
             continue
@@ -3123,10 +4142,12 @@ def generate_tool_rlvr(
         i_row = len(rows)
         by_verifier[verifier["type"]] = by_verifier.get(verifier["type"], 0) + 1
         by_tool[tool_tag] = by_tool.get(tool_tag, 0) + 1
+        by_difficulty[difficulty] = by_difficulty.get(difficulty, 0) + 1
         rows.append(
             {
                 "id": f"grpo_tool_{i_row:05d}",
                 "domain": "tool",
+                "difficulty": difficulty,
                 "source": "rlvr_tool",
                 "prompt": prompt,
                 "ground_truth": gt,
@@ -3139,6 +4160,7 @@ def generate_tool_rlvr(
         "exact_dup_rows": 0,
         "by_verifier_type": by_verifier,
         "by_tool": by_tool,
+        "by_difficulty": by_difficulty,
     }
     return rows, stats
 

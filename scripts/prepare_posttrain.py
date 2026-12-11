@@ -39,8 +39,12 @@ if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from myllm.data.cleaners import Deduplicator
-from myllm.data.dpo_dataset import tokenize_dpo_pair
+from myllm.data.corpus_hygiene import is_clean_posttrain_record, sanitize_source_tag
+from myllm.data.dpo_dataset import _encode_final_assistant_only, tokenize_dpo_pair
+from myllm.data.grpo_dataset import format_grpo_prompt
 from myllm.data.open_datasets import (
+    _ensure_no_readme_in_dir,
+    _normalize_problem_for_dedup,
     collect_grpo_rlvr,
     collect_open_dpo,
     collect_open_sft,
@@ -59,6 +63,46 @@ from myllm.data.tool_synth import (
 from myllm.serve.tools import build_tools_system_prompt
 
 DEFAULT_HF_DATASET_REPO = "applewen/loopmind-datasets"
+
+DEFAULT_POSTTRAIN_OPEN_SFT_TARGETS: Dict[str, int] = {
+    "chinese_r1_distill": 27100,
+    "openthoughts": 5600,
+    "openthoughts2": 4100,
+    "bespoke_stratos": 1250,
+    "s1k": 500,
+    "opencodereasoning_cot": 10250,
+    "deepmath_cot": 7150,
+    "code_sft": 5100,
+    "smoltalk": 10250,
+    "longalign": 2550,
+}
+
+DEFAULT_POSTTRAIN_OPEN_DPO_TARGETS: Dict[str, int] = {
+    "infinity_preference": 14300,
+    "ultrafeedback_clean": 8200,
+    "dpo_en_zh": 6150,
+    "math_step_dpo": 4600,
+    "acecode_dpo": 4100,
+    "capybara_dpo": 2550,
+    "intel_orca_dpo": 1800,
+    "truthy_dpo": 750,
+}
+
+DEFAULT_POSTTRAIN_OPEN_RLVR_TARGETS: Dict[str, int] = {
+    "math_gsm8k": 2650,
+    "math_lighteval": 4200,
+    "math_simplerl": 3700,
+    "math_deepscaler": 3700,
+    "math_deepmath": 1600,
+    "math_dapo": 1050,
+    "code_mbppplus": 378,
+    "code_mbpp": 480,
+    "code_humanevalplus": 164,
+    "code_humaneval": 164,
+    "code_leetcode": 1050,
+    "code_opencoder": 2650,
+    "code_acecode": 5800,
+}
 
 _CHATML_TURN_RE = re.compile(
     r"<\|im_start\|>(system|user|assistant)\n(.*?)<\|im_end\|>",
@@ -250,6 +294,49 @@ def _resolve_target_tokenizer(tokenizer_dir: Path, hf_repo: str = DEFAULT_HF_DAT
     return BilingualTokenizer.load(tokenizer_dir)
 
 
+def _non_system_chars(messages: Sequence[Dict[str, str]]) -> int:
+    return sum(len(str(m.get("content", "") or "")) for m in messages if m.get("role") != "system")
+
+
+def _dpo_exact_key(prompt_msgs: Sequence[Dict[str, str]], chosen: str, rejected: str) -> str:
+    p_txt = "\n\n".join(f"[{m.get('role', 'user')}] {m.get('content', '')}" for m in prompt_msgs)
+    return f"{p_txt}\x00{chosen}\x00{rejected}"
+
+
+def _is_clean_dpo_with_prompt_text(rec: Dict[str, Any]) -> bool:
+    p = rec.get("prompt") or []
+    ptxt = "\n\n".join(f"[{m.get('role', 'user')}] {m.get('content', '')}" for m in p)
+    rec_check = dict(rec)
+    rec_check["prompt_text"] = ptxt
+    return is_clean_posttrain_record(stage="dpo", record=rec_check)[0]
+
+
+def _prompt_user_digest(messages: Sequence[Dict[str, str]]) -> bytes:
+    parts = [
+        _normalize_problem_for_dedup(str(m.get("content", "") or ""))
+        for m in messages
+        if m.get("role") == "user" and "<tool_response>" not in str(m.get("content", "") or "")
+    ]
+    joined = "\x00".join(parts)
+    return hashlib.blake2b(joined.encode("utf-8", errors="ignore"), digest_size=16).digest()
+
+
+def _validate_sft_think_and_hygiene(rec: Dict[str, Any], *, allow_tool_call: bool = False) -> bool:
+    msgs = rec.get("messages") or []
+    src = sanitize_source_tag(str(rec.get("source") or "unknown"))
+    rec["source"] = src
+    if any(_has_banned_canned_think(m.get("content", "")) for m in msgs if m.get("role") == "assistant"):
+        return False
+    has_code = bool(rec.get("is_code")) or any("```" in str(m.get("content", "")) for m in msgs)
+    for m in msgs:
+        if m.get("role") == "assistant":
+            ok_th, _ = validate_think_block(str(m.get("content", "")), allow_tool_call=allow_tool_call, is_code=has_code)
+            if not ok_th:
+                return False
+    ok_hyg, _ = is_clean_posttrain_record(stage="sft", record=rec)
+    return ok_hyg
+
+
 def _decode_legacy_sft_jsonl(
     jsonl_path: Path,
     legacy_tok: BilingualTokenizer,
@@ -260,6 +347,7 @@ def _decode_legacy_sft_jsonl(
     strip_default_system: bool = False,
     normalize_generic_tools: bool = False,
     allow_tool_call: bool = False,
+    min_non_system_chars: int = 0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     out: List[Dict[str, Any]] = []
     stats = {"seen": 0, "kept": 0, "dropped_truncated": 0, "dropped_filtered": 0, "dropped_dup": 0}
@@ -289,17 +377,20 @@ def _decode_legacy_sft_jsonl(
                 if msgs is None:
                     stats["dropped_filtered"] += 1
                     continue
-            if any(_has_banned_canned_think(m["content"]) for m in msgs if m["role"] == "assistant"):
+            if min_non_system_chars > 0 and _non_system_chars(msgs) < min_non_system_chars:
                 stats["dropped_filtered"] += 1
                 continue
-            if not is_clean_messages(msgs, allow_tool_call=allow_tool_call):
+            rec = {"source": source_name, "messages": msgs}
+            if not is_clean_messages(msgs, allow_tool_call=allow_tool_call) or not _validate_sft_think_and_hygiene(
+                rec, allow_tool_call=allow_tool_call
+            ):
                 stats["dropped_filtered"] += 1
                 continue
             key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
             if dedup.add_if_new(key) is None:
                 stats["dropped_dup"] += 1
                 continue
-            out.append({"source": source_name, "messages": msgs})
+            out.append(rec)
             stats["kept"] += 1
     return out, stats
 
@@ -338,14 +429,17 @@ def _decode_legacy_dpo_jsonl(
             if chosen == rejected or _has_banned_canned_think(chosen):
                 stats["dropped_filtered"] += 1
                 continue
-            if not is_clean_messages(prompt + [{"role": "assistant", "content": chosen}]):
+            rec = {"source": source_name, "prompt": prompt, "chosen": chosen, "rejected": rejected}
+            if not is_clean_messages(prompt + [{"role": "assistant", "content": chosen}]) or not is_clean_posttrain_record(
+                stage="dpo", record=rec
+            )[0]:
                 stats["dropped_filtered"] += 1
                 continue
-            key = json.dumps({"p": prompt, "c": chosen, "r": rejected}, ensure_ascii=False, sort_keys=True)
+            key = _dpo_exact_key(prompt, chosen, rejected)
             if dedup.add_if_new(key) is None:
                 stats["dropped_dup"] += 1
                 continue
-            out.append({"source": source_name, "prompt": prompt, "chosen": chosen, "rejected": rejected})
+            out.append(rec)
             stats["kept"] += 1
     return out, stats
 
@@ -369,6 +463,7 @@ def build_posttrain_datasets(
     *,
     tokenizer_dir: Path,
     legacy_tokenizer_dir: Optional[Path] = None,
+    fallback_raw_dir: Optional[Path] = None,
     processed_dir: Optional[Path] = None,
     cot_dir: Optional[Path] = None,
     tools_dir: Optional[Path] = None,
@@ -378,12 +473,15 @@ def build_posttrain_datasets(
     out_dir: Path,
     sft_max_seq_len: int = 16384,
     dpo_max_seq_len: int = 4096,
+    grpo_max_prompt_len: int = 2048,
     synth_scale: float = 1.0,
+    dpo_synth_scale: Optional[float] = None,
     stitched_multiturn_count: int = 4500,
-    tool_rlvr_count: int = 1200,
-    local_cot_cap: int = 45000,
-    local_general_sft_cap: int = 35000,
-    local_tools_cap: int = 6000,
+    tool_rlvr_count: int = 6800,
+    local_cot_cap: int = 38000,
+    local_general_sft_cap: int = 15000,
+    local_tools_cap: int = 3000,
+    local_general_dpo_cap: int = 2500,
     include_open_hf: bool = True,
     open_sft_targets: Optional[Dict[str, int]] = None,
     open_dpo_targets: Optional[Dict[str, int]] = None,
@@ -398,10 +496,13 @@ def build_posttrain_datasets(
     rng = random.Random(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
     _ensure_no_readme(out_dir)
+    if open_cache_dir is not None and open_cache_dir.is_dir():
+        _ensure_no_readme_in_dir(open_cache_dir)
 
     tok = _resolve_target_tokenizer(tokenizer_dir, hf_repo=hf_repo)
     vocab_size = int(tok.vocab_size)
     tool_sys = build_tools_system_prompt()
+    eff_dpo_synth_scale = float(dpo_synth_scale) if dpo_synth_scale is not None else (1.22 if synth_scale == 1.0 else synth_scale)
 
     legacy_tok: Optional[BilingualTokenizer] = None
     if legacy_tokenizer_dir is not None and (legacy_tokenizer_dir / "tokenizer.json").is_file():
@@ -409,6 +510,7 @@ def build_posttrain_datasets(
 
     sft_dedup = Deduplicator()
     dpo_dedup = Deduplicator()
+    cot_prompt_dedup = Deduplicator()
     sft_train_raw: List[Dict[str, Any]] = []
     sft_val_raw: List[Dict[str, Any]] = []
     dpo_train_raw: List[Dict[str, Any]] = []
@@ -419,6 +521,8 @@ def build_posttrain_datasets(
 
     # ------------------------------------------------------------------
     # 1. Local Processed Datasets (32K-decoded CoT, General SFT/DPO, Tools)
+    #    If 32K legacy tokenizer is unavailable, read pre-decoded slices from
+    #    `fallback_raw_dir` (or existing `out_dir/raw`) BEFORE rebuilding `raw/`.
     # ------------------------------------------------------------------
     if legacy_tok is not None:
         if cot_dir is not None and (cot_dir / "sft_cot_4k_train.jsonl").is_file():
@@ -438,6 +542,10 @@ def build_posttrain_datasets(
                 cap=1000,
                 strip_default_system=True,
             )
+            for r in cot_tr + cot_va:
+                u_first = next((m["content"] for m in r["messages"] if m.get("role") == "user"), "")
+                if u_first:
+                    cot_prompt_dedup.add_if_new(_normalize_problem_for_dedup(u_first))
             sft_train_raw.extend(cot_tr)
             sft_val_raw.extend(cot_va)
             component_stats["local_cot_4k"] = {"train": st_tr, "val": st_va}
@@ -449,13 +557,15 @@ def build_posttrain_datasets(
                 "local_general_sft",
                 sft_dedup,
                 cap=local_general_sft_cap,
+                min_non_system_chars=200,
             )
             gen_va, st_va = _decode_legacy_sft_jsonl(
                 processed_dir / "sft_val.jsonl",
                 legacy_tok,
                 "local_general_sft",
                 sft_dedup,
-                cap=1000,
+                cap=600,
+                min_non_system_chars=200,
             )
             sft_train_raw.extend(gen_tr)
             sft_val_raw.extend(gen_va)
@@ -467,14 +577,14 @@ def build_posttrain_datasets(
                 legacy_tok,
                 "local_general_dpo",
                 dpo_dedup,
-                cap=8000,
+                cap=local_general_dpo_cap,
             )
             d_va, st_va = _decode_legacy_dpo_jsonl(
                 processed_dir / "dpo_val.jsonl",
                 legacy_tok,
                 "local_general_dpo",
                 dpo_dedup,
-                cap=400,
+                cap=200,
             )
             dpo_train_raw.extend(d_tr)
             dpo_val_raw.extend(d_va)
@@ -502,6 +612,82 @@ def build_posttrain_datasets(
             sft_train_raw.extend(tl_tr)
             sft_val_raw.extend(tl_va)
             component_stats["local_generic_tools"] = {"train": st_tr, "val": st_va}
+    else:
+        fb_raw = fallback_raw_dir if fallback_raw_dir is not None else (out_dir / "raw")
+        if fb_raw.is_dir():
+            sft_tr_fb = fb_raw / "sft_train_raw.jsonl"
+            sft_va_fb = fb_raw / "sft_val_raw.jsonl"
+            dpo_tr_fb = fb_raw / "dpo_train_raw.jsonl"
+            dpo_va_fb = fb_raw / "dpo_val_raw.jsonl"
+            sft_caps = {
+                "local_cot_4k_real": (local_cot_cap, 1000),
+                "local_general_sft": (local_general_sft_cap, 600),
+                "local_generic_tools": (local_tools_cap, 200),
+            }
+            sft_fb_counts: Dict[str, Dict[str, int]] = {k: {"train": 0, "val": 0} for k in sft_caps}
+            for split_idx, path_fb in enumerate((sft_tr_fb, sft_va_fb)):
+                for obj in _iter_jsonl(path_fb):
+                    src = sanitize_source_tag(str(obj.get("source") or ""))
+                    if src not in sft_caps:
+                        continue
+                    cap_val = sft_caps[src][split_idx]
+                    split_key = "train" if split_idx == 0 else "val"
+                    if sft_fb_counts[src][split_key] >= cap_val:
+                        continue
+                    msgs = obj.get("messages") or []
+                    if src == "local_general_sft" and _non_system_chars(msgs) < 200:
+                        continue
+                    allow_tc = src == "local_generic_tools"
+                    rec = {"source": src, "messages": msgs}
+                    if not is_clean_messages(msgs, allow_tool_call=allow_tc) or not _validate_sft_think_and_hygiene(
+                        rec, allow_tool_call=allow_tc
+                    ):
+                        continue
+                    key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
+                    if sft_dedup.add_if_new(key) is None:
+                        continue
+                    if src == "local_cot_4k_real":
+                        u_first = next((m["content"] for m in msgs if m.get("role") == "user"), "")
+                        if u_first:
+                            cot_prompt_dedup.add_if_new(_normalize_problem_for_dedup(u_first))
+                    if split_idx == 0:
+                        sft_train_raw.append(rec)
+                    else:
+                        sft_val_raw.append(rec)
+                    sft_fb_counts[src][split_key] += 1
+            for src, cnts in sft_fb_counts.items():
+                if cnts["train"] > 0 or cnts["val"] > 0:
+                    component_stats[f"{src}_fallback"] = cnts
+
+            dpo_fb_counts = {"train": 0, "val": 0}
+            for split_idx, (path_fb, cap_d) in enumerate(((dpo_tr_fb, local_general_dpo_cap), (dpo_va_fb, 200))):
+                split_key = "train" if split_idx == 0 else "val"
+                for obj in _iter_jsonl(path_fb):
+                    if dpo_fb_counts[split_key] >= cap_d:
+                        break
+                    src = sanitize_source_tag(str(obj.get("source") or ""))
+                    if src != "local_general_dpo":
+                        continue
+                    prompt = obj.get("prompt") or []
+                    chosen = str(obj.get("chosen") or "")
+                    rejected = str(obj.get("rejected") or "")
+                    if not prompt or not chosen or not rejected or chosen == rejected:
+                        continue
+                    if _has_banned_canned_think(chosen):
+                        continue
+                    rec = {"source": src, "prompt": prompt, "chosen": chosen, "rejected": rejected}
+                    if not is_clean_messages(prompt + [{"role": "assistant", "content": chosen}]) or not _is_clean_dpo_with_prompt_text(rec):
+                        continue
+                    key = _dpo_exact_key(prompt, chosen, rejected)
+                    if dpo_dedup.add_if_new(key) is None:
+                        continue
+                    if split_idx == 0:
+                        dpo_train_raw.append(rec)
+                    else:
+                        dpo_val_raw.append(rec)
+                    dpo_fb_counts[split_key] += 1
+            if dpo_fb_counts["train"] > 0 or dpo_fb_counts["val"] > 0:
+                component_stats["local_general_dpo_fallback"] = dpo_fb_counts
 
     # ------------------------------------------------------------------
     # 2. Local Vocab-Agnostic Search-Agent (canned <think> stripped!) & Specialty Raw
@@ -511,12 +697,14 @@ def build_posttrain_datasets(
         for obj in _iter_jsonl(search_agent_dir / "search_agent_sft.jsonl"):
             msgs = _rewrite_tool_system_msgs(obj.get("messages") or [], tool_sys)
             msgs = _strip_canned_think_in_messages(msgs)
-            if not msgs or not is_clean_messages(msgs, allow_tool_call=True):
+            rec = {"source": "local_search_agent", "messages": msgs}
+            if not msgs or not is_clean_messages(msgs, allow_tool_call=True) or not _validate_sft_think_and_hygiene(
+                rec, allow_tool_call=True
+            ):
                 continue
             key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
             if sft_dedup.add_if_new(key) is None:
                 continue
-            rec = {"source": "local_search_agent", "messages": msgs}
             if _is_val_by_hash(key, ratio=0.02) and sa_kept_va < 200:
                 sft_val_raw.append(rec)
                 sa_kept_va += 1
@@ -525,68 +713,155 @@ def build_posttrain_datasets(
                 sa_kept_tr += 1
         component_stats["local_search_agent_sft"] = {"train": sa_kept_tr, "val": sa_kept_va}
 
+        sa_dpo_tr, sa_dpo_va = 0, 0
         for i, obj in enumerate(_iter_jsonl(search_agent_dir / "search_agent_dpo.jsonl")):
             raw_p = obj.get("prompt")
             ctx = _rewrite_tool_system_msgs(raw_p, tool_sys) if isinstance(raw_p, list) else [{"role": "user", "content": str(raw_p or "")}]
             chosen = strip_thinking_for_history(str(obj.get("chosen", "")))
             rejected = strip_thinking_for_history(str(obj.get("rejected", "")))
-            if not ctx or not chosen or not rejected or chosen == rejected:
+            if not ctx or not chosen or not rejected or chosen == rejected or _has_banned_canned_think(chosen):
                 continue
             rec = {"source": "local_search_agent_dpo", "prompt": ctx, "chosen": chosen, "rejected": rejected}
+            if not _is_clean_dpo_with_prompt_text(rec):
+                continue
+            key = _dpo_exact_key(ctx, chosen, rejected)
+            if dpo_dedup.add_if_new(key) is None:
+                continue
             if i % 10 == 0:
                 dpo_val_raw.append(rec)
+                sa_dpo_va += 1
             else:
                 dpo_train_raw.append(rec)
+                sa_dpo_tr += 1
+        component_stats["local_search_agent_dpo"] = {"train": sa_dpo_tr, "val": sa_dpo_va}
 
     if specialty_dir is not None:
         spec_tr, spec_va = 0, 0
-        for fname, is_code in (("design_ui_sft.jsonl", True), ("humor_quirky_sft.jsonl", False)):
-            for obj in _iter_jsonl(specialty_dir / fname):
-                msgs = obj.get("messages") or []
-                if not is_clean_messages(msgs, is_code=is_code):
-                    continue
-                if any(_has_banned_canned_think(m["content"]) for m in msgs if m["role"] == "assistant"):
-                    continue
-                key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
-                if sft_dedup.add_if_new(key) is None:
-                    continue
-                rec = {"source": str(obj.get("source", fname.replace(".jsonl", ""))), "messages": msgs}
-                if _is_val_by_hash(key, ratio=0.02):
-                    sft_val_raw.append(rec)
-                    spec_va += 1
-                else:
-                    sft_train_raw.append(rec)
-                    spec_tr += 1
-        component_stats["local_specialty_sft"] = {"train": spec_tr, "val": spec_va}
+        # 2a. UI SFT
+        for obj in _iter_jsonl(specialty_dir / "design_ui_sft.jsonl"):
+            msgs = obj.get("messages") or []
+            src = sanitize_source_tag(str(obj.get("source", "design_ui_sft")))
+            rec: Dict[str, Any] = {"source": src, "messages": msgs, "is_code": True}
+            if not is_clean_messages(msgs, is_code=True) or not _validate_sft_think_and_hygiene(rec):
+                continue
+            rec.pop("is_code", None)
+            key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
+            if sft_dedup.add_if_new(key) is None:
+                continue
+            if _is_val_by_hash(key, ratio=0.02):
+                sft_val_raw.append(rec)
+                spec_va += 1
+            else:
+                sft_train_raw.append(rec)
+                spec_tr += 1
 
+        # 2b. Humor / Quirky SFT with per-source caps (cfunset<=1500, ruozhiba_gpt4o<=1000, coig_*<=2500 -> ~5K total)
+        humor_rows = list(_iter_jsonl(specialty_dir / "humor_quirky_sft.jsonl"))
+        rng.shuffle(humor_rows)
+        humor_tr_counts = {"cfunset": 0, "ruozhiba": 0, "coig": 0}
+        humor_va_counts = {"cfunset": 0, "ruozhiba": 0, "coig": 0}
+        for obj in humor_rows:
+            msgs = obj.get("messages") or []
+            src = sanitize_source_tag(str(obj.get("source", "humor_quirky_sft")))
+            rec = {"source": src, "messages": msgs}
+            if not is_clean_messages(msgs, is_code=False) or not _validate_sft_think_and_hygiene(rec):
+                continue
+            bucket = (
+                "cfunset"
+                if src == "cfunset_humor"
+                else ("ruozhiba" if src == "ruozhiba_gpt4o" else ("coig" if src.startswith("coig_") else "seed"))
+            )
+            key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
+            is_val = _is_val_by_hash(key, ratio=0.02)
+            if bucket == "cfunset":
+                if (is_val and humor_va_counts["cfunset"] >= 30) or (not is_val and humor_tr_counts["cfunset"] >= 1500):
+                    continue
+            elif bucket == "ruozhiba":
+                if (is_val and humor_va_counts["ruozhiba"] >= 20) or (not is_val and humor_tr_counts["ruozhiba"] >= 1000):
+                    continue
+            elif bucket == "coig":
+                if (is_val and humor_va_counts["coig"] >= 50) or (not is_val and humor_tr_counts["coig"] >= 2500):
+                    continue
+            if sft_dedup.add_if_new(key) is None:
+                continue
+            if is_val:
+                if bucket in humor_va_counts:
+                    humor_va_counts[bucket] += 1
+                sft_val_raw.append(rec)
+                spec_va += 1
+            else:
+                if bucket in humor_tr_counts:
+                    humor_tr_counts[bucket] += 1
+                sft_train_raw.append(rec)
+                spec_tr += 1
+        component_stats["local_specialty_sft"] = {"train": spec_tr, "val": spec_va, "humor_train": humor_tr_counts}
+
+        sp_dpo_tr, sp_dpo_va = 0, 0
         for i, obj in enumerate(_iter_jsonl(specialty_dir / "specialty_dpo.jsonl")):
             raw_p = obj.get("prompt")
             ctx = list(raw_p) if isinstance(raw_p, list) else [{"role": "user", "content": str(raw_p or "")}]
             chosen = str(obj.get("chosen", ""))
             rejected = str(obj.get("rejected", ""))
-            if not ctx or not chosen or not rejected or chosen == rejected:
+            if not ctx or not chosen or not rejected or chosen == rejected or _has_banned_canned_think(chosen):
                 continue
             rec = {"source": "local_specialty_dpo", "prompt": ctx, "chosen": chosen, "rejected": rejected}
+            if not _is_clean_dpo_with_prompt_text(rec):
+                continue
+            key = _dpo_exact_key(ctx, chosen, rejected)
+            if dpo_dedup.add_if_new(key) is None:
+                continue
             if i % 10 == 0:
                 dpo_val_raw.append(rec)
+                sp_dpo_va += 1
             else:
                 dpo_train_raw.append(rec)
+                sp_dpo_tr += 1
+        component_stats["local_specialty_dpo"] = {"train": sp_dpo_tr, "val": sp_dpo_va}
 
     # ------------------------------------------------------------------
-    # 3. Open HuggingFace Strong-Model CoT, Preference, and RLVR Datasets
+    # 3. Open HuggingFace Strong-Model CoT, Preference, and RLVR Datasets (Fail-Loud!)
     # ------------------------------------------------------------------
-    if include_open_hf or offline_open_sft is not None:
+    if include_open_hf or offline_open_sft is not None or offline_open_dpo is not None or offline_open_rlvr is not None:
         cache_p = open_cache_dir or (PROJECT_ROOT / "data" / "open_cache")
-        try:
+        if offline_open_sft is not None or include_open_hf:
+            print(f"[prepare_posttrain] collecting open SFT...", file=sys.stderr, flush=True)
+            eff_sft_targets = open_sft_targets if open_sft_targets is not None else (
+                DEFAULT_POSTTRAIN_OPEN_SFT_TARGETS if offline_open_sft is None else None
+            )
             open_sft_rows, open_sft_st = collect_open_sft(
                 cache_p,
-                target_counts=open_sft_targets,
+                target_counts=eff_sft_targets,
                 seed=seed,
                 offline_sources=offline_open_sft,
             )
             component_stats["open_sft"] = open_sft_st
+            print(
+                f"[prepare_posttrain] open SFT done: {len(open_sft_rows)} rows ({time.perf_counter() - t0:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
+            if offline_open_sft is None and include_open_hf:
+                sft_errs = {k: v["error"] for k, v in (open_sft_st.get("per_source") or {}).items() if "error" in v}
+                if sft_errs:
+                    raise RuntimeError(f"Open SFT collection errors: {sft_errs}")
+                if eff_sft_targets and sum(eff_sft_targets.values()) >= 10000:
+                    min_exp = int(sum(eff_sft_targets.values()) * 0.70)
+                    if len(open_sft_rows) < min_exp:
+                        raise RuntimeError(
+                            f"Open SFT collected {len(open_sft_rows)} rows < minimum threshold {min_exp}"
+                        )
+            r1_cross_dedup = 0
             for r in open_sft_rows:
                 msgs = r["messages"]
+                r["source"] = sanitize_source_tag(str(r.get("source") or "unknown"))
+                if r["source"] == "hf_chinese_r1_distill":
+                    u_first = next((m["content"] for m in msgs if m.get("role") == "user"), "")
+                    if u_first and cot_prompt_dedup.add_if_new(_normalize_problem_for_dedup(u_first)) is None:
+                        r1_cross_dedup += 1
+                        continue
+                if not _validate_sft_think_and_hygiene(r):
+                    continue
+                r.pop("is_code", None)
                 key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
                 if sft_dedup.add_if_new(key) is None:
                     continue
@@ -594,39 +869,78 @@ def build_posttrain_datasets(
                     sft_val_raw.append(r)
                 else:
                     sft_train_raw.append(r)
-        except Exception as exc:
-            component_stats["open_sft_error"] = str(exc)
+            if r1_cross_dedup:
+                component_stats["open_sft_r1_cross_dedup_dropped"] = r1_cross_dedup
 
-        try:
+        if offline_open_dpo is not None or include_open_hf:
+            print(f"[prepare_posttrain] collecting open DPO...", file=sys.stderr, flush=True)
+            eff_dpo_targets = open_dpo_targets if open_dpo_targets is not None else (
+                DEFAULT_POSTTRAIN_OPEN_DPO_TARGETS if offline_open_dpo is None else None
+            )
             open_dpo_rows, open_dpo_st = collect_open_dpo(
                 cache_p,
-                target_counts=open_dpo_targets,
+                target_counts=eff_dpo_targets,
                 seed=seed,
                 offline_sources=offline_open_dpo,
+                tokenizer=tok,
+                max_tokens=dpo_max_seq_len,
             )
             component_stats["open_dpo"] = open_dpo_st
+            print(
+                f"[prepare_posttrain] open DPO done: {len(open_dpo_rows)} rows ({time.perf_counter() - t0:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
+            if offline_open_dpo is None and include_open_hf:
+                dpo_errs = {k: v["error"] for k, v in (open_dpo_st.get("per_source") or {}).items() if "error" in v}
+                if dpo_errs:
+                    raise RuntimeError(f"Open DPO collection errors: {dpo_errs}")
+                if eff_dpo_targets and sum(eff_dpo_targets.values()) >= 5000:
+                    min_exp = int(sum(eff_dpo_targets.values()) * 0.70)
+                    if len(open_dpo_rows) < min_exp:
+                        raise RuntimeError(
+                            f"Open DPO collected {len(open_dpo_rows)} rows < minimum threshold {min_exp}"
+                        )
             for r in open_dpo_rows:
-                key = json.dumps({"p": r["prompt"], "c": r["chosen"], "r": r["rejected"]}, ensure_ascii=False, sort_keys=True)
+                r["source"] = sanitize_source_tag(str(r.get("source") or "unknown"))
+                if not _is_clean_dpo_with_prompt_text(r):
+                    continue
+                key = _dpo_exact_key(r["prompt"], r["chosen"], r["rejected"])
                 if dpo_dedup.add_if_new(key) is None:
                     continue
                 if _is_val_by_hash(key, ratio=0.02):
                     dpo_val_raw.append(r)
                 else:
                     dpo_train_raw.append(r)
-        except Exception as exc:
-            component_stats["open_dpo_error"] = str(exc)
 
-        try:
+        if offline_open_rlvr is not None or include_open_hf:
+            print(f"[prepare_posttrain] collecting open RLVR...", file=sys.stderr, flush=True)
+            eff_rlvr_targets = open_rlvr_targets if open_rlvr_targets is not None else (
+                DEFAULT_POSTTRAIN_OPEN_RLVR_TARGETS if offline_open_rlvr is None else None
+            )
             open_rlvr_rows, open_rlvr_st = collect_grpo_rlvr(
                 cache_p,
-                target_counts=open_rlvr_targets,
+                target_counts=eff_rlvr_targets,
                 seed=seed,
                 offline_sources=offline_open_rlvr,
             )
             component_stats["open_rlvr"] = open_rlvr_st
+            print(
+                f"[prepare_posttrain] open RLVR done: {len(open_rlvr_rows)} rows ({time.perf_counter() - t0:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
+            if offline_open_rlvr is None and include_open_hf:
+                rl_errs = {k: v["error"] for k, v in (open_rlvr_st.get("per_source") or {}).items() if "error" in v}
+                if rl_errs:
+                    raise RuntimeError(f"Open RLVR collection errors: {rl_errs}")
+                if eff_rlvr_targets and sum(eff_rlvr_targets.values()) >= 2000:
+                    min_exp = int(sum(eff_rlvr_targets.values()) * 0.70)
+                    if len(open_rlvr_rows) < min_exp:
+                        raise RuntimeError(
+                            f"Open RLVR collected {len(open_rlvr_rows)} rows < minimum threshold {min_exp}"
+                        )
             grpo_all_raw.extend(open_rlvr_rows)
-        except Exception as exc:
-            component_stats["open_rlvr_error"] = str(exc)
 
     # ------------------------------------------------------------------
     # 4. Programmatic 5-Scenario Tool-Calling, Multi-Turn, Long-Context, DPO & Tool RLVR
@@ -635,6 +949,8 @@ def build_posttrain_datasets(
         synth_sft, synth_sft_st = generate_tool_and_multiturn_sft(seed=seed, scale=synth_scale)
         component_stats["synth_tool_multiturn_sft"] = synth_sft_st
         for r in synth_sft:
+            if not _validate_sft_think_and_hygiene(r, allow_tool_call=True):
+                continue
             key = json.dumps(r["messages"], ensure_ascii=False, sort_keys=True)
             if sft_dedup.add_if_new(key) is None:
                 continue
@@ -661,6 +977,8 @@ def build_posttrain_datasets(
                 )
                 component_stats["stitched_multiturn_sft"] = {"kept": len(stitched)}
                 for r in stitched:
+                    if not _validate_sft_think_and_hygiene(r, allow_tool_call=True):
+                        continue
                     key = json.dumps(r["messages"], ensure_ascii=False, sort_keys=True)
                     if sft_dedup.add_if_new(key) is None:
                         continue
@@ -669,10 +987,13 @@ def build_posttrain_datasets(
                     else:
                         sft_train_raw.append(r)
 
-        synth_dpo, synth_dpo_st = generate_fullchain_dpo(seed=seed, scale=synth_scale)
+        synth_dpo, synth_dpo_st = generate_fullchain_dpo(seed=seed, scale=eff_dpo_synth_scale)
         component_stats["synth_fullchain_dpo"] = synth_dpo_st
         for r in synth_dpo:
-            key = json.dumps({"p": r["prompt"], "c": r["chosen"], "r": r["rejected"]}, ensure_ascii=False, sort_keys=True)
+            r["source"] = sanitize_source_tag(str(r.get("source") or "unknown"))
+            if not _is_clean_dpo_with_prompt_text(r):
+                continue
+            key = _dpo_exact_key(r["prompt"], r["chosen"], r["rejected"])
             if dpo_dedup.add_if_new(key) is None:
                 continue
             if _is_val_by_hash(key, ratio=0.02):
@@ -685,18 +1006,53 @@ def build_posttrain_datasets(
         component_stats["synth_tool_rlvr"] = tool_rlvr_st
         grpo_all_raw.extend(tool_rlvr_rows)
 
+    # Filter, dedup, length-check (`<= grpo_max_prompt_len`), and hygiene-check GRPO / RLVR
+    grpo_dedup = Deduplicator()
+    grpo_clean: List[Dict[str, Any]] = []
+    grpo_dropped_len = 0
+    grpo_dropped_hyg = 0
+    grpo_dropped_dup = 0
+    for r in grpo_all_raw:
+        r["source"] = sanitize_source_tag(str(r.get("source") or "unknown"))
+        diff = str(r.get("difficulty") or "medium").strip().lower()
+        r["difficulty"] = diff if diff in ("easy", "medium", "hard") else "medium"
+        ok_hyg, _ = is_clean_posttrain_record(stage="rl", record=r)
+        if not ok_hyg:
+            grpo_dropped_hyg += 1
+            continue
+        p_norm = "\x00".join(
+            _normalize_problem_for_dedup(str(m.get("content", "")))
+            for m in (r.get("prompt") or [])
+            if m.get("role") != "system"
+        )
+        if grpo_dedup.add_if_new(p_norm) is None:
+            grpo_dropped_dup += 1
+            continue
+        prompt_ids = tok.encode(format_grpo_prompt(r["prompt"]), add_bos=False)
+        if len(prompt_ids) < 2 or len(prompt_ids) > grpo_max_prompt_len:
+            grpo_dropped_len += 1
+            continue
+        grpo_clean.append(r)
+    component_stats["grpo_filtering"] = {
+        "kept": len(grpo_clean),
+        "dropped_hygiene": grpo_dropped_hyg,
+        "dropped_dup": grpo_dropped_dup,
+        "dropped_prompt_len": grpo_dropped_len,
+    }
+
     rng.shuffle(sft_train_raw)
     rng.shuffle(sft_val_raw)
     rng.shuffle(dpo_train_raw)
     rng.shuffle(dpo_val_raw)
-    rng.shuffle(grpo_all_raw)
+    rng.shuffle(grpo_clean)
 
-    # Split GRPO into train / val (95% / 5%)
+    # Split GRPO into train / val (~95.5% / ~4.5% -> ~32,500 train / ~1,500 val)
     grpo_train_raw: List[Dict[str, Any]] = []
     grpo_val_raw: List[Dict[str, Any]] = []
-    for idx, r in enumerate(grpo_all_raw):
+    val_cap = max(50, int(len(grpo_clean) * 0.048))
+    for r in grpo_clean:
         key = json.dumps(r["prompt"], ensure_ascii=False, sort_keys=True)
-        if _is_val_by_hash(key, ratio=0.05) and len(grpo_val_raw) < max(50, len(grpo_all_raw) // 15):
+        if _is_val_by_hash(key, ratio=0.046) and len(grpo_val_raw) < val_cap:
             grpo_val_raw.append(r)
         else:
             grpo_train_raw.append(r)
@@ -704,7 +1060,38 @@ def build_posttrain_datasets(
         grpo_val_raw.append(grpo_train_raw.pop())
 
     # ------------------------------------------------------------------
-    # 5. Final Zero-Canned-<think> & CoT Provenance Audit + 49,152 Tokenization
+    # 5. Cross-Stage Train/Val Prompt Decontamination
+    # ------------------------------------------------------------------
+    sft_train_digests = {_prompt_user_digest(r["messages"]) for r in sft_train_raw}
+    grpo_train_digests = {_prompt_user_digest(r["prompt"]) for r in grpo_train_raw}
+    dpo_train_digests = {_prompt_user_digest(r["prompt"]) for r in dpo_train_raw}
+
+    grpo_val_decontam = [
+        r for r in grpo_val_raw
+        if _prompt_user_digest(r["prompt"]) not in grpo_train_digests
+        and _prompt_user_digest(r["prompt"]) not in sft_train_digests
+    ]
+    grpo_val_dropped_decontam = len(grpo_val_raw) - len(grpo_val_decontam)
+    if not grpo_val_decontam and len(grpo_train_raw) > 1:
+        grpo_val_decontam.append(grpo_train_raw.pop())
+    grpo_val_raw = grpo_val_decontam
+
+    dpo_val_decontam = [
+        r for r in dpo_val_raw
+        if _prompt_user_digest(r["prompt"]) not in dpo_train_digests
+        and _prompt_user_digest(r["prompt"]) not in sft_train_digests
+    ]
+    dpo_val_dropped_decontam = len(dpo_val_raw) - len(dpo_val_decontam)
+    if not dpo_val_decontam and len(dpo_train_raw) > 1:
+        dpo_val_decontam.append(dpo_train_raw.pop())
+    dpo_val_raw = dpo_val_decontam
+    component_stats["decontamination"] = {
+        "grpo_val_dropped": grpo_val_dropped_decontam,
+        "dpo_val_dropped": dpo_val_dropped_decontam,
+    }
+
+    # ------------------------------------------------------------------
+    # 6. Final Zero-Canned-<think>, Hygiene & 49,152 Tokenization
     # ------------------------------------------------------------------
     def _tok_sft(
         raw_list: Sequence[Dict[str, Any]],
@@ -717,6 +1104,9 @@ def build_posttrain_datasets(
             for m in msgs:
                 if m.get("role") == "assistant" and _has_banned_canned_think(m.get("content", "")):
                     raise RuntimeError(f"Banned canned <think> leaked into source={r.get('source')}")
+            if not is_clean_posttrain_record(stage="sft", record=r)[0]:
+                dropped += 1
+                continue
             sample = tokenize_sft_messages(msgs, tokenizer=tok, max_seq_len=sft_max_seq_len)
             if sample is None:
                 dropped += 1
@@ -733,6 +1123,20 @@ def build_posttrain_datasets(
         tok_list: List[Dict[str, List[int]]] = []
         dropped = 0
         for r in raw_list:
+            if not _is_clean_dpo_with_prompt_text(r):
+                dropped += 1
+                continue
+            # Check un-truncated length <= dpo_max_seq_len
+            c_enc = _encode_final_assistant_only(r["prompt"], r["chosen"], tok, dpo_max_seq_len + 1)
+            r_enc = _encode_final_assistant_only(r["prompt"], r["rejected"], tok, dpo_max_seq_len + 1)
+            if (
+                c_enc is None
+                or r_enc is None
+                or len(c_enc[0]) > dpo_max_seq_len
+                or len(r_enc[0]) > dpo_max_seq_len
+            ):
+                dropped += 1
+                continue
             sample = tokenize_dpo_pair(
                 r["prompt"],
                 chosen=r["chosen"],
@@ -777,6 +1181,11 @@ def build_posttrain_datasets(
         "local_cot_4k_real",
         "hf_chinese_r1_distill",
         "hf_openthoughts_114k",
+        "hf_openthoughts2",
+        "hf_bespoke_stratos",
+        "hf_s1k",
+        "hf_opencodereasoning_cot",
+        "hf_deepmath_cot",
         "chinese_r1_distill",
         "openthoughts",
     }
@@ -801,10 +1210,18 @@ def build_posttrain_datasets(
         if len(tok_r["input_ids"]) >= 4096:
             long_4k_plus += 1
 
-    grpo_domains: Dict[str, int] = {}
+    grpo_domains_train: Dict[str, int] = {}
+    grpo_difficulties_train: Dict[str, int] = {"easy": 0, "medium": 0, "hard": 0}
     for r in grpo_train_raw:
         dom = str(r.get("domain", "unknown"))
-        grpo_domains[dom] = grpo_domains.get(dom, 0) + 1
+        grpo_domains_train[dom] = grpo_domains_train.get(dom, 0) + 1
+        df = str(r.get("difficulty", "medium"))
+        grpo_difficulties_train[df] = grpo_difficulties_train.get(df, 0) + 1
+
+    grpo_difficulties_val: Dict[str, int] = {"easy": 0, "medium": 0, "hard": 0}
+    for r in grpo_val_raw:
+        df = str(r.get("difficulty", "medium"))
+        grpo_difficulties_val[df] = grpo_difficulties_val.get(df, 0) + 1
 
     avg_sft_len = sum(len(r["input_ids"]) for r in sft_train_tok) / max(1, len(sft_train_tok))
     real_cot_share = round(real_model_think_sft / max(1, total_think_sft), 4)
@@ -813,11 +1230,13 @@ def build_posttrain_datasets(
         "vocab_size": vocab_size,
         "sft_max_seq_len": sft_max_seq_len,
         "dpo_max_seq_len": dpo_max_seq_len,
+        "grpo_max_prompt_len": grpo_max_prompt_len,
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "elapsed_sec": round(time.perf_counter() - t0, 1),
         "causal_shift_verified": "100% shifted (bad_align=0)",
         "bad_align": 0,
         "canned_think_verified_zero": True,
+        "hygiene_verified_zero": True,
         "sft_train_total": len(sft_train_tok),
         "sft_val_total": len(sft_val_tok),
         "sft_avg_tokens": round(avg_sft_len, 1),
@@ -831,7 +1250,9 @@ def build_posttrain_datasets(
         "sft_sources_val": _src_breakdown(sft_val_raw_kept),
         "grpo_train_total": len(grpo_train_raw),
         "grpo_val_total": len(grpo_val_raw),
-        "grpo_domains_train": grpo_domains,
+        "grpo_domains_train": grpo_domains_train,
+        "grpo_difficulties_train": grpo_difficulties_train,
+        "grpo_difficulties_val": grpo_difficulties_val,
         "dpo_train_total": len(dpo_train_tok),
         "dpo_val_total": len(dpo_val_tok),
         "dpo_dropped_tokenize": {"train": dpo_tr_drop, "val": dpo_va_drop},
@@ -841,6 +1262,8 @@ def build_posttrain_datasets(
     }
     _write_json_atomic(out_dir / "manifest.json", manifest)
     _ensure_no_readme(out_dir)
+    if open_cache_dir is not None and open_cache_dir.is_dir():
+        _ensure_no_readme_in_dir(open_cache_dir)
     return manifest
 
 
@@ -850,6 +1273,7 @@ def main() -> None:
     )
     parser.add_argument("--tokenizer-dir", default="data/tokenizer")
     parser.add_argument("--legacy-tokenizer-dir", default="data/tokenizer_legacy_32k")
+    parser.add_argument("--fallback-raw-dir", default=None)
     parser.add_argument("--hf-repo", default=DEFAULT_HF_DATASET_REPO)
     parser.add_argument("--processed-dir", default="data/processed")
     parser.add_argument("--cot-dir", default="data/expansion/cot")
@@ -860,12 +1284,15 @@ def main() -> None:
     parser.add_argument("--out-dir", default="data/posttrain")
     parser.add_argument("--sft-max-seq-len", type=int, default=16384)
     parser.add_argument("--dpo-max-seq-len", type=int, default=4096)
+    parser.add_argument("--grpo-max-prompt-len", type=int, default=2048)
     parser.add_argument("--synth-scale", type=float, default=1.0)
+    parser.add_argument("--dpo-synth-scale", type=float, default=1.22)
     parser.add_argument("--stitched-multiturn-count", type=int, default=4500)
-    parser.add_argument("--tool-rlvr-count", type=int, default=1200)
-    parser.add_argument("--local-cot-cap", type=int, default=45000)
-    parser.add_argument("--local-general-sft-cap", type=int, default=35000)
-    parser.add_argument("--local-tools-cap", type=int, default=6000)
+    parser.add_argument("--tool-rlvr-count", type=int, default=6800)
+    parser.add_argument("--local-cot-cap", type=int, default=38000)
+    parser.add_argument("--local-general-sft-cap", type=int, default=15000)
+    parser.add_argument("--local-tools-cap", type=int, default=3000)
+    parser.add_argument("--local-general-dpo-cap", type=int, default=2500)
     parser.add_argument("--skip-open-hf", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -873,6 +1300,7 @@ def main() -> None:
     manifest = build_posttrain_datasets(
         tokenizer_dir=Path(args.tokenizer_dir),
         legacy_tokenizer_dir=Path(args.legacy_tokenizer_dir) if args.legacy_tokenizer_dir else None,
+        fallback_raw_dir=Path(args.fallback_raw_dir) if args.fallback_raw_dir else None,
         processed_dir=Path(args.processed_dir) if args.processed_dir else None,
         cot_dir=Path(args.cot_dir) if args.cot_dir else None,
         tools_dir=Path(args.tools_dir) if args.tools_dir else None,
@@ -882,12 +1310,15 @@ def main() -> None:
         out_dir=Path(args.out_dir),
         sft_max_seq_len=args.sft_max_seq_len,
         dpo_max_seq_len=args.dpo_max_seq_len,
+        grpo_max_prompt_len=args.grpo_max_prompt_len,
         synth_scale=args.synth_scale,
+        dpo_synth_scale=args.dpo_synth_scale,
         stitched_multiturn_count=args.stitched_multiturn_count,
         tool_rlvr_count=args.tool_rlvr_count,
         local_cot_cap=args.local_cot_cap,
         local_general_sft_cap=args.local_general_sft_cap,
         local_tools_cap=args.local_tools_cap,
+        local_general_dpo_cap=args.local_general_dpo_cap,
         include_open_hf=(not args.skip_open_hf),
         seed=args.seed,
         hf_repo=args.hf_repo,

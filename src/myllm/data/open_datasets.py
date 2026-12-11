@@ -19,6 +19,7 @@ Provides:
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from myllm.data.cleaners import (
@@ -38,6 +40,8 @@ from myllm.data.cleaners import (
     contains_refusal_cliche,
     detect_language,
 )
+from myllm.data.corpus_hygiene import is_clean_posttrain_record
+from myllm.data.grpo_dataset import _extract_python_code, verify_rlvr_completion
 from myllm.serve.tools import parse_tool_calls
 
 DEFAULT_SFT_TARGETS: Dict[str, int] = {
@@ -407,7 +411,43 @@ def _ensure_no_readme_in_dir(root_dir: Path) -> None:
                 raise RuntimeError(f"Forbidden README file inside cache_dir: {p}")
 
 
+def _list_hf_repo_files(
+    repo_id: str,
+    *,
+    prefix: str = "",
+    suffixes: Tuple[str, ...] = (".parquet",),
+    max_attempts: int = 5,
+) -> List[str]:
+    """Discover data shard paths in a HF dataset repo via `HfApi().list_repo_tree` with backoff."""
+    from huggingface_hub import HfApi
+
+    api = HfApi()
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_attempts):
+        try:
+            tree = api.list_repo_tree(repo_id=repo_id, repo_type="dataset", recursive=True)
+            paths: List[str] = []
+            for item in tree:
+                p = str(getattr(item, "path", "") or "")
+                if not p or p.lower().startswith("readme") or "/readme" in p.lower():
+                    continue
+                if prefix and not p.startswith(prefix):
+                    continue
+                if suffixes and not p.endswith(suffixes):
+                    continue
+                if hasattr(item, "size") and getattr(item, "size") is not None:
+                    paths.append(p)
+            return sorted(paths)
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(min(2.0 ** attempt, 10.0))
+    raise RuntimeError(f"Failed to list HF repo tree for {repo_id}: {last_exc}")
+
+
 def _download_hf_file(repo_id: str, filename: str, cache_dir: Path) -> Path:
+    if Path(filename).name.lower().startswith("readme"):
+        raise ValueError(f"Refusing to download README file: {filename}")
     from huggingface_hub import hf_hub_url, try_to_load_from_cache
     from myllm.data.download import download_file
 
@@ -449,6 +489,27 @@ def _iter_jsonl_file(path: Path) -> Iterable[Dict[str, Any]]:
                 continue
             if isinstance(obj, dict):
                 yield obj
+
+
+def _iter_json_or_jsonl_file(path: Path) -> Iterable[Dict[str, Any]]:
+    with path.open("r", encoding="utf-8") as f:
+        first_non_ws = ""
+        while True:
+            ch = f.read(1)
+            if not ch:
+                break
+            if not ch.isspace():
+                first_non_ws = ch
+                break
+        f.seek(0)
+        if first_non_ws == "[":
+            data = json.load(f)
+            if isinstance(data, list):
+                for obj in data:
+                    if isinstance(obj, dict):
+                        yield obj
+            return
+    yield from _iter_jsonl_file(path)
 
 
 def _iter_parquet_file(path: Path, batch_size: int = 2048) -> Iterable[Dict[str, Any]]:
@@ -552,6 +613,152 @@ def _extract_longalign_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, 
     if "conversations" in row and isinstance(row["conversations"], list):
         return _normalize_conv_list(row["conversations"], drop_system=True)
     return None
+
+
+def _extract_s1k_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
+    q = clean_text(str(row.get("question", "") or ""))
+    if not q:
+        return None
+    ds_grade = str(row.get("deepseek_grade") or "").strip().lower()
+    gm_grade = str(row.get("gemini_grade") or "").strip().lower()
+
+    think_txt = ""
+    attempt_txt = ""
+    if ds_grade in ("", "yes") and row.get("deepseek_thinking_trajectory") and row.get("deepseek_attempt"):
+        think_txt = clean_text(str(row.get("deepseek_thinking_trajectory") or ""))
+        attempt_txt = clean_text(str(row.get("deepseek_attempt") or ""))
+    elif gm_grade in ("", "yes") and row.get("gemini_thinking_trajectory") and row.get("gemini_attempt"):
+        think_txt = clean_text(str(row.get("gemini_thinking_trajectory") or ""))
+        attempt_txt = clean_text(str(row.get("gemini_attempt") or ""))
+    if not think_txt or not attempt_txt:
+        return None
+    think_txt = think_txt.replace("<think>", "").replace("</think>", "").strip()
+    attempt_txt = attempt_txt.replace("<think>", "").replace("</think>", "").strip()
+    if not think_txt or not attempt_txt:
+        return None
+    return [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{think_txt}\n</think>\n{attempt_txt}"}]
+
+
+def _extract_opencodereasoning_messages(row: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
+    lic = str(row.get("license") or "").strip().lower()
+    if "nc" in lic or "non-commercial" in lic:
+        return None
+    inp = clean_text(str(row.get("input") or ""))
+    out = clean_text(str(row.get("output") or ""))
+    if not inp or not out:
+        return None
+    out = normalize_openthoughts_text(out)
+    if "</think>" in out and "<think>" not in out:
+        out = "<think>\n" + out.lstrip()
+    if "<think>" not in out or "</think>" not in out:
+        return None
+    return [{"role": "user", "content": inp}, {"role": "assistant", "content": out}]
+
+
+def _extract_deepmath_cot_messages(row: Dict[str, Any], *, max_think_chars: int = 18000) -> Optional[List[Dict[str, str]]]:
+    q = clean_text(str(row.get("question") or ""))
+    if not q:
+        return None
+    for col in ("r1_solution_1", "r1_solution_2", "r1_solution_3"):
+        raw = str(row.get(col) or "").strip()
+        if not raw:
+            continue
+        sol = clean_text(raw)
+        if "</think>" in sol and "<think>" not in sol:
+            sol = "<think>\n" + sol.lstrip()
+        sol = re.sub(r"</think>\s*", "</think>\n", sol)
+        if "<think>" not in sol or "</think>" not in sol:
+            continue
+        end_idx = sol.find("</think>")
+        start_idx = sol.find("<think>")
+        if start_idx != 0 or end_idx <= start_idx:
+            continue
+        think_body = sol[len("<think>") : end_idx].strip()
+        if len(think_body) > max_think_chars:
+            continue
+        ok_t, _ = validate_think_block(sol, allow_tool_call=False, is_code=False)
+        if not ok_t:
+            continue
+        return [{"role": "user", "content": q}, {"role": "assistant", "content": sol}]
+    return None
+
+
+def _extract_dpo_en_zh_pair(row: Dict[str, Any]) -> Optional[Tuple[List[Dict[str, str]], str, str]]:
+    convs = _normalize_conv_list(row.get("conversations"), drop_system=False)
+    if not convs:
+        return None
+    while convs and convs[-1]["role"] == "assistant":
+        convs.pop()
+    if not convs or not any(m["role"] == "user" for m in convs):
+        return None
+
+    def _val(obj: Any) -> str:
+        if isinstance(obj, dict):
+            return clean_text(str(obj.get("value") or obj.get("content") or ""))
+        return clean_text(str(obj or ""))
+
+    chosen = _val(row.get("chosen"))
+    rejected = _val(row.get("rejected"))
+    if not chosen or not rejected:
+        return None
+    return convs, chosen, rejected
+
+
+def _extract_intel_orca_dpo_pair(row: Dict[str, Any]) -> Optional[Tuple[List[Dict[str, str]], str, str]]:
+    prompt_txt = clean_text(str(row.get("input") or row.get("question") or row.get("prompt") or ""))
+    chosen = clean_text(str(row.get("chosen") or ""))
+    rejected = clean_text(str(row.get("rejected") or ""))
+    if not prompt_txt or not chosen or not rejected:
+        return None
+    c_score = row.get("chosen_score")
+    r_score = row.get("rejected_score")
+    if isinstance(c_score, (int, float)) and isinstance(r_score, (int, float)) and c_score <= r_score:
+        return None
+    sys_txt = clean_text(str(row.get("system") or ""))
+    ctx: List[Dict[str, str]] = []
+    if sys_txt and not _contains_brand_or_bad_unicode(sys_txt):
+        ctx.append({"role": "system", "content": sys_txt})
+    ctx.append({"role": "user", "content": prompt_txt})
+    return ctx, chosen, rejected
+
+
+def _format_code_block_if_needed(code_text: str) -> str:
+    s = str(code_text or "").replace("\r\n", "\n").strip()
+    if not s:
+        return ""
+    if "```" in s:
+        return s
+    return f"```python\n{s}\n```"
+
+
+def _extract_acecode_dpo_pair(row: Dict[str, Any]) -> Optional[Tuple[List[Dict[str, str]], str, str]]:
+    q = clean_text(str(row.get("question") or ""))
+    infs = row.get("inferences")
+    if not q or not isinstance(infs, list) or len(infs) < 2:
+        return None
+    passing: List[str] = []
+    failing: List[str] = []
+    for inf in infs:
+        if not isinstance(inf, dict):
+            continue
+        comp = str(inf.get("completion") or "").strip()
+        if not comp:
+            continue
+        try:
+            pr = float(inf.get("pass_rate", -1.0))
+        except (TypeError, ValueError):
+            continue
+        if pr >= 0.9999:
+            passing.append(comp)
+        elif 0.0 <= pr <= 0.25:
+            failing.append(comp)
+    if not passing or not failing:
+        return None
+    chosen = _format_code_block_if_needed(passing[0])
+    rejected = _format_code_block_if_needed(failing[0])
+    if not chosen or not rejected or chosen == rejected:
+        return None
+    return [{"role": "user", "content": q}], chosen, rejected
 
 
 def _extract_pref_pair(row: Dict[str, Any]) -> Optional[Tuple[List[Dict[str, str]], str, str]]:
@@ -693,25 +900,74 @@ def _open_sft_source_iter(
             if max_scan is not None and count >= max_scan:
                 return
     elif source_key == "openthoughts":
-        for shard_idx in range(6):
-            path = _download_hf_file(
-                "open-thoughts/OpenThoughts-114k",
-                f"data/train-{shard_idx:05d}-of-00006.parquet",
-                cache_dir,
-            )
+        shards = [
+            p for p in _list_hf_repo_files("open-thoughts/OpenThoughts-114k", prefix="data/", suffixes=(".parquet",))
+            if "/train-" in p or p.startswith("data/train")
+        ]
+        for shard in shards:
+            path = _download_hf_file("open-thoughts/OpenThoughts-114k", shard, cache_dir)
+            for row in _iter_parquet_file(path):
+                yield row
+                count += 1
+                if max_scan is not None and count >= max_scan:
+                    return
+    elif source_key == "openthoughts2":
+        shards = [
+            p for p in _list_hf_repo_files("open-thoughts/OpenThoughts2-1M", prefix="data/", suffixes=(".parquet",))
+            if "train-" in p
+        ]
+        for shard in shards:
+            path = _download_hf_file("open-thoughts/OpenThoughts2-1M", shard, cache_dir)
+            for row in _iter_parquet_file(path):
+                yield row
+                count += 1
+                if max_scan is not None and count >= max_scan:
+                    return
+    elif source_key == "bespoke_stratos":
+        shards = _list_hf_repo_files("bespokelabs/Bespoke-Stratos-17k", suffixes=(".parquet",))
+        for shard in shards:
+            path = _download_hf_file("bespokelabs/Bespoke-Stratos-17k", shard, cache_dir)
+            for row in _iter_parquet_file(path):
+                yield row
+                count += 1
+                if max_scan is not None and count >= max_scan:
+                    return
+    elif source_key == "s1k":
+        shards = _list_hf_repo_files("simplescaling/s1K-1.1", suffixes=(".parquet",))
+        for shard in shards:
+            path = _download_hf_file("simplescaling/s1K-1.1", shard, cache_dir)
+            for row in _iter_parquet_file(path):
+                yield row
+                count += 1
+                if max_scan is not None and count >= max_scan:
+                    return
+    elif source_key == "opencodereasoning_cot":
+        shards = [
+            p for p in _list_hf_repo_files("nvidia/OpenCodeReasoning", prefix="split_0/", suffixes=(".parquet",))
+        ]
+        for shard in shards:
+            path = _download_hf_file("nvidia/OpenCodeReasoning", shard, cache_dir)
+            for row in _iter_parquet_file(path):
+                yield row
+                count += 1
+                if max_scan is not None and count >= max_scan:
+                    return
+    elif source_key == "deepmath_cot":
+        shards = _list_hf_repo_files("zwhe99/DeepMath-103K", prefix="data/", suffixes=(".parquet",))
+        for shard in shards:
+            path = _download_hf_file("zwhe99/DeepMath-103K", shard, cache_dir)
             for row in _iter_parquet_file(path):
                 yield row
                 count += 1
                 if max_scan is not None and count >= max_scan:
                     return
     elif source_key == "smoltalk":
-        # Fetch shards selectively until max_scan or target quotas fill
-        for shard_idx in range(9):
-            path = _download_hf_file(
-                "HuggingFaceTB/smoltalk",
-                f"data/all/train-{shard_idx:05d}-of-00009.parquet",
-                cache_dir,
-            )
+        shards = [
+            p for p in _list_hf_repo_files("HuggingFaceTB/smoltalk", prefix="data/all/", suffixes=(".parquet",))
+            if "/train-" in p
+        ]
+        for shard in shards:
+            path = _download_hf_file("HuggingFaceTB/smoltalk", shard, cache_dir)
             for row in _iter_parquet_file(path):
                 yield row
                 count += 1
@@ -771,12 +1027,8 @@ def _open_dpo_source_iter(
         return offline_sources.get(source_key, ())
 
     if source_key == "infinity_preference":
-        path = _download_hf_file(
-            "BAAI/Infinity-Preference",
-            "train-00000-of-00001.parquet",
-            cache_dir,
-        )
-        return _iter_parquet_file(path)
+        shards = _list_hf_repo_files("BAAI/Infinity-Preference", suffixes=(".parquet",))
+        return (row for s in shards for row in _iter_parquet_file(_download_hf_file("BAAI/Infinity-Preference", s, cache_dir)))
     if source_key == "ultrafeedback":
         path = _download_hf_file(
             "HuggingFaceH4/ultrafeedback_binarized",
@@ -784,6 +1036,37 @@ def _open_dpo_source_iter(
             cache_dir,
         )
         return _iter_parquet_file(path)
+    if source_key == "ultrafeedback_clean":
+        shards = _list_hf_repo_files("argilla/ultrafeedback-binarized-preferences-cleaned", suffixes=(".parquet",))
+        return (row for s in shards for row in _iter_parquet_file(_download_hf_file("argilla/ultrafeedback-binarized-preferences-cleaned", s, cache_dir)))
+    if source_key == "dpo_en_zh":
+        en_path = _download_hf_file("llamafactory/DPO-En-Zh-20k", "dpo_en.json", cache_dir)
+        zh_path = _download_hf_file("llamafactory/DPO-En-Zh-20k", "dpo_zh.json", cache_dir)
+        def _interleave_en_zh():
+            it_zh = iter(_iter_json_or_jsonl_file(zh_path))
+            it_en = iter(_iter_json_or_jsonl_file(en_path))
+            zh_done, en_done = False, False
+            while not (zh_done and en_done):
+                if not zh_done:
+                    try:
+                        yield next(it_zh)
+                    except StopIteration:
+                        zh_done = True
+                if not en_done:
+                    try:
+                        yield next(it_en)
+                    except StopIteration:
+                        en_done = True
+        return _interleave_en_zh()
+    if source_key == "capybara_dpo":
+        shards = _list_hf_repo_files("argilla/distilabel-capybara-dpo-7k-binarized", suffixes=(".parquet",))
+        return (row for s in shards for row in _iter_parquet_file(_download_hf_file("argilla/distilabel-capybara-dpo-7k-binarized", s, cache_dir)))
+    if source_key == "intel_orca_dpo":
+        shards = _list_hf_repo_files("argilla/distilabel-intel-orca-dpo-pairs", suffixes=(".parquet",))
+        return (row for s in shards for row in _iter_parquet_file(_download_hf_file("argilla/distilabel-intel-orca-dpo-pairs", s, cache_dir)))
+    if source_key == "acecode_dpo":
+        shards = _list_hf_repo_files("TIGER-Lab/AceCode-89K", prefix="data/", suffixes=(".parquet",))
+        return (row for s in shards for row in _iter_parquet_file(_download_hf_file("TIGER-Lab/AceCode-89K", s, cache_dir)))
     if source_key == "truthy_dpo":
         path = _download_hf_file(
             "jondurbin/truthy-dpo-v0.1",
@@ -792,12 +1075,8 @@ def _open_dpo_source_iter(
         )
         return _iter_parquet_file(path)
     if source_key == "math_step_dpo":
-        path = _download_hf_file(
-            "xinlai/Math-Step-DPO-10K",
-            "data/train-00000-of-00001.parquet",
-            cache_dir,
-        )
-        return _iter_parquet_file(path)
+        shards = _list_hf_repo_files("xinlai/Math-Step-DPO-10K", suffixes=(".parquet",))
+        return (row for s in shards for row in _iter_parquet_file(_download_hf_file("xinlai/Math-Step-DPO-10K", s, cache_dir)))
     return ()
 
 
@@ -818,11 +1097,14 @@ def collect_open_sft(
     target_counts: Optional[Dict[str, int]] = None,
     seed: int = 42,
     offline_sources: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    cot_max_think_chars: int = 18000,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Collect and denoise open HF SFT datasets into `cache_dir` (or from `offline_sources`),
-    prioritizing multi-turn (`2-5`, `6-12`, `13+` turns) and long-context/long-CoT rows
-    up to 16K tokens, with exact + SimHash(max_hamming=3) deduplication.
+    prioritizing multi-turn (`2-5`, `6-12`, `13+` turns), concise/medium CoT traces
+    (`<= 18,000` chars for `1.3B` Stage 3 rollout compatibility), and long-context rows
+    up to 16K tokens, with exact + SimHash(max_hamming=3) deduplication and
+    `is_clean_posttrain_record(stage="sft")` enforcement.
     """
     cache_path = Path(cache_dir)
     if offline_sources is None:
@@ -847,12 +1129,22 @@ def collect_open_sft(
     max_total_chars = 52000
 
     all_rows: List[Dict[str, Any]] = []
-    per_source_stats: Dict[str, Dict[str, int]] = {}
+    per_source_stats: Dict[str, Dict[str, Any]] = {}
+
+    cot_sources = {
+        "chinese_r1_distill",
+        "openthoughts",
+        "openthoughts2",
+        "bespoke_stratos",
+        "s1k",
+        "opencodereasoning_cot",
+        "deepmath_cot",
+    }
 
     for src_key, target in active_targets.items():
         if target <= 0:
             continue
-        st = {
+        st: Dict[str, Any] = {
             "seen": 0,
             "kept": 0,
             "dropped_invalid": 0,
@@ -860,22 +1152,47 @@ def collect_open_sft(
             "dropped_near_dup": 0,
         }
 
-        is_code_src = src_key == "code_sft"
+        is_code_src = src_key in ("code_sft", "opencodereasoning_cot")
         if src_key == "chinese_r1_distill":
             extractor = _extract_chinese_r1_messages
             src_tag = "hf_chinese_r1_distill"
             base_cat = "cot"
-            max_scan = max(target * 6, 45000) if offline_sources is None else None
+            max_scan = max(target * 6, 60000) if offline_sources is None else None
         elif src_key == "openthoughts":
             extractor = _extract_openthoughts_messages
             src_tag = "hf_openthoughts_114k"
             base_cat = "cot"
-            max_scan = max(target * 6, 36000) if offline_sources is None else None
+            max_scan = max(target * 8, 45000) if offline_sources is None else None
+        elif src_key == "openthoughts2":
+            extractor = _extract_openthoughts_messages
+            src_tag = "hf_openthoughts2"
+            base_cat = "cot"
+            max_scan = max(target * 8, 40000) if offline_sources is None else None
+        elif src_key == "bespoke_stratos":
+            extractor = _extract_openthoughts_messages
+            src_tag = "hf_bespoke_stratos"
+            base_cat = "cot"
+            max_scan = max(target * 8, 20000) if offline_sources is None else None
+        elif src_key == "s1k":
+            extractor = _extract_s1k_messages
+            src_tag = "hf_s1k"
+            base_cat = "cot"
+            max_scan = None
+        elif src_key == "opencodereasoning_cot":
+            extractor = _extract_opencodereasoning_messages
+            src_tag = "hf_opencodereasoning_cot"
+            base_cat = "cot"
+            max_scan = max(target * 8, 80000) if offline_sources is None else None
+        elif src_key == "deepmath_cot":
+            extractor = lambda r: _extract_deepmath_cot_messages(r, max_think_chars=cot_max_think_chars)
+            src_tag = "hf_deepmath_cot"
+            base_cat = "cot"
+            max_scan = max(target * 6, 45000) if offline_sources is None else None
         elif src_key == "smoltalk":
             extractor = _extract_smoltalk_messages
             src_tag = "hf_smoltalk"
             base_cat = "chat"
-            max_scan = max(target * 12, 90000) if offline_sources is None else None
+            max_scan = max(target * 12, 120000) if offline_sources is None else None
         elif src_key == "code_sft":
             extractor = _extract_code_messages
             src_tag = "hf_code_sft"
@@ -885,11 +1202,13 @@ def collect_open_sft(
             extractor = _extract_longalign_messages
             src_tag = "hf_longalign_10k"
             base_cat = "chat"
-            max_scan = max(target * 4, 10000) if offline_sources is None else None
+            max_scan = max(target * 4, 12000) if offline_sources is None else None
         else:
             continue
 
-        # Priority buckets so deep multi-turn (6-12, 13+) & long-context/long-CoT (4K-16K) are never starved
+        # Priority buckets:
+        # - For chat/multiturn: 13+, 6-12, 2-5 turns, long, std
+        # - For CoT sources: b_std holds concise traces (think_body <= 3000 chars), b_long holds medium traces (3000 < think_body <= cot_max_think_chars)
         b_13plus: List[Dict[str, Any]] = []
         b_6_12: List[Dict[str, Any]] = []
         b_2_5: List[Dict[str, Any]] = []
@@ -913,10 +1232,36 @@ def collect_open_sft(
                     st["dropped_invalid"] += 1
                     continue
 
+                # CoT length cap & structure check
+                think_body_len = 0
+                if src_key in cot_sources:
+                    asst_last = msgs[-1]["content"] if msgs and msgs[-1]["role"] == "assistant" else ""
+                    if "<think>" in asst_last and "</think>" in asst_last:
+                        tb_end = asst_last.find("</think>")
+                        tb_start = asst_last.find("<think>") + len("<think>")
+                        think_body_len = len(asst_last[tb_start:tb_end].strip())
+                        if think_body_len > cot_max_think_chars:
+                            st["dropped_invalid"] += 1
+                            continue
+                    elif src_key in ("opencodereasoning_cot", "deepmath_cot", "s1k", "bespoke_stratos", "openthoughts2"):
+                        st["dropped_invalid"] += 1
+                        continue
+
                 has_code = is_code_src or any("```" in m["content"] for m in msgs)
                 if not is_clean_messages(
                     msgs, is_code=has_code, check_refusal=True, allow_tool_call=False
                 ):
+                    st["dropped_invalid"] += 1
+                    continue
+
+                n_user = _count_user_turns(msgs)
+                cat = "multiturn" if (n_user >= 2 and base_cat == "chat") else base_cat
+                rec = {"messages": msgs, "source": src_tag, "category": cat}
+                if is_code_src:
+                    rec["is_code"] = True
+
+                ok_hygiene, _ = is_clean_posttrain_record(stage="sft", record=rec)
+                if not ok_hygiene:
                     st["dropped_invalid"] += 1
                     continue
 
@@ -930,10 +1275,6 @@ def collect_open_sft(
                     st["dropped_near_dup"] += 1
                     continue
 
-                n_user = _count_user_turns(msgs)
-                cat = "multiturn" if (n_user >= 2 and base_cat == "chat") else base_cat
-                rec = {"messages": msgs, "source": src_tag, "category": cat}
-
                 if n_user >= 13:
                     seen_counts["13plus"] += 1
                     _reservoir_add(b_13plus, rec, target, seen_counts["13plus"], rng)
@@ -943,6 +1284,13 @@ def collect_open_sft(
                 elif n_user >= 2:
                     seen_counts["2_5"] += 1
                     _reservoir_add(b_2_5, rec, target, seen_counts["2_5"], rng)
+                elif src_key in cot_sources:
+                    if think_body_len > 3000:
+                        seen_counts["long"] += 1
+                        _reservoir_add(b_long, rec, target, seen_counts["long"], rng)
+                    else:
+                        seen_counts["std"] += 1
+                        _reservoir_add(b_std, rec, target, seen_counts["std"], rng)
                 elif total_chars >= 10000:
                     seen_counts["long"] += 1
                     _reservoir_add(b_long, rec, target, seen_counts["long"], rng)
@@ -952,8 +1300,8 @@ def collect_open_sft(
 
                 # Fast early exit once we have rich priority coverage + plenty of reserve
                 if offline_sources is None:
-                    if src_key in ("chinese_r1_distill", "openthoughts"):
-                        if len(b_long) >= int(target * 0.40) and len(b_std) >= target:
+                    if src_key in cot_sources and src_key != "s1k":
+                        if len(b_std) >= int(target * 0.65) and len(b_long) >= int(target * 0.60):
                             break
                     elif src_key == "smoltalk":
                         if (
@@ -974,7 +1322,8 @@ def collect_open_sft(
             st["error"] = str(exc)[:200]
 
         # Assemble up to `target` respecting priority:
-        # 1) Deep multi-turn (13+, 6-12), 2) 2-5 turn, 3) long-context/long-CoT (capped at 45% for CoT so short/mid CoT stays balanced), 4) standard
+        # 1) Deep multi-turn (13+, 6-12), 2) 2-5 turn,
+        # 3) For CoT: balanced concise (<=3K) & medium (3K-18K); for others: long + std
         picked: List[Dict[str, Any]] = []
         for pool in (b_13plus, b_6_12, b_2_5):
             if len(picked) >= target:
@@ -982,18 +1331,32 @@ def collect_open_sft(
             take = pool[: target - len(picked)]
             picked.extend(take)
 
-        if len(picked) < target and b_long:
-            long_cap = target if src_key == "longalign" else max(1, int(round(target * 0.45)))
-            take_long = b_long[: min(long_cap, target - len(picked))]
-            picked.extend(take_long)
+        if src_key in cot_sources:
+            rem = target - len(picked)
+            if rem > 0:
+                concise_target = max(1, int(round(rem * 0.50)))
+                take_std = b_std[: min(concise_target, len(b_std))]
+                picked.extend(take_std)
+                rem = target - len(picked)
+                if rem > 0 and b_long:
+                    take_long = b_long[: min(rem, len(b_long))]
+                    picked.extend(take_long)
+                rem = target - len(picked)
+                if rem > 0 and len(b_std) > len(take_std):
+                    picked.extend(b_std[len(take_std) : len(take_std) + rem])
+        else:
+            if len(picked) < target and b_long:
+                long_cap = target if src_key == "longalign" else max(1, int(round(target * 0.45)))
+                take_long = b_long[: min(long_cap, target - len(picked))]
+                picked.extend(take_long)
 
-        if len(picked) < target and b_std:
-            picked.extend(b_std[: target - len(picked)])
+            if len(picked) < target and b_std:
+                picked.extend(b_std[: target - len(picked)])
 
-        if len(picked) < target and b_long:
-            # Top up with any remaining b_long if b_std wasn't enough
-            already_long = min(len(b_long), target if src_key == "longalign" else max(1, int(round(target * 0.45))))
-            picked.extend(b_long[already_long : already_long + (target - len(picked))])
+            if len(picked) < target and b_long:
+                # Top up with any remaining b_long if b_std wasn't enough
+                already_long = min(len(b_long), target if src_key == "longalign" else max(1, int(round(target * 0.45))))
+                picked.extend(b_long[already_long : already_long + (target - len(picked))])
 
         st["kept"] = len(picked)
         per_source_stats[src_key] = st
@@ -1064,10 +1427,13 @@ def collect_open_dpo(
     target_counts: Optional[Dict[str, int]] = None,
     seed: int = 42,
     offline_sources: Optional[Dict[str, Iterable[Dict[str, Any]]]] = None,
+    tokenizer: Optional[Any] = None,
+    max_tokens: int = 4096,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Collect and denoise open HF DPO preference pairs into `cache_dir` (or from
-    `offline_sources`), with exact + SimHash(max_hamming=3) deduplication.
+    `offline_sources`), with exact + SimHash(max_hamming=3) deduplication,
+    `is_clean_posttrain_record(stage="dpo")` hygiene, and `<= max_tokens` length guard.
     """
     cache_path = Path(cache_dir)
     if offline_sources is None:
@@ -1088,25 +1454,47 @@ def collect_open_dpo(
     else:
         active_targets = dict(DEFAULT_DPO_TARGETS)
 
+    tok_encode_fn = None
+    if tokenizer is not None:
+        from myllm.data.dpo_dataset import _encode_final_assistant_only
+
+        tok_encode_fn = _encode_final_assistant_only
+
     all_rows: List[Dict[str, Any]] = []
-    per_source_stats: Dict[str, Dict[str, int]] = {}
+    per_source_stats: Dict[str, Dict[str, Any]] = {}
 
     for src_key, target in active_targets.items():
         if target <= 0:
             continue
-        st = {
+        st: Dict[str, Any] = {
             "seen": 0,
             "kept": 0,
             "dropped_invalid": 0,
             "dropped_dup": 0,
             "dropped_near_dup": 0,
         }
+        is_code_src = src_key == "acecode_dpo"
         if src_key == "infinity_preference":
             extractor = _extract_pref_pair
             src_tag = "hf_infinity_preference"
         elif src_key == "ultrafeedback":
             extractor = _extract_pref_pair
             src_tag = "hf_ultrafeedback"
+        elif src_key == "ultrafeedback_clean":
+            extractor = _extract_pref_pair
+            src_tag = "hf_ultrafeedback_clean"
+        elif src_key == "dpo_en_zh":
+            extractor = _extract_dpo_en_zh_pair
+            src_tag = "hf_dpo_en_zh"
+        elif src_key == "capybara_dpo":
+            extractor = _extract_pref_pair
+            src_tag = "hf_capybara_dpo"
+        elif src_key == "intel_orca_dpo":
+            extractor = _extract_intel_orca_dpo_pair
+            src_tag = "hf_intel_orca_dpo"
+        elif src_key == "acecode_dpo":
+            extractor = _extract_acecode_dpo_pair
+            src_tag = "hf_acecode_dpo"
         elif src_key == "truthy_dpo":
             extractor = _extract_truthy_dpo_pair
             src_tag = "hf_truthy_dpo"
@@ -1121,43 +1509,73 @@ def collect_open_dpo(
         # Reservoir sample up to `target` from up to `target * 4` valid rows for diversity
         max_valid_pool = target * 4 if offline_sources is None else target * 10
 
-        for raw_row in _open_dpo_source_iter(src_key, cache_path, offline_sources):
-            st["seen"] += 1
-            parsed = extractor(raw_row)
-            if not parsed:
-                st["dropped_invalid"] += 1
-                continue
-            prompt_msgs, chosen, rejected = parsed
-            total_chars = _total_chars(prompt_msgs) + len(chosen) + len(rejected)
-            if total_chars > 14000:
-                st["dropped_invalid"] += 1
-                continue
+        try:
+            for raw_row in _open_dpo_source_iter(src_key, cache_path, offline_sources):
+                st["seen"] += 1
+                parsed = extractor(raw_row)
+                if not parsed:
+                    st["dropped_invalid"] += 1
+                    continue
+                prompt_msgs, chosen, rejected = parsed
+                if src_key == "math_step_dpo":
+                    chosen = normalize_openthoughts_text(chosen)
+                    rejected = normalize_openthoughts_text(rejected)
 
-            has_code = ("```" in chosen) or any("```" in m["content"] for m in prompt_msgs)
-            if not _is_clean_dpo_pair(prompt_msgs, chosen, rejected, is_code=has_code):
-                st["dropped_invalid"] += 1
-                continue
+                total_chars = _total_chars(prompt_msgs) + len(chosen) + len(rejected)
+                if total_chars > 14000:
+                    st["dropped_invalid"] += 1
+                    continue
 
-            dedup_key = _dpo_dedup_key(prompt_msgs, chosen, rejected)
-            if exact_dedup.add_if_new(dedup_key) is None:
-                st["dropped_dup"] += 1
-                continue
+                if tok_encode_fn is not None:
+                    c_enc = tok_encode_fn(prompt_msgs, chosen, tokenizer, max_tokens + 1)
+                    r_enc = tok_encode_fn(prompt_msgs, rejected, tokenizer, max_tokens + 1)
+                    if c_enc is None or r_enc is None or len(c_enc[0]) > max_tokens or len(r_enc[0]) > max_tokens:
+                        st["dropped_invalid"] += 1
+                        continue
+                else:
+                    c_tok_est = _approx_tokens(list(prompt_msgs) + [{"role": "assistant", "content": chosen}])
+                    r_tok_est = _approx_tokens(list(prompt_msgs) + [{"role": "assistant", "content": rejected}])
+                    if max(c_tok_est, r_tok_est) > max_tokens:
+                        st["dropped_invalid"] += 1
+                        continue
 
-            sim_text = _dpo_simhash_text(prompt_msgs, chosen)
-            if sim_dedup.is_near_duplicate_or_add(sim_text):
-                st["dropped_near_dup"] += 1
-                continue
+                has_code = is_code_src or ("```" in chosen) or any("```" in m["content"] for m in prompt_msgs)
+                if not _is_clean_dpo_pair(prompt_msgs, chosen, rejected, is_code=has_code):
+                    st["dropped_invalid"] += 1
+                    continue
 
-            valid_seen += 1
-            rec = {
-                "prompt": prompt_msgs,
-                "chosen": chosen,
-                "rejected": rejected,
-                "source": src_tag,
-            }
-            _reservoir_add(candidates, rec, target, valid_seen, rng)
-            if offline_sources is None and valid_seen >= max_valid_pool:
-                break
+                rec: Dict[str, Any] = {
+                    "prompt": prompt_msgs,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "source": src_tag,
+                }
+                if has_code:
+                    rec["is_code"] = True
+                ok_hyg, _ = is_clean_posttrain_record(stage="dpo", record=rec)
+                if not ok_hyg:
+                    st["dropped_invalid"] += 1
+                    continue
+                rec.pop("is_code", None)
+
+                dedup_key = _dpo_dedup_key(prompt_msgs, chosen, rejected)
+                if exact_dedup.add_if_new(dedup_key) is None:
+                    st["dropped_dup"] += 1
+                    continue
+
+                sim_text = _dpo_simhash_text(prompt_msgs, chosen)
+                if sim_dedup.is_near_duplicate_or_add(sim_text):
+                    st["dropped_near_dup"] += 1
+                    continue
+
+                valid_seen += 1
+                _reservoir_add(candidates, rec, target, valid_seen, rng)
+                if offline_sources is None and valid_seen >= max_valid_pool:
+                    break
+        except Exception as exc:
+            if offline_sources is not None:
+                raise
+            st["error"] = str(exc)[:200]
 
         st["kept"] = len(candidates)
         per_source_stats[src_key] = st
@@ -1183,6 +1601,97 @@ def collect_open_dpo(
 
 _SIMPLE_FRAC_RE = re.compile(r"^\\d?frac\{([+-]?\d+)\}\{([+-]?\d+)\}$")
 _ASY_RE = re.compile(r"\[asy\]", re.IGNORECASE)
+_PROOF_RE = re.compile(r"(?:\bproof\b|证明)", re.IGNORECASE)
+_INEQ_RE = re.compile(r"(?:[<>]|\\leq?|\\geq?|\\neq)")
+_THOUSAND_NUM_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_UNSAFE_CODE_RE = re.compile(
+    r"(?:\binput\s*\(|\bopen\s*\(|\bos\.|\bsys\.|\bsubprocess\b|\bsocket\b|"
+    r"\burllib\b|\brequests\b|\bshutil\b|\bpathlib\b|\b__import__\s*\(|"
+    r"\b(?:import|from)\s+(?:os|sys|subprocess|socket|urllib|requests|shutil|pathlib)\b)"
+)
+_PROMPT_WRAPPER_RE = re.compile(
+    r"(?:"
+    r"Solve the following math problem step by step\.[^\n]*\n+|"
+    r"\n*Remember to put your answer on its own line after [\"']Answer:[\"']\.?|"
+    r"Return your final response within \\boxed\{\}\.\s*|"
+    r"^Question:\s*|"
+    r"\n*Answer:\s*Let's think[^\n]*$|"
+    r"\n\nWrite the Python function `[^`]+` inside a ```python code block\.$|"
+    r"\n\nImplement `class Solution` with method `[^`]+` inside a ```python code block\.$|"
+    r"^Complete the following Python function `[^`]+`:\s*"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _normalize_problem_for_dedup(text: str) -> str:
+    s = str(text or "").strip()
+    s = _PROMPT_WRAPPER_RE.sub(" ", s)
+    s = _WS_RE.sub(" ", s).strip().lower()
+    return s
+
+
+def _is_valid_rlvr_math_answer(prob: str, raw_ans: str, norm: str) -> bool:
+    if not prob or not raw_ans or not norm:
+        return False
+    if len(raw_ans) > 120 or len(norm) > 100:
+        return False
+    if _ASY_RE.search(prob) or _ASY_RE.search(raw_ans):
+        return False
+    if _PROOF_RE.search(prob) or _PROOF_RE.search(raw_ans):
+        return False
+    if "\\begin{" in raw_ans or "\\begin{" in norm:
+        return False
+    if _INEQ_RE.search(raw_ans) or _INEQ_RE.search(norm):
+        return False
+    if "\\cup" in raw_ans or "\\cap" in raw_ans or ";" in raw_ans:
+        return False
+    s_clean = raw_ans.strip().strip("$").rstrip(".").strip()
+    if "," in s_clean and not _THOUSAND_NUM_RE.match(s_clean):
+        return False
+    return True
+
+
+def _level_to_difficulty(raw_level: Any, default: str = "medium") -> str:
+    s = str(raw_level or "").strip().lower()
+    m = re.search(r"(\d+)", s)
+    if m:
+        lv = int(m.group(1))
+        if lv <= 2:
+            return "easy"
+        if lv <= 4:
+            return "medium"
+        return "hard"
+    return default
+
+
+def _build_math_rlvr_record(
+    prob: str,
+    raw_ans: str,
+    *,
+    source: str,
+    difficulty: str,
+) -> Optional[Dict[str, Any]]:
+    norm, aliases = _normalize_math_answer(raw_ans)
+    if not _is_valid_rlvr_math_answer(prob, raw_ans, norm):
+        return None
+    if _contains_brand_or_bad_unicode(prob) or _contains_brand_or_bad_unicode(norm):
+        return None
+    rec: Dict[str, Any] = {
+        "prompt": [{"role": "user", "content": prob}],
+        "domain": "math",
+        "difficulty": difficulty if difficulty in ("easy", "medium", "hard") else "medium",
+        "source": source,
+        "verifier": {"type": "math_exact", "answer": norm, "aliases": aliases},
+    }
+    # Mandatory GRPOTrainer math self-check
+    _, task_r, _ = verify_rlvr_completion(f"\\boxed{{{raw_ans}}}", rec["verifier"])
+    if task_r != 1.0:
+        return None
+    ok_hyg, _ = is_clean_posttrain_record(stage="rl", record=rec)
+    if not ok_hyg:
+        return None
+    return rec
 
 
 def _extract_boxed_content(text: str) -> Optional[str]:
@@ -1214,13 +1723,50 @@ def _extract_boxed_content(text: str) -> Optional[str]:
     return res or None
 
 
+def _strip_latex_text_wrappers(s: str) -> str:
+    """Strip balanced `\\text{...}` and `\\mathrm{...}` wrappers without splitting unrelated braces."""
+    out: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        matched_tag = None
+        for tag in ("\\text{", "\\mathrm{"):
+            if s.startswith(tag, i):
+                matched_tag = tag
+                break
+        if matched_tag is None:
+            out.append(s[i])
+            i += 1
+            continue
+        pos = i + len(matched_tag)
+        depth = 1
+        inner: List[str] = []
+        while pos < n and depth > 0:
+            ch = s[pos]
+            if ch == "{":
+                depth += 1
+                inner.append(ch)
+            elif ch == "}":
+                depth -= 1
+                if depth > 0:
+                    inner.append(ch)
+            else:
+                inner.append(ch)
+            pos += 1
+        if depth == 0:
+            out.append("".join(inner).strip())
+            i = pos
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
 def _normalize_math_answer(raw: str) -> Tuple[str, List[str]]:
     s = str(raw or "").strip()
     if s.startswith("$") and s.endswith("$") and len(s) >= 2:
         s = s[1:-1].strip()
-    for prefix in ("\\text{", "\\mathrm{"):
-        if s.startswith(prefix) and s.endswith("}"):
-            s = s[len(prefix) : -1].strip()
+    s = _strip_latex_text_wrappers(s)
     s_clean = s.rstrip(".").strip()
     no_comma = s_clean.replace(",", "").strip()
     no_space = _WS_RE.sub("", no_comma)
@@ -1254,19 +1800,7 @@ def _extract_gsm8k_rlvr(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not q or "####" not in a_full:
         return None
     raw_ans = a_full.rsplit("####", 1)[-1].strip()
-    if not raw_ans:
-        return None
-    norm, aliases = _normalize_math_answer(raw_ans)
-    if not norm:
-        return None
-    if _contains_brand_or_bad_unicode(q) or _contains_brand_or_bad_unicode(norm):
-        return None
-    return {
-        "prompt": [{"role": "user", "content": q}],
-        "domain": "math",
-        "source": "hf_gsm8k",
-        "verifier": {"type": "math_exact", "answer": norm, "aliases": aliases},
-    }
+    return _build_math_rlvr_record(q, raw_ans, source="hf_gsm8k", difficulty="easy")
 
 
 def _extract_math_lighteval_rlvr(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1277,25 +1811,81 @@ def _extract_math_lighteval_rlvr(row: Dict[str, Any]) -> Optional[Dict[str, Any]
     boxed = _extract_boxed_content(sol)
     if not boxed or len(boxed) > 120:
         return None
-    norm, aliases = _normalize_math_answer(boxed)
-    if not norm:
-        return None
-    if _contains_brand_or_bad_unicode(prob) or _contains_brand_or_bad_unicode(norm):
-        return None
-    return {
-        "prompt": [{"role": "user", "content": prob}],
-        "domain": "math",
-        "source": "hf_math_lighteval",
-        "verifier": {"type": "math_exact", "answer": norm, "aliases": aliases},
-    }
+    diff = _level_to_difficulty(row.get("level"), default="medium")
+    return _build_math_rlvr_record(prob, boxed, source="hf_math_lighteval", difficulty=diff)
 
 
-def _extract_mbpp_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], str]]:
-    text = clean_text(str(row.get("text", "") or ""))
+def _extract_deepscaler_rlvr(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    prob = clean_text(str(row.get("problem", "") or ""))
+    raw_ans = str(row.get("answer", "") or "").strip()
+    if not raw_ans:
+        sol = str(row.get("solution", "") or "")
+        raw_ans = _extract_boxed_content(sol) or ""
+    if not prob or not raw_ans:
+        return None
+    diff = "hard" if re.search(r"\b(?:aime|olympiad|putnam|imo|usamo)\b", prob, re.IGNORECASE) else "medium"
+    return _build_math_rlvr_record(prob, raw_ans, source="hf_deepscaler", difficulty=diff)
+
+
+def _extract_dapo_math_rlvr(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    p_raw = row.get("prompt")
+    prob = ""
+    if isinstance(p_raw, list):
+        for m in p_raw:
+            if isinstance(m, dict) and str(m.get("role", "user")).lower() == "user":
+                prob = str(m.get("content") or "")
+                break
+        if not prob and p_raw and isinstance(p_raw[0], dict):
+            prob = str(p_raw[0].get("content") or "")
+    elif isinstance(p_raw, str):
+        prob = p_raw
+    prob = _PROMPT_WRAPPER_RE.sub("", clean_text(prob)).strip()
+    rm = row.get("reward_model") if isinstance(row.get("reward_model"), dict) else {}
+    raw_ans = str(rm.get("ground_truth") or row.get("answer") or "").strip()
+    if not prob or not raw_ans:
+        return None
+    return _build_math_rlvr_record(prob, raw_ans, source="hf_dapo_math", difficulty="hard")
+
+
+def _extract_deepmath_rlvr(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    prob = clean_text(str(row.get("question", "") or ""))
+    raw_ans = str(row.get("final_answer", "") or "").strip()
+    if not prob or not raw_ans:
+        return None
+    try:
+        dval = float(row.get("difficulty", 5.0))
+    except (TypeError, ValueError):
+        dval = 5.0
+    if dval <= 3.5:
+        diff = "easy"
+    elif dval <= 6.0:
+        diff = "medium"
+    else:
+        diff = "hard"
+    return _build_math_rlvr_record(prob, raw_ans, source="hf_deepmath", difficulty=diff)
+
+
+def _extract_simplerl_rlvr(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    prob = clean_text(str(row.get("question", "") or ""))
+    if not prob and isinstance(row.get("prompt"), list) and row["prompt"]:
+        prob = _PROMPT_WRAPPER_RE.sub("", clean_text(str(row["prompt"][0].get("content") or ""))).strip()
+    rm = row.get("reward_model") if isinstance(row.get("reward_model"), dict) else {}
+    raw_ans = str(row.get("gt_answer") or row.get("answer") or rm.get("ground_truth") or "").strip()
+    if not prob or not raw_ans:
+        return None
+    extra = row.get("extra_info") if isinstance(row.get("extra_info"), dict) else {}
+    raw_lv = row.get("level") if row.get("level") is not None else extra.get("level")
+    diff = _level_to_difficulty(raw_lv, default="medium")
+    return _build_math_rlvr_record(prob, raw_ans, source="hf_simplerl", difficulty=diff)
+
+
+def _extract_mbpp_rlvr(row: Dict[str, Any], *, source: str = "hf_mbpp", difficulty: str = "easy") -> Optional[Tuple[Dict[str, Any], str]]:
+    text = clean_text(str(row.get("text") or row.get("prompt") or ""))
     code = str(row.get("code", "") or "").replace("\r\n", "\n").strip()
     test_list = row.get("test_list") or []
     setup = str(row.get("test_setup_code", "") or "").replace("\r\n", "\n").strip()
-    if not text or not code or not isinstance(test_list, list) or not test_list:
+    test_full = str(row.get("test") or "").replace("\r\n", "\n").strip()
+    if not text or not code:
         return None
     if _contains_brand_or_bad_unicode(text) or _contains_brand_or_bad_unicode(code):
         return None
@@ -1309,10 +1899,18 @@ def _extract_mbpp_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], st
     if not func_defs:
         return None
 
-    joined_tests = "\n".join(str(t).strip() for t in test_list if str(t).strip())
-    if not joined_tests:
+    if test_full and source == "hf_mbppplus":
+        test_code = test_full
+    elif isinstance(test_list, list) and test_list:
+        joined_tests = "\n".join(str(t).strip() for t in test_list if str(t).strip())
+        if not joined_tests:
+            return None
+        test_code = f"{setup}\n{joined_tests}".strip() if setup else joined_tests
+    else:
         return None
-    test_code = f"{setup}\n{joined_tests}".strip() if setup else joined_tests
+
+    if _UNSAFE_CODE_RE.search(code) or _UNSAFE_CODE_RE.search(test_code):
+        return None
     try:
         ast.parse(test_code)
     except SyntaxError:
@@ -1320,7 +1918,7 @@ def _extract_mbpp_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], st
 
     entry_node = func_defs[-1]
     for fn in func_defs:
-        if re.search(rf"\b{re.escape(fn.name)}\s*\(", joined_tests):
+        if re.search(rf"\b{re.escape(fn.name)}\s*\(", test_code):
             entry_node = fn
             break
     entry_point = entry_node.name
@@ -1332,17 +1930,21 @@ def _extract_mbpp_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], st
     rec = {
         "prompt": [{"role": "user", "content": prompt_txt}],
         "domain": "code",
-        "source": "hf_mbpp",
+        "difficulty": difficulty,
+        "source": source,
         "verifier": {
             "type": "python_unittest",
             "entry_point": entry_point,
             "test_code": test_code,
         },
     }
+    ok_hyg, _ = is_clean_posttrain_record(stage="rl", record=rec)
+    if not ok_hyg:
+        return None
     return rec, code
 
 
-def _extract_humaneval_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], str]]:
+def _extract_humaneval_rlvr(row: Dict[str, Any], *, source: str = "hf_humaneval", difficulty: str = "medium") -> Optional[Tuple[Dict[str, Any], str]]:
     prompt_src = str(row.get("prompt", "") or "").replace("\r\n", "\n")
     canon = str(row.get("canonical_solution", "") or "").replace("\r\n", "\n")
     test_src = str(row.get("test", "") or "").replace("\r\n", "\n").strip()
@@ -1354,6 +1956,8 @@ def _extract_humaneval_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any
 
     ref_solution = f"{prompt_src}{canon}"
     test_code = f"{test_src}\ncheck({entry_point})"
+    if _UNSAFE_CODE_RE.search(ref_solution) or _UNSAFE_CODE_RE.search(test_code):
+        return None
     try:
         ast.parse(ref_solution)
         ast.parse(test_code)
@@ -1367,26 +1971,248 @@ def _extract_humaneval_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any
     rec = {
         "prompt": [{"role": "user", "content": prompt_txt}],
         "domain": "code",
-        "source": "hf_humaneval",
+        "difficulty": difficulty,
+        "source": source,
         "verifier": {
             "type": "python_unittest",
             "entry_point": entry_point,
             "test_code": test_code,
         },
     }
+    ok_hyg, _ = is_clean_posttrain_record(stage="rl", record=rec)
+    if not ok_hyg:
+        return None
     return rec, ref_solution
 
 
+def _strip_code_fences(raw_code: str) -> str:
+    s = str(raw_code or "").replace("\r\n", "\n").strip()
+    extracted = _extract_python_code(s)
+    if extracted:
+        return extracted
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return s
+
+
+def _extract_acecode_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], str]]:
+    q = clean_text(str(row.get("question") or ""))
+    tcases = row.get("test_cases") or []
+    infs = row.get("inferences") or []
+    if not q or not isinstance(tcases, list) or not tcases or not isinstance(infs, list) or not infs:
+        return None
+
+    rates: List[float] = []
+    passing_code: Optional[str] = None
+    for inf in infs:
+        if not isinstance(inf, dict):
+            continue
+        try:
+            pr = float(inf.get("pass_rate", -1.0))
+        except (TypeError, ValueError):
+            continue
+        if pr >= 0.0:
+            rates.append(pr)
+        if passing_code is None and pr >= 0.9999 and inf.get("completion"):
+            passing_code = _strip_code_fences(str(inf["completion"]))
+
+    if not passing_code or not rates:
+        return None
+    mean_pr = sum(rates) / float(len(rates))
+    if mean_pr >= 0.65:
+        diff = "easy"
+    elif mean_pr >= 0.25:
+        diff = "medium"
+    else:
+        diff = "hard"
+
+    joined_tests = "\n".join(str(t).strip() for t in tcases if str(t).strip())
+    if not joined_tests or _UNSAFE_CODE_RE.search(passing_code) or _UNSAFE_CODE_RE.search(joined_tests):
+        return None
+    if _contains_brand_or_bad_unicode(q) or _contains_brand_or_bad_unicode(passing_code):
+        return None
+
+    try:
+        tree = ast.parse(passing_code)
+        ast.parse(joined_tests)
+    except SyntaxError:
+        return None
+
+    func_defs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+    if not func_defs:
+        return None
+    entry_node = func_defs[-1]
+    for fn in func_defs:
+        if re.search(rf"\b{re.escape(fn.name)}\s*\(", joined_tests):
+            entry_node = fn
+            break
+    entry_point = entry_node.name
+    args_src = ast.unparse(entry_node.args)
+    prompt_txt = (
+        f"{q}\n\n"
+        f"Write the Python function `{entry_point}({args_src})` inside a ```python code block."
+    )
+    rec = {
+        "prompt": [{"role": "user", "content": prompt_txt}],
+        "domain": "code",
+        "difficulty": diff,
+        "source": "hf_acecode",
+        "verifier": {
+            "type": "python_unittest",
+            "entry_point": entry_point,
+            "test_code": joined_tests,
+        },
+    }
+    ok_hyg, _ = is_clean_posttrain_record(stage="rl", record=rec)
+    if not ok_hyg:
+        return None
+    return rec, passing_code
+
+
+def _extract_opencoder_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], str]]:
+    q = clean_text(str(row.get("instruction") or ""))
+    code = _strip_code_fences(str(row.get("code") or ""))
+    entry_point = str(row.get("entry_point") or "").strip()
+    tcases = row.get("testcase") or []
+    if not q or not code or not entry_point or not isinstance(tcases, list) or not tcases:
+        return None
+    joined_tests = "\n".join(str(t).strip() for t in tcases if str(t).strip())
+    if not joined_tests or _UNSAFE_CODE_RE.search(code) or _UNSAFE_CODE_RE.search(joined_tests):
+        return None
+    if _contains_brand_or_bad_unicode(q) or _contains_brand_or_bad_unicode(code):
+        return None
+    try:
+        tree = ast.parse(code)
+        ast.parse(joined_tests)
+    except SyntaxError:
+        return None
+
+    func_defs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+    entry_node = next((fn for fn in func_defs if fn.name == entry_point), None)
+    if entry_node is None:
+        return None
+    n_lines = len([ln for ln in code.splitlines() if ln.strip() and not ln.strip().startswith("#")])
+    diff = "easy" if n_lines <= 12 else "medium"
+    args_src = ast.unparse(entry_node.args)
+    prompt_txt = (
+        f"{q}\n\n"
+        f"Write the Python function `{entry_point}({args_src})` inside a ```python code block."
+    )
+    rec = {
+        "prompt": [{"role": "user", "content": prompt_txt}],
+        "domain": "code",
+        "difficulty": diff,
+        "source": "hf_opencoder",
+        "verifier": {
+            "type": "python_unittest",
+            "entry_point": entry_point,
+            "test_code": joined_tests,
+        },
+    }
+    ok_hyg, _ = is_clean_posttrain_record(stage="rl", record=rec)
+    if not ok_hyg:
+        return None
+    return rec, code
+
+
+def _extract_leetcode_rlvr(row: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], str]]:
+    desc = clean_text(str(row.get("problem_description") or ""))
+    starter = str(row.get("starter_code") or "").replace("\r\n", "\n").strip()
+    setup_code = str(row.get("prompt") or "").replace("\r\n", "\n").strip()
+    completion = str(row.get("completion") or "").replace("\r\n", "\n").strip()
+    test_src = str(row.get("test") or "").replace("\r\n", "\n").strip()
+    entry_point = str(row.get("entry_point") or "").strip()
+    if not desc or not completion or not test_src or not entry_point:
+        return None
+    if _UNSAFE_CODE_RE.search(completion) or _UNSAFE_CODE_RE.search(test_src):
+        return None
+    if _contains_brand_or_bad_unicode(desc) or _contains_brand_or_bad_unicode(completion):
+        return None
+
+    test_code = f"{test_src}\ncheck({entry_point})"
+    try:
+        ast.parse(completion)
+        ast.parse(test_code)
+        if setup_code:
+            ast.parse(setup_code)
+    except SyntaxError:
+        return None
+
+    raw_diff = str(row.get("difficulty") or "").strip().lower()
+    diff = raw_diff if raw_diff in ("easy", "medium", "hard") else "medium"
+
+    starter_blk = f"\n```python\n{starter}\n```" if starter else ""
+    prompt_txt = (
+        f"{desc}\n\n"
+        f"Implement the Python solution (entry point `{entry_point}`) inside a ```python code block:{starter_blk}"
+    )
+    verifier: Dict[str, Any] = {
+        "type": "python_unittest",
+        "entry_point": entry_point,
+        "test_code": test_code,
+    }
+    if setup_code:
+        verifier["setup_code"] = setup_code
+    rec = {
+        "prompt": [{"role": "user", "content": prompt_txt}],
+        "domain": "code",
+        "difficulty": diff,
+        "source": "hf_leetcode",
+        "verifier": verifier,
+    }
+    ok_hyg, _ = is_clean_posttrain_record(stage="rl", record=rec)
+    if not ok_hyg:
+        return None
+    return rec, completion
+
+
 _BATCH_VERIFY_RUNNER = r"""
-import builtins, contextlib, io, json, sys
+import bisect, builtins, collections, contextlib, datetime, decimal, fractions, functools, heapq, io, itertools, json, math, re, string, sys
+from typing import Any, Callable, DefaultDict, Deque, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 builtins.input = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("input disabled"))
 items = json.loads(sys.stdin.read())
 results = []
-for code, test_code in items:
-    ns = {"__name__": "__main__"}
+for item in items:
+    if len(item) == 3:
+        code, test_code, setup_code = item
+    else:
+        code, test_code = item[0], item[1]
+        setup_code = ""
+    ns = {
+        "__name__": "__main__",
+        "Any": Any,
+        "Callable": Callable,
+        "DefaultDict": DefaultDict,
+        "Deque": Deque,
+        "Dict": Dict,
+        "Iterable": Iterable,
+        "Iterator": Iterator,
+        "List": List,
+        "Optional": Optional,
+        "Sequence": Sequence,
+        "Set": Set,
+        "Tuple": Tuple,
+        "Union": Union,
+        "math": math,
+        "collections": collections,
+        "heapq": heapq,
+        "bisect": bisect,
+        "itertools": itertools,
+        "functools": functools,
+        "re": re,
+        "string": string,
+        "json": json,
+        "datetime": datetime,
+        "decimal": decimal,
+        "fractions": fractions,
+    }
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            if setup_code:
+                exec(compile(setup_code, "<setup>", "exec"), ns)
             exec(compile(code, "<ref>", "exec"), ns)
             exec(compile(test_code, "<test>", "exec"), ns)
         results.append(True)
@@ -1397,22 +2223,22 @@ sys.stdout.write(json.dumps(results))
 
 
 def _verify_python_tasks_cpu(
-    pairs: Sequence[Tuple[str, str]],
+    pairs: Sequence[Tuple[Any, ...]],
     *,
-    timeout_per_batch: float = 10.0,
-    timeout_single: float = 2.0,
+    timeout_per_batch: float = 15.0,
+    timeout_single: float = 3.0,
 ) -> List[bool]:
-    """Verify `(ref_solution, test_code)` pairs on CPU in isolated Python subprocesses."""
+    """Verify `(ref_solution, test_code[, setup_code])` tuples on CPU in isolated Python subprocesses."""
     if not pairs:
         return []
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = "-1"
 
-    def _run_sub(sub_pairs: Sequence[Tuple[str, str]], timeout: float) -> Optional[List[bool]]:
+    def _run_sub(sub_pairs: Sequence[Tuple[Any, ...]], timeout: float) -> Optional[List[bool]]:
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-c", _BATCH_VERIFY_RUNNER],
-                input=json.dumps(list(sub_pairs)),
+                input=json.dumps([list(p) for p in sub_pairs]),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1446,33 +2272,93 @@ def _open_rlvr_source_iter(
     source_key: str,
     cache_dir: Path,
     offline_sources: Optional[Dict[str, Iterable[Dict[str, Any]]]],
+    *,
+    max_scan: Optional[int] = None,
 ) -> Iterable[Dict[str, Any]]:
     if offline_sources is not None:
-        return offline_sources.get(source_key, ())
+        it = offline_sources.get(source_key, ())
+        for idx, row in enumerate(it):
+            if max_scan is not None and idx >= max_scan:
+                break
+            yield row
+        return
+
+    count = 0
+
+    def _yield_parquet_shards(repo_id: str, shards: Sequence[str]) -> Iterable[Dict[str, Any]]:
+        nonlocal count
+        for shard in shards:
+            p = _download_hf_file(repo_id, shard, cache_dir)
+            for row in _iter_parquet_file(p):
+                yield row
+                count += 1
+                if max_scan is not None and count >= max_scan:
+                    return
 
     if source_key == "math_gsm8k":
-        paths = [
-            _download_hf_file("openai/gsm8k", "main/train-00000-of-00001.parquet", cache_dir),
-            _download_hf_file("openai/gsm8k", "main/test-00000-of-00001.parquet", cache_dir),
-        ]
-        return (row for p in paths for row in _iter_parquet_file(p))
+        shards = _list_hf_repo_files("openai/gsm8k", prefix="main/", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("openai/gsm8k", shards)
+        return
     if source_key == "math_lighteval":
-        paths = [
-            _download_hf_file("DigitalLearningGmbH/MATH-lighteval", "data/train-00000-of-00001.parquet", cache_dir),
-            _download_hf_file("DigitalLearningGmbH/MATH-lighteval", "data/test-00000-of-00001.parquet", cache_dir),
+        shards = _list_hf_repo_files("DigitalLearningGmbH/MATH-lighteval", prefix="data/", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("DigitalLearningGmbH/MATH-lighteval", shards)
+        return
+    if source_key == "math_deepscaler":
+        path = _download_hf_file("agentica-org/DeepScaleR-Preview-Dataset", "deepscaler.json", cache_dir)
+        for row in _iter_json_or_jsonl_file(path):
+            yield row
+            count += 1
+            if max_scan is not None and count >= max_scan:
+                return
+        return
+    if source_key == "math_dapo":
+        shards = _list_hf_repo_files("BytedTsinghua-SIA/DAPO-Math-17k", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("BytedTsinghua-SIA/DAPO-Math-17k", shards)
+        return
+    if source_key == "math_deepmath":
+        shards = _list_hf_repo_files("zwhe99/DeepMath-103K", prefix="data/", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("zwhe99/DeepMath-103K", shards)
+        return
+    if source_key == "math_simplerl":
+        shards = [
+            p for p in _list_hf_repo_files("hkust-nlp/SimpleRL-Zoo-Data", prefix="simplelr_abel", suffixes=(".parquet",))
         ]
-        return (row for p in paths for row in _iter_parquet_file(p))
+        yield from _yield_parquet_shards("hkust-nlp/SimpleRL-Zoo-Data", shards)
+        return
     if source_key == "code_mbpp":
-        paths = [
-            _download_hf_file("google-research-datasets/mbpp", "full/train-00000-of-00001.parquet", cache_dir),
-            _download_hf_file("google-research-datasets/mbpp", "full/test-00000-of-00001.parquet", cache_dir),
-            _download_hf_file("google-research-datasets/mbpp", "full/validation-00000-of-00001.parquet", cache_dir),
-            _download_hf_file("google-research-datasets/mbpp", "full/prompt-00000-of-00001.parquet", cache_dir),
-        ]
-        return (row for p in paths for row in _iter_parquet_file(p))
+        shards = _list_hf_repo_files("google-research-datasets/mbpp", prefix="full/", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("google-research-datasets/mbpp", shards)
+        return
+    if source_key == "code_mbppplus":
+        shards = _list_hf_repo_files("evalplus/mbppplus", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("evalplus/mbppplus", shards)
+        return
     if source_key == "code_humaneval":
-        path = _download_hf_file("openai/openai_humaneval", "openai_humaneval/test-00000-of-00001.parquet", cache_dir)
-        return _iter_parquet_file(path)
+        shards = _list_hf_repo_files("openai/openai_humaneval", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("openai/openai_humaneval", shards)
+        return
+    if source_key == "code_humanevalplus":
+        shards = _list_hf_repo_files("evalplus/humanevalplus", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("evalplus/humanevalplus", shards)
+        return
+    if source_key == "code_acecode":
+        shards = _list_hf_repo_files("TIGER-Lab/AceCode-89K", prefix="data/", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("TIGER-Lab/AceCode-89K", shards)
+        return
+    if source_key == "code_opencoder":
+        shards = _list_hf_repo_files("OpenCoder-LLM/opc-sft-stage2", prefix="educational_instruct/", suffixes=(".parquet",))
+        yield from _yield_parquet_shards("OpenCoder-LLM/opc-sft-stage2", shards)
+        return
+    if source_key == "code_leetcode":
+        shards = _list_hf_repo_files("newfacade/LeetCodeDataset", suffixes=(".jsonl",))
+        for shard in shards:
+            p = _download_hf_file("newfacade/LeetCodeDataset", shard, cache_dir)
+            for row in _iter_jsonl_file(p):
+                yield row
+                count += 1
+                if max_scan is not None and count >= max_scan:
+                    return
+        return
     return ()
 
 
@@ -1486,8 +2372,9 @@ def collect_grpo_rlvr(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Collect and verify clean open HF GRPO / RLVR math & Python coding tasks into
-    `cache_dir` (or from `offline_sources`), with exact deduplication, CPU unit-test
-    verification for reference solutions, and zero `README*` enforcement.
+    `cache_dir` (or from `offline_sources`), with normalized problem-body deduplication,
+    `difficulty` (`easy`/`medium`/`hard`) tagging, mandatory math & CPU Python unit-test
+    verification through `verify_rlvr_completion()`, and zero `README*` enforcement.
     """
     cache_path = Path(cache_dir)
     if offline_sources is None:
@@ -1508,65 +2395,120 @@ def collect_grpo_rlvr(
         active_targets = dict(DEFAULT_RLVR_TARGETS)
 
     all_rows: List[Dict[str, Any]] = []
-    per_source_stats: Dict[str, Dict[str, int]] = {}
+    per_source_stats: Dict[str, Dict[str, Any]] = {}
+
+    math_extractors = {
+        "math_gsm8k": _extract_gsm8k_rlvr,
+        "math_lighteval": _extract_math_lighteval_rlvr,
+        "math_deepscaler": _extract_deepscaler_rlvr,
+        "math_dapo": _extract_dapo_math_rlvr,
+        "math_deepmath": _extract_deepmath_rlvr,
+        "math_simplerl": _extract_simplerl_rlvr,
+    }
+    code_extractors = {
+        "code_mbpp": lambda r: _extract_mbpp_rlvr(r, source="hf_mbpp", difficulty="easy"),
+        "code_mbppplus": lambda r: _extract_mbpp_rlvr(r, source="hf_mbppplus", difficulty="easy"),
+        "code_humaneval": lambda r: _extract_humaneval_rlvr(r, source="hf_humaneval", difficulty="medium"),
+        "code_humanevalplus": lambda r: _extract_humaneval_rlvr(r, source="hf_humanevalplus", difficulty="medium"),
+        "code_acecode": _extract_acecode_rlvr,
+        "code_opencoder": _extract_opencoder_rlvr,
+        "code_leetcode": _extract_leetcode_rlvr,
+    }
+
+    from myllm.data.cleaners import compute_text_hash64
 
     for src_key, target in active_targets.items():
         if target <= 0:
             continue
-        st = {"seen": 0, "kept": 0, "dropped_invalid": 0, "dropped_dup": 0, "dropped_verify_fail": 0}
+        st: Dict[str, Any] = {"seen": 0, "kept": 0, "dropped_invalid": 0, "dropped_dup": 0, "dropped_verify_fail": 0}
         pool: List[Dict[str, Any]] = []
         code_pairs: List[Tuple[Dict[str, Any], str]] = []
+        src_dedup = Deduplicator()
 
-        for raw_row in _open_rlvr_source_iter(src_key, cache_path, offline_sources):
-            st["seen"] += 1
-            if src_key == "math_gsm8k":
-                item = _extract_gsm8k_rlvr(raw_row)
-                if not item:
-                    st["dropped_invalid"] += 1
-                    continue
-                key = _WS_RE.sub(" ", item["prompt"][0]["content"]).strip()
-                if exact_dedup.add_if_new(key) is None:
-                    st["dropped_dup"] += 1
-                    continue
-                pool.append(item)
-            elif src_key == "math_lighteval":
-                item = _extract_math_lighteval_rlvr(raw_row)
-                if not item:
-                    st["dropped_invalid"] += 1
-                    continue
-                key = _WS_RE.sub(" ", item["prompt"][0]["content"]).strip()
-                if exact_dedup.add_if_new(key) is None:
-                    st["dropped_dup"] += 1
-                    continue
-                pool.append(item)
-            elif src_key in ("code_mbpp", "code_humaneval"):
-                extracted = (
-                    _extract_mbpp_rlvr(raw_row)
-                    if src_key == "code_mbpp"
-                    else _extract_humaneval_rlvr(raw_row)
-                )
-                if not extracted:
-                    st["dropped_invalid"] += 1
-                    continue
-                rec, ref_code = extracted
-                key = _WS_RE.sub(" ", rec["prompt"][0]["content"]).strip()
-                if exact_dedup.add_if_new(key) is None:
-                    st["dropped_dup"] += 1
-                    continue
-                code_pairs.append((rec, ref_code))
-            else:
-                break
+        max_scan: Optional[int] = None
+        if offline_sources is None:
+            if src_key in ("math_deepmath", "math_deepscaler"):
+                max_scan = max(target * 6, 30000)
+            elif src_key == "math_simplerl":
+                max_scan = max(target * 25, 100000)
+            elif src_key == "math_dapo":
+                max_scan = max(target * 50, 120000)
+            elif src_key in ("code_acecode", "code_opencoder"):
+                max_scan = max(target * 6, 30000)
+
+        try:
+            for raw_row in _open_rlvr_source_iter(src_key, cache_path, offline_sources, max_scan=max_scan):
+                st["seen"] += 1
+                if src_key in math_extractors:
+                    item = math_extractors[src_key](raw_row)
+                    if not item:
+                        st["dropped_invalid"] += 1
+                        continue
+                    key = _normalize_problem_for_dedup(item["prompt"][0]["content"])
+                    if compute_text_hash64(key) in exact_dedup._seen or src_dedup.add_if_new(key) is None:
+                        st["dropped_dup"] += 1
+                        continue
+                    pool.append(item)
+                elif src_key in code_extractors:
+                    extracted = code_extractors[src_key](raw_row)
+                    if not extracted:
+                        st["dropped_invalid"] += 1
+                        continue
+                    rec, ref_code = extracted
+                    key = _normalize_problem_for_dedup(rec["prompt"][0]["content"])
+                    if compute_text_hash64(key) in exact_dedup._seen or src_dedup.add_if_new(key) is None:
+                        st["dropped_dup"] += 1
+                        continue
+                    code_pairs.append((rec, ref_code))
+                    if offline_sources is None and len(code_pairs) >= max(target * 2, target + 500):
+                        break
+                else:
+                    break
+        except Exception as exc:
+            if offline_sources is not None:
+                raise
+            st["error"] = str(exc)[:200]
 
         if code_pairs:
             if verify_code_solutions:
                 ok_flags = _verify_python_tasks_cpu(
-                    [(ref_code, rec["verifier"]["test_code"]) for rec, ref_code in code_pairs]
+                    [
+                        (ref_code, rec["verifier"]["test_code"], rec["verifier"].get("setup_code", ""))
+                        for rec, ref_code in code_pairs
+                    ]
                 )
-                for (rec, _), ok in zip(code_pairs, ok_flags):
+                survivors: List[Tuple[Dict[str, Any], str]] = []
+                for (rec, ref_code), ok in zip(code_pairs, ok_flags):
                     if ok:
-                        pool.append(rec)
+                        survivors.append((rec, ref_code))
                     else:
                         st["dropped_verify_fail"] += 1
+
+                if len(survivors) > target:
+                    rng.shuffle(survivors)
+
+                # Confirm surviving items pass verify_rlvr_completion end-to-end (stop once `target` pass)
+                if survivors:
+                    def _check_v(pair: Tuple[Dict[str, Any], str]) -> bool:
+                        r, rc = pair
+                        comp = f"```python\n{rc}\n```"
+                        return verify_rlvr_completion(comp, r["verifier"])[1] == 1.0
+
+                    # Check in bounded chunks so we don't needlessly verify excess candidates past target
+                    check_cap = min(len(survivors), max(target + 256, int(target * 1.15)))
+                    subset = survivors[:check_cap]
+                    if len(subset) > 4:
+                        with ThreadPoolExecutor(max_workers=min(8, len(subset))) as ex:
+                            v_flags = list(ex.map(_check_v, subset))
+                    else:
+                        v_flags = [_check_v(p) for p in subset]
+                    for (rec, _), vok in zip(subset, v_flags):
+                        if vok:
+                            pool.append(rec)
+                            if len(pool) >= target:
+                                break
+                        else:
+                            st["dropped_verify_fail"] += 1
             else:
                 pool.extend(rec for rec, _ in code_pairs)
 
@@ -1574,18 +2516,28 @@ def collect_grpo_rlvr(
             rng.shuffle(pool)
             pool = pool[:target]
 
+        for rec in pool:
+            exact_dedup.add_if_new(_normalize_problem_for_dedup(rec["prompt"][0]["content"]))
+
         st["kept"] = len(pool)
         per_source_stats[src_key] = st
         all_rows.extend(pool)
 
     rng.shuffle(all_rows)
+    # Keep stats["domain_counts"] keys strictly {"math", "code"} for backward compatibility
     domain_counts = {
         "math": sum(1 for r in all_rows if r.get("domain") == "math"),
         "code": sum(1 for r in all_rows if r.get("domain") == "code"),
     }
+    difficulty_counts = {
+        "easy": sum(1 for r in all_rows if r.get("difficulty") == "easy"),
+        "medium": sum(1 for r in all_rows if r.get("difficulty") == "medium"),
+        "hard": sum(1 for r in all_rows if r.get("difficulty") == "hard"),
+    }
     stats: Dict[str, Any] = {
         "total_kept": len(all_rows),
         "domain_counts": domain_counts,
+        "difficulty_counts": difficulty_counts,
         "per_source": per_source_stats,
     }
 

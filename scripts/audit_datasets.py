@@ -170,15 +170,47 @@ def audit_tokenized_jsonl(
     }
 
 
+def _validate_grpo_verifier(ver: Any) -> Optional[str]:
+    valid_types = {"math_exact", "python_unittest", "tool_call", "tool_response_faithful", "no_tool_call"}
+    valid_tools = {"get_current_time", "calculator", "web_search"}
+    if not isinstance(ver, dict) or ver.get("type") not in valid_types:
+        return f"invalid verifier type {ver!r}"
+    vtype = ver["type"]
+    if vtype == "math_exact":
+        ans = ver.get("answer")
+        if not isinstance(ans, str) or not ans.strip():
+            return "math_exact verifier missing non-empty answer string"
+    elif vtype == "python_unittest":
+        tc = ver.get("test_code")
+        if not isinstance(tc, str) or not tc.strip():
+            return "python_unittest verifier missing non-empty test_code"
+    elif vtype == "tool_call":
+        et = ver.get("expected_tool")
+        if not isinstance(et, str) or et.strip() not in valid_tools:
+            return f"tool_call verifier invalid expected_tool {et!r}"
+        if "required_arg_values" in ver and ver["required_arg_values"] is not None:
+            if not isinstance(ver["required_arg_values"], list):
+                return "tool_call verifier required_arg_values must be a list"
+    elif vtype in ("tool_response_faithful", "no_tool_call"):
+        rv = ver.get("required_values")
+        if not isinstance(rv, list) or not rv or not all(isinstance(v, str) and bool(v.strip()) for v in rv):
+            return f"{vtype} verifier missing non-empty required_values list"
+        if "forbidden_substrings" in ver and ver["forbidden_substrings"] is not None:
+            if not isinstance(ver["forbidden_substrings"], list):
+                return f"{vtype} verifier forbidden_substrings must be a list"
+    return None
+
+
 def audit_grpo_jsonl(path: Path, *, allow_empty: bool = False) -> Dict[str, Any]:
-    """Audit a Stage 3 GRPO / RLVR JSONL file (`prompt`, `verifier.type`)."""
+    """Audit a Stage 3 GRPO / RLVR JSONL file (`prompt`, `difficulty`, `verifier`)."""
     if not path.is_file():
         return {"path": str(path), "kind": "grpo", "ok": False, "rows": 0, "error": "file missing"}
 
-    valid_types = {"math_exact", "python_unittest", "tool_call", "tool_response_faithful", "no_tool_call"}
+    valid_difficulties = {"easy", "medium", "hard"}
     rows = 0
     bad_rows = 0
     first_error: Optional[str] = None
+    difficulty_counts: Dict[str, int] = {}
     with path.open("r", encoding="utf-8") as f:
         for line_no, raw in enumerate(f, start=1):
             s = raw.strip()
@@ -196,9 +228,18 @@ def audit_grpo_jsonl(path: Path, *, allow_empty: bool = False) -> Dict[str, Any]
             if not isinstance(prompt, list) or not prompt:
                 bad_rows += 1
                 first_error = first_error or f"line {line_no}: missing/empty prompt list"
-            elif not isinstance(ver, dict) or ver.get("type") not in valid_types:
+                continue
+            if "difficulty" in obj and obj["difficulty"] is not None:
+                diff = obj["difficulty"]
+                if not isinstance(diff, str) or diff not in valid_difficulties:
+                    bad_rows += 1
+                    first_error = first_error or f"line {line_no}: invalid difficulty {diff!r}"
+                    continue
+                difficulty_counts[diff] = difficulty_counts.get(diff, 0) + 1
+            ver_err = _validate_grpo_verifier(ver)
+            if ver_err is not None:
                 bad_rows += 1
-                first_error = first_error or f"line {line_no}: invalid verifier type {ver!r}"
+                first_error = first_error or f"line {line_no}: {ver_err}"
 
     if rows == 0 and not allow_empty:
         return {"path": str(path), "kind": "grpo", "ok": False, "rows": 0, "error": "empty file"}
@@ -208,6 +249,7 @@ def audit_grpo_jsonl(path: Path, *, allow_empty: bool = False) -> Dict[str, Any]
         "ok": bad_rows == 0,
         "rows": rows,
         "bad_rows": bad_rows,
+        "difficulties": difficulty_counts,
         "error": first_error,
     }
 

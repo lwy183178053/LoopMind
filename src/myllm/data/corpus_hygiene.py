@@ -362,6 +362,39 @@ def is_clean_pretrain_document(
     return True, "ok"
 
 
+_CODE_UI_SOURCE_TAGS = (
+    "code",
+    "acecode",
+    "opencoder",
+    "opencodereasoning",
+    "leetcode",
+    "mbpp",
+    "humaneval",
+    "magicoder",
+    "codefeedback",
+    "uigen",
+    "html_css_js",
+    "ccore_web_designs",
+    "frontend",
+    "tailwind",
+    "juice",
+)
+
+
+def _infer_posttrain_is_code(record: Dict[str, Any], full_txt: str) -> bool:
+    if bool(record.get("is_code")):
+        return True
+    dom = str(record.get("domain") or "").strip().lower()
+    if dom in ("code", "specialty_ui"):
+        return True
+    src = sanitize_source_tag(str(record.get("source") or "")).lower()
+    if any(tag in src for tag in _CODE_UI_SOURCE_TAGS):
+        return True
+    if "```" in full_txt:
+        return True
+    return False
+
+
 def is_clean_posttrain_record(
     *,
     stage: str,
@@ -380,7 +413,8 @@ def is_clean_posttrain_record(
         full_txt = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") != "system")
         if not asst_txt.strip():
             return False, "empty_assistant"
-        ok_lang, r_lang = is_zh_en_clean(full_txt, is_code=False, is_conversation=True, prompt_text=user_txt)
+        is_code = _infer_posttrain_is_code(record, full_txt)
+        ok_lang, r_lang = is_zh_en_clean(full_txt, is_code=is_code, is_conversation=True, prompt_text=user_txt)
         if not ok_lang:
             return False, r_lang
         bad_ref, _ = has_refusal_slop(asst_txt)
@@ -402,7 +436,8 @@ def is_clean_posttrain_record(
         if not chosen.strip() or not rejected.strip():
             return False, "empty_dpo_pair"
         full_txt = f"{prompt_txt}\n{chosen}\n{rejected}"
-        ok_lang, r_lang = is_zh_en_clean(full_txt, is_code=False, is_conversation=True, prompt_text=prompt_txt)
+        is_code = _infer_posttrain_is_code(record, full_txt)
+        ok_lang, r_lang = is_zh_en_clean(full_txt, is_code=is_code, is_conversation=True, prompt_text=prompt_txt)
         if not ok_lang:
             return False, r_lang
         # Chosen MUST NEVER be a refusal or generic/other-LLM identity; drop other-LLM vendor identity in rejected too
@@ -426,7 +461,8 @@ def is_clean_posttrain_record(
             prompt_txt = "\n".join(str(m.get("content", "")) for m in record["prompt"])
         gt = str(record.get("ground_truth") or "")
         full_txt = f"{prompt_txt}\n{gt}"
-        ok_lang, r_lang = is_zh_en_clean(full_txt, is_code=False, is_conversation=True, prompt_text=prompt_txt)
+        is_code = _infer_posttrain_is_code(record, full_txt)
+        ok_lang, r_lang = is_zh_en_clean(full_txt, is_code=is_code, is_conversation=True, prompt_text=prompt_txt)
         if not ok_lang:
             return False, r_lang
         bad_ref, _ = has_refusal_slop(full_txt)
