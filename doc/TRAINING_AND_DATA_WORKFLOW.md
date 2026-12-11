@@ -7,15 +7,16 @@
 
 ## 0. 仓库约定与环境准备（Windows PowerShell 5.1）
 
-### 0.1 HuggingFace 仓库布局（公开仓严禁放置 `README.md`）
-- **数据集仓**：`applewen/loopmind-datasets`（**Public，严禁放置任何 `README.md`**）
-  - `tokenizer/`：`49,152` BPE 词表（`0..7` 核心特殊词 + `49088..49151` 64 预留原子槽位）
-  - `buckets/bucket_000 .. bucket_004/`：Stage 1A（`10B` tokens, `seq_len=4096`）
-  - `buckets/bucket_005 .. bucket_008/`：Stage 1B（`8B` tokens, `seq_len=4096`）
-  - `buckets/bucket_64k_000 .. bucket_64k_001/`：Stage 1C（`4B` tokens, `seq_len=65536`）
-  - `posttrain/` + `posttrain/raw/`：统一后训练洁净包（`sft_{train,val}.jsonl` `16K`、`grpo_{train,val}.jsonl` RLVR、`dpo_{train,val}.jsonl` `4K`、`raw/*_raw.jsonl`、`manifest.json`）
-  - `dataset_manifest.json`、`stage_dataset_manifest.json`（均不含 `README.md`；全局索引见 [`doc/DATA_LAYOUT.md`](DATA_LAYOUT.md)）
-- **权重仓**：`applewen/loopmind-ckpts`（**Public，严禁放置任何 `README.md`**）
+### 0.1 远端仓库布局（ModelScope 开源语料 + HuggingFace 预编译缓存）
+- **ModelScope 开源数据集**：[`AppleIsMyName/loopmind-datasets`](https://www.modelscope.cn/datasets/AppleIsMyName/loopmind-datasets)
+  - `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet`：中英双语高质量预训练语料（保留完整文档与 `char_len`）
+  - `posttrain/{sft,dpo,rl}/*.parquet`：监督微调、偏好对齐与可验证奖励题库
+  - `tokenizers/bpe_49k/`：`49,152` BPE 词表（`0..7` 核心特殊词 + `49088..49151` 64 预留原子槽位）
+- **HuggingFace 预编译训练缓存**：[`applewen/loopmind-datasets`](https://huggingface.co/datasets/applewen/loopmind-datasets)
+  - `compiled/bpe_49k/pretrain/bucket_000 .. bucket_008/` 与 `bucket_64k_000 .. bucket_64k_001/`：Stage 1A / 1B / 1C `runs_u32` 分桶
+  - `compiled/bpe_49k/posttrain/`：预分词后训练缓存（`sft_{train,val}.jsonl` `16K`、`grpo_{train,val}.jsonl` RLVR、`dpo_{train,val}.jsonl` `4K`、`manifest.json`）
+  - `tokenizers/bpe_49k/` 与根级 `manifest.json`（完整索引见 [`doc/DATA_LAYOUT.md`](DATA_LAYOUT.md)）
+- **HuggingFace 模型权重仓**：[`applewen/loopmind-ckpts`](https://huggingface.co/applewen/loopmind-ckpts)
   - 存放 `LoopMind-1.3B` Stage 1A / 1B / 1C / Stage 2 / Stage 3 / Stage 4 全量权重与训练日志。
 
 ### 0.2 依赖与环境变量
@@ -25,12 +26,14 @@ pip install -e ".[cloud]"
 # 强制本机数据与测试走 CPU
 $env:CUDA_VISIBLE_DEVICES="-1"
 
+$env:MODELSCOPE_TOKEN="ms-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+$env:MODELSCOPE_DATASET_REPO="AppleIsMyName/loopmind-datasets"
 $env:HF_TOKEN="hf_xxxxxxxxxxxxxxxxxxxxxxxx"
 $env:HF_DATASET_REPO="applewen/loopmind-datasets"
 $env:HF_CKPT_REPO="applewen/loopmind-ckpts"
 
-# 仅执行 colab_hub_train_ctl.py 时配置 h3-hub 凭据（无自动 CU 熔断）
-$env:H3_HUB_SSH_HOST="your-h3-hub-host"
+# 仅执行 colab_hub_train_ctl.py 时配置远端调度凭据
+$env:H3_HUB_SSH_HOST="your-hub-host"
 $env:H3_HUB_SSH_USER="root"
 $env:H3_HUB_SSH_PASS="your-ssh-pass"
 $env:H3_HUB_ADMIN_TOKEN="your-admin-token"
@@ -74,7 +77,7 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_dataset_hf.py `
 
 ## 2. Colab `G4 (96G)` / `H100 (80G)` 满速满显存 Stage 1 预训练接力
 
-`scripts/colab_hub_train_ctl.py`（以及云端 24/7 `supervisor.py`）自动完成：上传代码包 → 拉取 `tokenizer/` 与预打包桶（`--require-prepacked`）→ 生成运行时配置 → 断点续训并去重推送至 `HF_CKPT_REPO`（遵循用户要求，**不设自动 CU 熔断**）。
+`scripts/colab_hub_train_ctl.py` 可自动完成代码打包、拉取词表与预打包分桶（`--require-prepacked`）、生成运行时配置及断点续训同步。
 
 - **96 GB RTX PRO 6000 Blackwell 吞吐与显存优化**：Stage 1A 开启 `micro_batch_size: 16, grad_accum_steps: 4, grad_checkpoint: false, use_chunked_ce: true (4096), use_flash_causal_only: true, use_compile: true`，消除 Dynamo 图中断后实测达 **`~55K+ tok/s`**、显存占用 **`~85 GB / 96 GB`**。
 - **Stage 1B（3-Loop）与 Stage 1C（64K）** 根据激活显存按需开启 `grad_checkpoint: true`；**Stage 2/3/4 后训练强制 `use_flash_causal_only: false`**（使用 4D 变长 padding 掩码）。

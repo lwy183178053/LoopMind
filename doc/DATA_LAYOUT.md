@@ -1,10 +1,12 @@
-# LoopMind-1.3B（V1 唯一正式版）本地数据目录与 HuggingFace 阶段映射总览
+# LoopMind-1.3B 本地数据目录与开源仓库映射
 
-> **权威机器清单**：[`data/DATASET_MAP.json`](../data/DATASET_MAP.json)  
-> **安全与质量约定**：
-> 1. 公开权重仓 `applewen/loopmind-ckpts` 以及本地 `data/posttrain/` **严禁放置任何 `README.md` 文件**；公开数据仓 `applewen/loopmind-datasets` 仅放最小化纯 YAML `configs:` 头 `README.md`（正文留白）以解锁 HF 主页 Dataset Viewer 在线表格预览，并使用根级 `manifest.json` 记录全局清单。
-> 2. 所有后训练 JSONL 必须满足预移位因果对齐不变量 `labels[t] == input_ids[t+1]`（`bad_align == 0`），且**零模板 `<think>` 废话污染**（强模型真实 CoT 占比 `>= 85%`）。
-> 3. 所有脚本与文档严禁写入 HF Token、SSH 密码、Admin Token 或私有邮箱，认证仅读取环境变量 `HF_TOKEN` 或本地登录缓存。
+> **机器清单**：[`data/DATASET_MAP.json`](../data/DATASET_MAP.json)  
+> **数据组织约定**：
+> 1. **开源语料与训练缓存分离**：
+>    - **ModelScope [`AppleIsMyName/loopmind-datasets`](https://www.modelscope.cn/datasets/AppleIsMyName/loopmind-datasets)**：保存可读的 Zstd Parquet 语料（`pretrain/{zh_web,en_web,code,math_stem,wiki_books}/`、`posttrain/{sft,dpo,rl}/`）与分词器（`tokenizers/bpe_49k/`）。
+>    - **HuggingFace [`applewen/loopmind-datasets`](https://huggingface.co/datasets/applewen/loopmind-datasets)**：仅保存面向训练加速的预编译分桶与预分词缓存（`compiled/bpe_49k/{pretrain,posttrain}/`）及配套词表。
+> 2. **质量与长度处理**：`pretrain/` 保留完整未截断文档并附带 `char_len` 列，按需筛选长文档即可支持 4K / 64K / 128K 上下文；所有后训练 JSONL 满足因果移位对齐 `labels[t] == input_ids[t+1]`（`bad_align == 0`）。
+> 3. **安全约定**：所有脚本与文档均不包含 Token、密码或邮箱，认证通过环境变量（`HF_TOKEN` / `MODELSCOPE_TOKEN`）注入。
 
 ---
 
@@ -30,32 +32,30 @@ MyLLM/
 
 ---
 
-## 2. 训练阶段 ↔ 配置文件 ↔ 本地路径 ↔ HuggingFace 映射
+## 2. 训练阶段 ↔ 配置文件 ↔ 远端仓库映射
 
-**唯一正式版 `LoopMind-1.3B`（V1）** → HF 公开数据集仓 `applewen/loopmind-datasets`（**源数据 Zstd Parquet 与编译缓存分离**，支持 HF 主页 Dataset Viewer 直接浏览）：
-
-| 训练阶段 / 目录 | 配置文件 | 本地路径 | HF 仓库目录（`applewen/loopmind-datasets`） | 说明 |
+| 训练阶段 / 目录 | 配置文件 | ModelScope 开源语料（`AppleIsMyName/loopmind-datasets`） | HF 预编译缓存（`applewen/loopmind-datasets`） | 说明 |
 |---|---|---|---|---|
-| 通用预训练明文大库 | 可长期扩建 | 按需入库 (`scripts/ingest_corpus.py`) | `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet` | 人类可读 Zstd Parquet（含 22B 无损反解 + 未来新增） |
-| 词表库 | 全部阶段 | `data/tokenizer/` | `tokenizers/bpe_49k/` | 按算法+词表大小命名（`49,152` BPE，可横向加 `bpe_64k/` 等） |
-| Stage 1A (`4K` 1-Loop) | `configs/loopmind_1.3b_stage1a.yaml` | `data/bucket_000..004`（云端按需拉取） | `compiled/bpe_49k/pretrain/bucket_000..004` | `runs_u32` 加速缓存，`0 → 10B` |
-| Stage 1B (`4K` 3-Loop) | `configs/loopmind_1.3b_stage1b.yaml` | `data/bucket_005..008`（云端按需拉取） | `compiled/bpe_49k/pretrain/bucket_005..008` | `runs_u32` 加速缓存，`10B → 18B` |
-| Stage 1C (`64K` 退火) | `configs/loopmind_1.3b_stage1c_64k.yaml` | `data/bucket_64k_000..001`（云端按需拉取） | `compiled/bpe_49k/pretrain/bucket_64k_000..001` | `runs_u32` 加速缓存，`18B → 22B`（原生 64K） |
-| Stage 2 (`Full-Parameter SFT`) | `configs/loopmind_1.3b_posttrain.yaml` | `data/posttrain/sft_{train,val}.jsonl` | `posttrain/sft/*.parquet`（编译缓存：`compiled/bpe_49k/posttrain/`） | `16K` 全参解冻，`bad_align == 0` |
-| Stage 3 (`Full-Parameter GRPO`) | `configs/loopmind_1.3b_posttrain.yaml` | `data/posttrain/grpo_{train,val}.jsonl` | `posttrain/rl/*.parquet`（编译缓存：`compiled/bpe_49k/posttrain/`） | 数学/代码单测/工具调用确定性奖励 RLVR |
-| Stage 4 (`Full-Parameter DPO/SimPO`) | `configs/loopmind_1.3b_posttrain.yaml` | `data/posttrain/dpo_{train,val}.jsonl` | `posttrain/dpo/*.parquet`（编译缓存：`compiled/bpe_49k/posttrain/`） | `4K` 全参偏好对齐，`bad_align == 0` |
+| 预训练明文语料 | 通用 | `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet` | — | 中英双语高质量 Zstd Parquet，保留完整文档与 `char_len` |
+| 词表 | 全部阶段 | `tokenizers/bpe_49k/` | `tokenizers/bpe_49k/` | `49,152` Byte-Level BPE |
+| Stage 1A (`4K` 1-Loop) | `configs/loopmind_1.3b_stage1a.yaml` | `pretrain/*/*.parquet` | `compiled/bpe_49k/pretrain/bucket_000..004` | `runs_u32` 预编译分桶，`0 → 10B` |
+| Stage 1B (`4K` 3-Loop) | `configs/loopmind_1.3b_stage1b.yaml` | `pretrain/*/*.parquet` | `compiled/bpe_49k/pretrain/bucket_005..008` | `runs_u32` 预编译分桶，`10B → 18B` |
+| Stage 1C (`64K` 退火) | `configs/loopmind_1.3b_stage1c_64k.yaml` | `pretrain/*/*.parquet`（按 `char_len` 筛选长文） | `compiled/bpe_49k/pretrain/bucket_64k_000..001` | `runs_u32` 预编译分桶，`18B → 22B`（原生 64K） |
+| Stage 2 (`Full-Parameter SFT`) | `configs/loopmind_1.3b_posttrain.yaml` | `posttrain/sft/*.parquet` | `compiled/bpe_49k/posttrain/sft_{train,val}.jsonl` | `16K` 全参解冻，`bad_align == 0` |
+| Stage 3 (`Full-Parameter GRPO`) | `configs/loopmind_1.3b_posttrain.yaml` | `posttrain/rl/*.parquet` | `compiled/bpe_49k/posttrain/grpo_{train,val}.jsonl` | 数学/代码单测/工具调用可验证奖励 RLVR |
+| Stage 4 (`Full-Parameter DPO/SimPO`) | `configs/loopmind_1.3b_posttrain.yaml` | `posttrain/dpo/*.parquet` | `compiled/bpe_49k/posttrain/dpo_{train,val}.jsonl` | `4K` 全参偏好对齐，`bad_align == 0` |
 
 ---
 
 ## 3. 审计与同步命令
 
 ```powershell
-# 只读全量审计（因果移位、词表边界、GRPO 格式、零模板 <think>、零 README.md）
+# 只读全量审计（因果移位、词表边界、GRPO 格式与 manifest.json 完整性）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/audit_datasets.py --strict
 
-# 仅模拟校验上传计划（零网络）
+# 模拟校验上传计划（零网络）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --posttrain-dir data/posttrain --dry-run
 
-# 断点续传 posttrain/（SFT + GRPO + DPO）并校验远端无 README.md 且 buckets/* 原封不动
+# 同步预编译后训练数据至远端仓库
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --posttrain-dir data/posttrain --verify-remote
 ```

@@ -2,24 +2,28 @@
 """
 LoopMind Universal Corpus Ingestion, Posttrain Parquet Converter & Lossless 22B Bucket Decoder.
 
-Manages the canonical human-readable Parquet layout of `applewen/loopmind-datasets`:
-  - `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet`  (Zstd Parquet, schema-unified)
-  - `posttrain/{sft,dpo,rl}/train_*.parquet` & `val_*.parquet`      (Zstd Parquet, HF Viewer ready)
-  - `tokenizers/bpe_49k/`                                           (size-named tokenizers)
-  - `compiled/bpe_49k/{pretrain,posttrain}/`                        (accelerator binary/tokenized cache)
-  - `manifest.json` + YAML-only `README.md` (HF Dataset Viewer configs header, blank body)
+Manages the dual-hub LoopMind-1.3B (sole official V1) data layout:
+  1. **ModelScope (`AppleIsMyName/loopmind-datasets`) — Canonical Raw Zstd Parquet Corpus (NO `compiled/`)**:
+     - `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet`  (full untruncated docs with `char_len`)
+     - `posttrain/{sft,dpo,rl}/train_*.parquet` & `val_*.parquet`      (cleaned ZH/EN, zero refusal/other-LLM slop)
+     - `tokenizers/bpe_49k/`                                           (size-named tokenizers)
+     - `manifest.json` + ModelScope-spec `README.md` (YAML `configs:` + bilingual documentation)
+  2. **HuggingFace (`applewen/loopmind-datasets`) — Compiled Training Binaries ONLY**:
+     - `compiled/bpe_49k/{pretrain,posttrain}/`                        (accelerator uint16/runs_u32 & pretokenized cache)
+     - `tokenizers/bpe_49k/`                                           (paired BPE vocab for compiled binaries)
+     - `manifest.json` (clean V1 metadata, NO `README.md`, NO raw Parquet, NO `v2`)
 
 Examples:
-    # 1. Convert existing local posttrain raw JSONL + GRPO into standardized Zstd Parquet
-    python scripts/ingest_corpus.py build-posttrain --out-dir data/hf_v2_stage
+    # 1. Convert existing local posttrain raw JSONL + GRPO into cleaned Zstd Parquet
+    python scripts/ingest_corpus.py build-posttrain --out-dir data/corpus_stage
 
     # 2. Losslessly decode a compiled 49k pretrain bucket into 5 domain Zstd Parquet folders
     python scripts/ingest_corpus.py decode-bucket --bucket-dir data/bucket_000 --bucket-name bucket_000 \
-        --tokenizer data/tokenizer/tokenizer.json --out-dir data/hf_v2_stage/pretrain
+        --tokenizer data/tokenizer/tokenizer.json --out-dir data/corpus_stage/pretrain
 
-    # 3. Future corpus expansion: ingest any new JSONL / Parquet / TXT into the dataset repo
+    # 3. Future corpus expansion: ingest any new JSONL / Parquet / TXT into ModelScope
     python scripts/ingest_corpus.py ingest --stage pretrain --input my_new_docs.jsonl --source my_wiki \
-        --domain auto --out-dir data/hf_v2_stage --push
+        --domain auto --out-dir data/corpus_stage --hub modelscope --push
 """
 
 from __future__ import annotations
@@ -30,13 +34,26 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from myllm.data.corpus_hygiene import (  # noqa: E402
+    CorpusBloomDedup,
+    is_clean_posttrain_record,
+    is_clean_pretrain_document,
+    sanitize_source_tag,
+)
+
 DEFAULT_HF_DATASET_REPO = "applewen/loopmind-datasets"
+DEFAULT_MODELSCOPE_DATASET_REPO = "AppleIsMyName/loopmind-datasets"
 PRETRAIN_DOMAINS = ("zh_web", "en_web", "code", "math_stem", "wiki_books")
 
 # ---------------- Arrow Schemas (HF Dataset Viewer Native) ----------------
@@ -230,6 +247,128 @@ def render_hf_dataset_readme(*, include_pretrain: bool = True) -> str:
     return "\n".join(lines)
 
 
+def render_modelscope_dataset_readme(
+    *,
+    include_pretrain: bool = True,
+    stats: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Render concise public-facing ModelScope Dataset Card README.md with required YAML metadata.
+
+    Includes ModelScope's required `license` and `task` fields plus `configs` for Dataset Preview
+    and `MsDataset.load` compatibility (https://www.modelscope.cn/docs/datasets/guidance).
+    """
+    _ = stats  # kept for backward-compatible signature; public card stays concise
+    yaml_lines = [
+        "---",
+        "license: Apache License 2.0",
+        "task:",
+        "  - text-generation",
+        "task_categories:",
+        "  - text-generation",
+        "language:",
+        "  - zh",
+        "  - en",
+        "tags:",
+        "  - pretraining",
+        "  - sft",
+        "  - dpo",
+        "  - rl",
+        "  - bilingual",
+        "nlp:",
+        "  text-generation:",
+        "    language:",
+        "      - zh",
+        "      - en",
+        "configs:",
+    ]
+    if include_pretrain:
+        yaml_lines.extend(
+            [
+                "  - config_name: pretrain",
+                "    data_files:",
+                "      - split: zh_web",
+                "        path: pretrain/zh_web/*.parquet",
+                "      - split: en_web",
+                "        path: pretrain/en_web/*.parquet",
+                "      - split: code",
+                "        path: pretrain/code/*.parquet",
+                "      - split: math_stem",
+                "        path: pretrain/math_stem/*.parquet",
+                "      - split: wiki_books",
+                "        path: pretrain/wiki_books/*.parquet",
+            ]
+        )
+    yaml_lines.extend(
+        [
+            "  - config_name: sft",
+            "    default: true",
+            "    data_files:",
+            "      - split: train",
+            "        path: posttrain/sft/train_*.parquet",
+            "      - split: validation",
+            "        path: posttrain/sft/val_*.parquet",
+            "  - config_name: dpo",
+            "    data_files:",
+            "      - split: train",
+            "        path: posttrain/dpo/train_*.parquet",
+            "      - split: validation",
+            "        path: posttrain/dpo/val_*.parquet",
+            "  - config_name: rl",
+            "    data_files:",
+            "      - split: train",
+            "        path: posttrain/rl/train_*.parquet",
+            "      - split: validation",
+            "        path: posttrain/rl/val_*.parquet",
+            "---",
+        ]
+    )
+
+    body = """# LoopMind Datasets
+
+面向大语言模型训练的中英双语开源数据集（Zstd Parquet 格式），包含 **预训练（Pretrain）**、**后训练（SFT / DPO / RL）** 与 **分词器（Tokenizers）**。
+
+## 目录结构
+
+- `pretrain/`：中英双语高质量预训练语料（保留完整文档与 `char_len` 长度列）
+  - `zh_web/`：中文网页与行业知识
+  - `en_web/`：英文网页与教育语料
+  - `code/`：多语言源码与编程教程
+  - `math_stem/`：数学推理、LaTeX 与理工科文献
+  - `wiki_books/`：中英维基百科与公版书籍
+- `posttrain/`：指令微调与对齐数据
+  - `sft/`：监督微调对话数据（含推理链、多轮对话与工具调用）
+  - `dpo/`：偏好对齐数据（`chosen` / `rejected`）
+  - `rl/`：可验证奖励题库（数学、代码与工具调用）
+- `tokenizers/bpe_49k/`：49,152 词表 Byte-Level BPE 分词器
+
+## 字段说明
+
+| 子集 | 主要字段 |
+|---|---|
+| `pretrain` | `id`, `text`, `domain`, `lang`, `char_len`, `token_len`, `source` |
+| `sft` | `id`, `messages` (`[{role, content}]`), `domain`, `source`, `category`, `has_thinking`, `has_tools`, `turn_count`, `char_len` |
+| `dpo` | `id`, `prompt`, `prompt_text`, `chosen`, `rejected`, `domain`, `source` |
+| `rl` | `id`, `domain`, `source`, `prompt`, `prompt_text`, `ground_truth`, `verifier_json` |
+
+## 使用示例
+
+```python
+from modelscope.msdatasets import MsDataset
+
+# 加载 SFT 训练集
+ds_sft = MsDataset.load("AppleIsMyName/loopmind-datasets", subset_name="sft", split="train")
+
+# 流式加载预训练分片（可按 char_len 筛选长文本）
+ds_zh = MsDataset.load("AppleIsMyName/loopmind-datasets", subset_name="pretrain", split="zh_web", use_streaming=True)
+```
+
+## 许可协议
+
+Apache License 2.0
+"""
+    return "\n".join(yaml_lines) + "\n\n" + body
+
+
 # ---------------- Helpers ----------------
 
 def _normalize_messages(raw: Any) -> List[Dict[str, str]]:
@@ -348,11 +487,21 @@ def _classify_dpo_domain(source: str, category: str) -> str:
 def build_posttrain_parquet(
     posttrain_dir: Path,
     out_dir: Path,
+    *,
+    apply_hygiene: bool = True,
 ) -> Dict[str, Any]:
-    """Convert `data/posttrain/raw/` + `grpo_*.jsonl` into standardized Zstd Parquet shards."""
+    """Convert `data/posttrain/raw/` + `grpo_*.jsonl` into cleaned Zstd Parquet shards."""
     raw_dir = posttrain_dir / "raw"
     pt_out = out_dir / "posttrain"
-    summary: Dict[str, Any] = {"sft": {}, "dpo": {}, "rl": {}}
+    summary: Dict[str, Any] = {"sft": {}, "dpo": {}, "rl": {}, "dropped": Counter()}
+
+    def _keep(stage: str, row: Dict[str, Any]) -> bool:
+        if not apply_hygiene:
+            return True
+        ok, reason = is_clean_posttrain_record(stage=stage, record=row)
+        if not ok:
+            summary["dropped"][f"{stage}:{reason}"] += 1
+        return ok
 
     # 1) SFT Train & Val
     sft_buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -364,23 +513,23 @@ def build_posttrain_parquet(
                     continue
                 obj = json.loads(line)
                 msgs = _normalize_messages(obj.get("messages"))
-                src = str(obj.get("source") or "unknown")
-                cat = str(obj.get("category") or obj.get("scenario") or "")
+                src = sanitize_source_tag(str(obj.get("source") or "unknown"))
+                cat = sanitize_source_tag(str(obj.get("category") or obj.get("scenario") or "")) if (obj.get("category") or obj.get("scenario")) else ""
                 dom = _classify_sft_domain(src, cat)
                 full_txt = "".join(m["content"] for m in msgs)
-                sft_buckets[dom].append(
-                    {
-                        "id": f"sft_tr_{idx:06d}",
-                        "messages": msgs,
-                        "domain": dom,
-                        "source": src,
-                        "category": cat,
-                        "has_thinking": ("<think>" in full_txt),
-                        "has_tools": ("<tool_call>" in full_txt or "<tool_response>" in full_txt),
-                        "turn_count": sum(1 for m in msgs if m["role"] == "assistant"),
-                        "char_len": len(full_txt),
-                    }
-                )
+                rec = {
+                    "id": f"sft_tr_{idx:06d}",
+                    "messages": msgs,
+                    "domain": dom,
+                    "source": src,
+                    "category": cat,
+                    "has_thinking": ("<think>" in full_txt),
+                    "has_tools": ("<tool_call>" in full_txt or "<tool_response>" in full_txt),
+                    "turn_count": sum(1 for m in msgs if m["role"] == "assistant"),
+                    "char_len": len(full_txt),
+                }
+                if _keep("sft", rec):
+                    sft_buckets[dom].append(rec)
         for dom, rows in sorted(sft_buckets.items()):
             summary["sft"][f"train_{dom}"] = _write_parquet_sharded(
                 rows, SFT_SCHEMA, pt_out / "sft", f"train_{dom}", max_rows_per_shard=60000
@@ -395,23 +544,23 @@ def build_posttrain_parquet(
                     continue
                 obj = json.loads(line)
                 msgs = _normalize_messages(obj.get("messages"))
-                src = str(obj.get("source") or "unknown")
-                cat = str(obj.get("category") or obj.get("scenario") or "")
+                src = sanitize_source_tag(str(obj.get("source") or "unknown"))
+                cat = sanitize_source_tag(str(obj.get("category") or obj.get("scenario") or "")) if (obj.get("category") or obj.get("scenario")) else ""
                 dom = _classify_sft_domain(src, cat)
                 full_txt = "".join(m["content"] for m in msgs)
-                val_rows.append(
-                    {
-                        "id": f"sft_va_{idx:06d}",
-                        "messages": msgs,
-                        "domain": dom,
-                        "source": src,
-                        "category": cat,
-                        "has_thinking": ("<think>" in full_txt),
-                        "has_tools": ("<tool_call>" in full_txt or "<tool_response>" in full_txt),
-                        "turn_count": sum(1 for m in msgs if m["role"] == "assistant"),
-                        "char_len": len(full_txt),
-                    }
-                )
+                rec = {
+                    "id": f"sft_va_{idx:06d}",
+                    "messages": msgs,
+                    "domain": dom,
+                    "source": src,
+                    "category": cat,
+                    "has_thinking": ("<think>" in full_txt),
+                    "has_tools": ("<tool_call>" in full_txt or "<tool_response>" in full_txt),
+                    "turn_count": sum(1 for m in msgs if m["role"] == "assistant"),
+                    "char_len": len(full_txt),
+                }
+                if _keep("sft", rec):
+                    val_rows.append(rec)
         summary["sft"]["val_sft"] = _write_parquet_sharded(val_rows, SFT_SCHEMA, pt_out / "sft", "val_sft")
 
     # 2) DPO Train & Val
@@ -424,20 +573,20 @@ def build_posttrain_parquet(
                     continue
                 obj = json.loads(line)
                 p_msgs = _normalize_messages(obj.get("prompt"))
-                src = str(obj.get("source") or "unknown")
+                src = sanitize_source_tag(str(obj.get("source") or "unknown"))
                 cat = str(obj.get("dpo_category") or obj.get("category") or "")
                 dom = _classify_dpo_domain(src, cat)
-                dpo_buckets[dom].append(
-                    {
-                        "id": f"dpo_tr_{idx:06d}",
-                        "prompt": p_msgs,
-                        "prompt_text": _messages_to_text(p_msgs),
-                        "chosen": str(obj.get("chosen") or ""),
-                        "rejected": str(obj.get("rejected") or ""),
-                        "domain": dom,
-                        "source": src,
-                    }
-                )
+                rec = {
+                    "id": f"dpo_tr_{idx:06d}",
+                    "prompt": p_msgs,
+                    "prompt_text": _messages_to_text(p_msgs),
+                    "chosen": str(obj.get("chosen") or ""),
+                    "rejected": str(obj.get("rejected") or ""),
+                    "domain": dom,
+                    "source": src,
+                }
+                if _keep("dpo", rec):
+                    dpo_buckets[dom].append(rec)
         for dom, rows in sorted(dpo_buckets.items()):
             summary["dpo"][f"train_{dom}"] = _write_parquet_sharded(
                 rows, DPO_SCHEMA, pt_out / "dpo", f"train_{dom}"
@@ -452,20 +601,20 @@ def build_posttrain_parquet(
                     continue
                 obj = json.loads(line)
                 p_msgs = _normalize_messages(obj.get("prompt"))
-                src = str(obj.get("source") or "unknown")
+                src = sanitize_source_tag(str(obj.get("source") or "unknown"))
                 cat = str(obj.get("dpo_category") or obj.get("category") or "")
                 dom = _classify_dpo_domain(src, cat)
-                dpo_val_rows.append(
-                    {
-                        "id": f"dpo_va_{idx:06d}",
-                        "prompt": p_msgs,
-                        "prompt_text": _messages_to_text(p_msgs),
-                        "chosen": str(obj.get("chosen") or ""),
-                        "rejected": str(obj.get("rejected") or ""),
-                        "domain": dom,
-                        "source": src,
-                    }
-                )
+                rec = {
+                    "id": f"dpo_va_{idx:06d}",
+                    "prompt": p_msgs,
+                    "prompt_text": _messages_to_text(p_msgs),
+                    "chosen": str(obj.get("chosen") or ""),
+                    "rejected": str(obj.get("rejected") or ""),
+                    "domain": dom,
+                    "source": src,
+                }
+                if _keep("dpo", rec):
+                    dpo_val_rows.append(rec)
         summary["dpo"]["val_dpo"] = _write_parquet_sharded(dpo_val_rows, DPO_SCHEMA, pt_out / "dpo", "val_dpo")
 
     # 3) RL (GRPO / RLVR) Train & Val
@@ -482,17 +631,17 @@ def build_posttrain_parquet(
                 gt = obj.get("ground_truth")
                 if gt is None and isinstance(obj.get("verifier"), dict):
                     gt = obj["verifier"].get("answer") or obj["verifier"].get("expected") or ""
-                rl_buckets[dom].append(
-                    {
-                        "id": str(obj.get("id") or f"rl_tr_{dom}_{idx:05d}"),
-                        "domain": dom,
-                        "source": str(obj.get("source") or "unknown"),
-                        "prompt": p_msgs,
-                        "prompt_text": _messages_to_text(p_msgs),
-                        "ground_truth": str(gt or ""),
-                        "verifier_json": json.dumps(obj.get("verifier") or {}, ensure_ascii=False),
-                    }
-                )
+                rec = {
+                    "id": str(obj.get("id") or f"rl_tr_{dom}_{idx:05d}"),
+                    "domain": dom,
+                    "source": sanitize_source_tag(str(obj.get("source") or "unknown")),
+                    "prompt": p_msgs,
+                    "prompt_text": _messages_to_text(p_msgs),
+                    "ground_truth": str(gt or ""),
+                    "verifier_json": json.dumps(obj.get("verifier") or {}, ensure_ascii=False),
+                }
+                if _keep("rl", rec):
+                    rl_buckets[dom].append(rec)
         for dom, rows in sorted(rl_buckets.items()):
             summary["rl"][f"train_{dom}"] = _write_parquet_sharded(
                 rows, RL_SCHEMA, pt_out / "rl", f"train_{dom}"
@@ -511,19 +660,20 @@ def build_posttrain_parquet(
                 gt = obj.get("ground_truth")
                 if gt is None and isinstance(obj.get("verifier"), dict):
                     gt = obj["verifier"].get("answer") or obj["verifier"].get("expected") or ""
-                rl_val_rows.append(
-                    {
-                        "id": str(obj.get("id") or f"rl_va_{dom}_{idx:05d}"),
-                        "domain": dom,
-                        "source": str(obj.get("source") or "unknown"),
-                        "prompt": p_msgs,
-                        "prompt_text": _messages_to_text(p_msgs),
-                        "ground_truth": str(gt or ""),
-                        "verifier_json": json.dumps(obj.get("verifier") or {}, ensure_ascii=False),
-                    }
-                )
+                rec = {
+                    "id": str(obj.get("id") or f"rl_va_{dom}_{idx:05d}"),
+                    "domain": dom,
+                    "source": sanitize_source_tag(str(obj.get("source") or "unknown")),
+                    "prompt": p_msgs,
+                    "prompt_text": _messages_to_text(p_msgs),
+                    "ground_truth": str(gt or ""),
+                    "verifier_json": json.dumps(obj.get("verifier") or {}, ensure_ascii=False),
+                }
+                if _keep("rl", rec):
+                    rl_val_rows.append(rec)
         summary["rl"]["val_rl"] = _write_parquet_sharded(rl_val_rows, RL_SCHEMA, pt_out / "rl", "val_rl")
 
+    summary["dropped"] = dict(summary["dropped"])
     return summary
 
 
@@ -539,6 +689,8 @@ def decode_compiled_bucket(
     pad_id: int = 0,
     shard_target_chars: int = 260_000_000,
     decode_batch_size: int = 4096,
+    apply_hygiene: bool = False,
+    dedup: Optional[CorpusBloomDedup] = None,
 ) -> Dict[str, Any]:
     """Losslessly decode a compiled uint16 bucket along exact EOS boundaries into 5 domain Parquet dirs."""
     from tokenizers import Tokenizer
@@ -559,6 +711,7 @@ def decode_compiled_bucket(
     dom_stats: Dict[str, Dict[str, int]] = {
         d: {"docs": 0, "tokens": 0, "chars": 0, "shards": 0, "bytes": 0} for d in PRETRAIN_DOMAINS
     }
+    dropped_counts: Counter[str] = Counter()
 
     def _flush_domain(dom: str) -> None:
         rows = dom_rows[dom]
@@ -588,6 +741,14 @@ def decode_compiled_bucket(
             if not txt:
                 continue
             dom, lang = classify_pretrain_domain(txt)
+            if apply_hygiene:
+                ok, reason = is_clean_pretrain_document(txt, is_code=(dom == "code"))
+                if not ok:
+                    dropped_counts[reason] += 1
+                    continue
+            if dedup is not None and not dedup.check_and_add(txt):
+                dropped_counts["duplicate"] += 1
+                continue
             clen = len(txt)
             dom_rows[dom].append(
                 {
@@ -652,6 +813,7 @@ def decode_compiled_bucket(
         "total_input_tokens": total_tokens,
         "total_docs": doc_counter,
         "domains": dom_stats,
+        "dropped": dict(dropped_counts),
     }
 
 
@@ -686,9 +848,14 @@ def ingest_new_corpus(
     domain: str = "auto",
     split: str = "train",
     shard_tag: Optional[str] = None,
+    apply_hygiene: bool = True,
+    dedup: Optional[CorpusBloomDedup] = None,
 ) -> Dict[str, Any]:
     """Ingest arbitrary new JSONL/Parquet/TXT files into the canonical LoopMind Parquet layout."""
-    tag = shard_tag or hashlib.sha1(f"{source}_{split}".encode("utf-8")).hexdigest()[:8]
+    clean_source = sanitize_source_tag(source)
+    tag = shard_tag or hashlib.sha1(f"{clean_source}_{split}".encode("utf-8")).hexdigest()[:8]
+    dropped: Counter[str] = Counter()
+
     if stage == "pretrain":
         buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         idx = 0
@@ -704,24 +871,32 @@ def ingest_new_corpus(
                         raise ValueError(f"Invalid pretrain domain {domain!r}; choose from {PRETRAIN_DOMAINS}")
                     dom = domain
                     _, lang = classify_pretrain_domain(txt)
+                if apply_hygiene:
+                    ok, reason = is_clean_pretrain_document(txt, is_code=(dom == "code"))
+                    if not ok:
+                        dropped[reason] += 1
+                        continue
+                if dedup is not None and not dedup.check_and_add(txt):
+                    dropped["duplicate"] += 1
+                    continue
                 buckets[dom].append(
                     {
-                        "id": f"{source}_{tag}_{idx:08d}",
+                        "id": f"{clean_source}_{tag}_{idx:08d}",
                         "text": txt,
                         "domain": dom,
                         "lang": str(rec.get("lang") or lang),
                         "char_len": len(txt),
                         "token_len": int(rec.get("token_len") or 0),
-                        "source": str(rec.get("source") or source),
+                        "source": sanitize_source_tag(str(rec.get("source") or clean_source)),
                     }
                 )
                 idx += 1
         written = {}
         for dom, rows in buckets.items():
             written[dom] = _write_parquet_sharded(
-                rows, PRETRAIN_SCHEMA, out_dir / "pretrain" / dom, f"{source}_{tag}"
+                rows, PRETRAIN_SCHEMA, out_dir / "pretrain" / dom, f"{clean_source}_{tag}"
             )
-        return {"stage": "pretrain", "total_rows": idx, "shards": written}
+        return {"stage": "pretrain", "total_rows": idx, "shards": written, "dropped": dict(dropped)}
 
     if stage == "sft":
         rows_out: List[Dict[str, Any]] = []
@@ -733,23 +908,27 @@ def ingest_new_corpus(
                     continue
                 full_txt = "".join(m["content"] for m in msgs)
                 dom = domain if domain != "auto" else "general_cot"
-                rows_out.append(
-                    {
-                        "id": f"sft_{tag}_{idx:06d}",
-                        "messages": msgs,
-                        "domain": dom,
-                        "source": str(rec.get("source") or source),
-                        "category": str(rec.get("category") or ""),
-                        "has_thinking": ("<think>" in full_txt),
-                        "has_tools": ("<tool_call>" in full_txt or "<tool_response>" in full_txt),
-                        "turn_count": sum(1 for m in msgs if m["role"] == "assistant"),
-                        "char_len": len(full_txt),
-                    }
-                )
+                row = {
+                    "id": f"sft_{tag}_{idx:06d}",
+                    "messages": msgs,
+                    "domain": dom,
+                    "source": sanitize_source_tag(str(rec.get("source") or clean_source)),
+                    "category": str(rec.get("category") or ""),
+                    "has_thinking": ("<think>" in full_txt),
+                    "has_tools": ("<tool_call>" in full_txt or "<tool_response>" in full_txt),
+                    "turn_count": sum(1 for m in msgs if m["role"] == "assistant"),
+                    "char_len": len(full_txt),
+                }
+                if apply_hygiene:
+                    ok, reason = is_clean_posttrain_record(stage="sft", record=row)
+                    if not ok:
+                        dropped[reason] += 1
+                        continue
+                rows_out.append(row)
                 idx += 1
-        prefix = f"{'val' if split == 'validation' else 'train'}_{source}_{tag}"
+        prefix = f"{'val' if split == 'validation' else 'train'}_{clean_source}_{tag}"
         shards = _write_parquet_sharded(rows_out, SFT_SCHEMA, out_dir / "posttrain" / "sft", prefix)
-        return {"stage": "sft", "total_rows": idx, "shards": shards}
+        return {"stage": "sft", "total_rows": idx, "shards": shards, "dropped": dict(dropped)}
 
     if stage == "dpo":
         rows_out = []
@@ -759,21 +938,25 @@ def ingest_new_corpus(
                 p_msgs = _normalize_messages(rec.get("prompt"))
                 if not p_msgs:
                     continue
-                rows_out.append(
-                    {
-                        "id": f"dpo_{tag}_{idx:06d}",
-                        "prompt": p_msgs,
-                        "prompt_text": _messages_to_text(p_msgs),
-                        "chosen": str(rec.get("chosen") or ""),
-                        "rejected": str(rec.get("rejected") or ""),
-                        "domain": domain if domain != "auto" else "general",
-                        "source": str(rec.get("source") or source),
-                    }
-                )
+                row = {
+                    "id": f"dpo_{tag}_{idx:06d}",
+                    "prompt": p_msgs,
+                    "prompt_text": _messages_to_text(p_msgs),
+                    "chosen": str(rec.get("chosen") or ""),
+                    "rejected": str(rec.get("rejected") or ""),
+                    "domain": domain if domain != "auto" else "general",
+                    "source": sanitize_source_tag(str(rec.get("source") or clean_source)),
+                }
+                if apply_hygiene:
+                    ok, reason = is_clean_posttrain_record(stage="dpo", record=row)
+                    if not ok:
+                        dropped[reason] += 1
+                        continue
+                rows_out.append(row)
                 idx += 1
-        prefix = f"{'val' if split == 'validation' else 'train'}_{source}_{tag}"
+        prefix = f"{'val' if split == 'validation' else 'train'}_{clean_source}_{tag}"
         shards = _write_parquet_sharded(rows_out, DPO_SCHEMA, out_dir / "posttrain" / "dpo", prefix)
-        return {"stage": "dpo", "total_rows": idx, "shards": shards}
+        return {"stage": "dpo", "total_rows": idx, "shards": shards, "dropped": dict(dropped)}
 
     if stage == "rl":
         rows_out = []
@@ -784,21 +967,25 @@ def ingest_new_corpus(
                 if not p_msgs:
                     continue
                 dom = str(rec.get("domain") or (domain if domain != "auto" else "math")).lower()
-                rows_out.append(
-                    {
-                        "id": str(rec.get("id") or f"rl_{tag}_{idx:06d}"),
-                        "domain": dom,
-                        "source": str(rec.get("source") or source),
-                        "prompt": p_msgs,
-                        "prompt_text": _messages_to_text(p_msgs),
-                        "ground_truth": str(rec.get("ground_truth") or ""),
-                        "verifier_json": json.dumps(rec.get("verifier") or {}, ensure_ascii=False),
-                    }
-                )
+                row = {
+                    "id": str(rec.get("id") or f"rl_{tag}_{idx:06d}"),
+                    "domain": dom,
+                    "source": sanitize_source_tag(str(rec.get("source") or clean_source)),
+                    "prompt": p_msgs,
+                    "prompt_text": _messages_to_text(p_msgs),
+                    "ground_truth": str(rec.get("ground_truth") or ""),
+                    "verifier_json": json.dumps(rec.get("verifier") or {}, ensure_ascii=False),
+                }
+                if apply_hygiene:
+                    ok, reason = is_clean_posttrain_record(stage="rl", record=row)
+                    if not ok:
+                        dropped[reason] += 1
+                        continue
+                rows_out.append(row)
                 idx += 1
-        prefix = f"{'val' if split == 'validation' else 'train'}_{source}_{tag}"
+        prefix = f"{'val' if split == 'validation' else 'train'}_{clean_source}_{tag}"
         shards = _write_parquet_sharded(rows_out, RL_SCHEMA, out_dir / "posttrain" / "rl", prefix)
-        return {"stage": "rl", "total_rows": idx, "shards": shards}
+        return {"stage": "rl", "total_rows": idx, "shards": shards, "dropped": dict(dropped)}
 
     raise ValueError(f"Unsupported stage: {stage!r}")
 
@@ -825,11 +1012,13 @@ def main() -> None:
     p_ing.add_argument("--domain", type=str, default="auto")
     p_ing.add_argument("--split", choices=["train", "validation"], default="train")
     p_ing.add_argument("--shard-tag", type=str, default=None)
-    p_ing.add_argument("--push", action="store_true", help="Upload output directory to HF dataset repo.")
-    p_ing.add_argument("--repo-id", type=str, default=DEFAULT_HF_DATASET_REPO)
+    p_ing.add_argument("--push", action="store_true", help="Upload output directory to ModelScope or HF dataset repo.")
+    p_ing.add_argument("--hub", choices=["modelscope", "hf"], default="modelscope")
+    p_ing.add_argument("--repo-id", type=str, default=None)
 
-    p_rm = sub.add_parser("render-readme", help="Write minimal YAML-only README.md for HF Dataset Viewer.")
+    p_rm = sub.add_parser("render-readme", help="Write dataset card README.md (ModelScope or HF YAML).")
     p_rm.add_argument("--out", type=Path, required=True)
+    p_rm.add_argument("--hub", choices=["modelscope", "hf"], default="modelscope")
     p_rm.add_argument("--no-pretrain", action="store_true")
 
     args = parser.parse_args()
@@ -852,23 +1041,46 @@ def main() -> None:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if args.push:
             import os
-            from huggingface_hub import HfApi
 
-            tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
-            if not tok:
-                raise SystemExit("HF_TOKEN env var required for --push")
-            api = HfApi(token=tok)
             sub_dir = "pretrain" if args.stage == "pretrain" else "posttrain"
-            api.upload_folder(
-                folder_path=str(args.out_dir / sub_dir),
-                path_in_repo=sub_dir,
-                repo_id=args.repo_id,
-                repo_type="dataset",
-                commit_message=f"Ingest {args.stage} ({args.source})",
-            )
-            print(f"[ingest] Pushed {sub_dir}/ to {args.repo_id}")
+            if args.hub == "modelscope":
+                from modelscope.hub.api import HubApi
+
+                tok = os.environ.get("MODELSCOPE_TOKEN") or os.environ.get("MODELSCOPE_API_TOKEN")
+                if not tok:
+                    raise SystemExit("MODELSCOPE_TOKEN env var required for --hub modelscope --push")
+                repo_id = args.repo_id or DEFAULT_MODELSCOPE_DATASET_REPO
+                api = HubApi()
+                api.login(tok)
+                api.upload_folder(
+                    repo_id=repo_id,
+                    folder_path=str(args.out_dir / sub_dir),
+                    path_in_repo=sub_dir,
+                    repo_type="dataset",
+                    commit_message=f"Ingest {args.stage} ({args.source})",
+                )
+                print(f"[ingest] Pushed {sub_dir}/ to ModelScope {repo_id}")
+            else:
+                from huggingface_hub import HfApi
+
+                tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+                if not tok:
+                    raise SystemExit("HF_TOKEN env var required for --hub hf --push")
+                repo_id = args.repo_id or DEFAULT_HF_DATASET_REPO
+                api = HfApi(token=tok)
+                api.upload_folder(
+                    folder_path=str(args.out_dir / sub_dir),
+                    path_in_repo=sub_dir,
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    commit_message=f"Ingest {args.stage} ({args.source})",
+                )
+                print(f"[ingest] Pushed {sub_dir}/ to HF {repo_id}")
     elif args.cmd == "render-readme":
-        args.out.write_text(render_hf_dataset_readme(include_pretrain=not args.no_pretrain), encoding="utf-8")
+        if args.hub == "modelscope":
+            args.out.write_text(render_modelscope_dataset_readme(include_pretrain=not args.no_pretrain), encoding="utf-8")
+        else:
+            args.out.write_text(render_hf_dataset_readme(include_pretrain=not args.no_pretrain), encoding="utf-8")
         print(f"[render-readme] Wrote {args.out}")
 
 

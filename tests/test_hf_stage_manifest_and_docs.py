@@ -391,6 +391,9 @@ def test_mocked_push_posttrain_stage_dataset_preserves_buckets_and_verifies_remo
         "scripts/push_stage_datasets_hf.py",
         "scripts/push_dataset_hf.py",
         "scripts/colab_hub_train_ctl.py",
+        "scripts/ingest_corpus.py",
+        "scripts/curate_corpus_modelscope.py",
+        "src/myllm/data/corpus_hygiene.py",
         "data/DATASET_MAP.json",
         "doc/DATA_LAYOUT.md",
         "doc/TRAINING_AND_DATA_WORKFLOW.md",
@@ -401,9 +404,14 @@ def test_zero_secrets_in_upload_scripts_and_manifests(rel_path: str) -> None:
     assert path.is_file(), f"Missing expected file: {path}"
     text = path.read_text(encoding="utf-8")
 
-    # Allow documentation placeholder hf_xxxx... only if literally repeated 'x'
+    # Allow documentation placeholder hf_xxxx... / ms-xxxx... only if literally repeated 'x'
     hf_tokens = [t for t in re.findall(r"hf_[A-Za-z0-9]{8,}", text) if set(t[3:]) != {"x"}]
     assert not hf_tokens, f"Found HF token literal in {rel_path}: {hf_tokens}"
+
+    ms_tokens = [
+        t for t in re.findall(r"ms-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", text)
+    ]
+    assert not ms_tokens, f"Found ModelScope token literal in {rel_path}: {ms_tokens}"
 
     emails = re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
     assert not emails, f"Found email literal in {rel_path}: {emails}"

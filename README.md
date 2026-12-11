@@ -56,7 +56,7 @@
 | **全量数据工程（`22B` + 后训练包）** | ✅ 已完成并严格审计 | `49,152` BPE 词表、`22B` 预训练 `11` 桶（`runs_u32`）、统一后训练包（`161,544` SFT / `3,733` GRPO / `15,799` DPO），`bad_align == 0`、零模板 `<think>` 污染 |
 | **四阶段全参训练器与调度** | ✅ 已完成并单测 | Stage 1 Pretrain、Stage 2 Full SFT、Stage 3 Full GRPO/RLVR（`generate_group` 并行静态 KV 加速）、Stage 4 Full DPO/SimPO 与 `colab_hub_train_ctl.py` 均已就绪 |
 | **服务生态与 HF 导出** | ✅ 已完成并单测 | 零 CDN WebUI（`web/`）、OpenAI `/v1/chat/completions`（流式 `reasoning_content` + `tool_calls`）、EvalScope 脚本、独立 HF `AutoModelForCausalLM` 导出已完备 |
-| **Stage 1A 云端预训练（`0 → 10B`）** | 🔄 云端训练中 | 正在云端 **`RTX PRO 6000 Blackwell (96 GB)`** 上运行（`mb=16, ga=4, flash=1, compile=1` 实测吞吐 **`~55K+ tok/s`**，显存 **`~85 GB / 96 GB`**） |
+| **Stage 1A 预训练（`0 → 10B`）** | 🔄 训练中 | 正在云端 GPU 持续推进 Stage 1A（`4K`, `1-Loop`, `use_chunked_ce=true`, `use_compile=true`） |
 | **Stage 1B–4 训练与 EvalScope 跑分** | ⏳ 待接力完成 | 随 Stage 1A 收敛后依次接力 Stage 1B（`68,647`）→ Stage 1C（`64K`）→ Stage 2/3/4 全参后训练，并在全部完成后运行真实 EvalScope 客观评测 |
 
 ---
@@ -154,7 +154,7 @@
 | **上下文与输出上限** | 原生 **`65,536 (64K)`** (`rope_theta=2000000.0`, `yarn_original=65536`) → YaRN `2×` **`131,072 (128K)`**；输出三档预设 **`4K / 8K / 16K`** |
 | **关键性能开关** | `use_chunked_ce: true`（Stage 1 全程）；`use_flash_causal_only: true` 仅用于全块因果预训练（**Stage 2/3/4 后训练强制 `false`**）；`torch.compile` 零图中断 |
 | **本地 RTX 5070 12G 推理** | BF16 权重 **`~2.6 GB`**，`64K` 推理总占 **`~4.1 GB`**，YaRN `2×` **`128K`** 总占 **`~5.6 GB`** |
-| **HF 仓库（公开且严禁 `README.md`）** | 数据集仓 `applewen/loopmind-datasets`（`22B` 49K 分桶 + `posttrain/`）；权重仓 `applewen/loopmind-ckpts`（`data/posttrain/` 与公开仓均严禁放置任何 `README.md`） |
+| **开源数据集与权重** | **ModelScope 数据集**：[`AppleIsMyName/loopmind-datasets`](https://www.modelscope.cn/datasets/AppleIsMyName/loopmind-datasets)（`pretrain/{zh_web,en_web,code,math_stem,wiki_books}`, `posttrain/{sft,dpo,rl}`, `tokenizers/bpe_49k`）；**HuggingFace 训练缓存与权重**：[`applewen/loopmind-datasets`](https://huggingface.co/datasets/applewen/loopmind-datasets) 与 [`applewen/loopmind-ckpts`](https://huggingface.co/applewen/loopmind-ckpts) |
 
 > **特殊 Token 规划（`src/myllm/data/tokenizer.py`）**：`0..7` 固定为 `<|pad|>`, `<|bos|>`, `<|eos|>`, `<|im_start|>`, `<|im_end|>`, `<|unk|>`, `<think>`, `</think>`；末尾 64 个预留原子槽位（`49088..49151`）覆盖 `<tool_call>` / `<tool_response>`、多模态视觉音频、搜索/代码 FIM 与文档引用符。
 
@@ -174,33 +174,31 @@ pip install -e ".[cloud]"
 $env:CUDA_VISIBLE_DEVICES="-1"; python -m pytest -q -ra
 ```
 
-### 2. 数据构建、严格审计与 HF 同步（`49,152` 词表，严禁 `README.md`）
+### 2. 数据构建、审计与同步（`49,152` 词表）
 
 ```powershell
-# 1. 本地 CPU 打包 22B 预训练分桶（或直接复用 HF 公开仓已打包的 11 个 49K 分桶）
+# 1. 本地 CPU 打包预训练分桶（或直接使用已构建的 49K 分桶）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_pretrain_buckets.py --buckets 0-4 --seq-len 4096 --out-root data
 
-# 2. 本地 CPU 组装统一后训练包 data/posttrain/（16K SFT + GRPO RLVR + 4K DPO，零模板 <think> 污染）
+# 2. 本地 CPU 组装统一后训练包 data/posttrain/（16K SFT + GRPO RLVR + 4K DPO）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_posttrain.py --out-dir data/posttrain --tokenizer-dir data/tokenizer
 
-# 3. 严格离线审计（验证 bad_align == 0、词表边界 49152、零禁词模板与零 README.md）
+# 3. 离线数据一致性审计（校验因果移位 bad_align == 0 与词表边界 49152）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/audit_datasets.py --strict
 
-# 4. 校验并断点续传 posttrain/ 至 HF（自动保留 buckets/* 与 tokenizer/ 原样不动，强制拦截任何 README.md）
+# 4. 校验并同步后训练数据至远端仓库
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --posttrain-dir data/posttrain --verify-remote
 ```
 
 ### 3. 四阶段全量训练（Stage 1A → 1B → 1C → Stage 2 SFT → Stage 3 GRPO → Stage 4 DPO）
 
-> **Checkpoint 目录映射说明**：`configs/default.yaml` 默认将权重读写路径指向 `checkpoints/`（如 `checkpoints/stage4/final`）；而 `configs/loopmind_1.3b_posttrain.yaml` 默认指向 `checkpoints_1.3b_64k/`（如 `checkpoints_1.3b_64k/stage1/final` → `checkpoints_1.3b_64k/stage4/final`）。拉取云端权重到本地推理时，可放至 `checkpoints/stage4/final`，或在命令中显式指定对应 `--config` 与 `--checkpoint`。
+> **Checkpoint 目录说明**：`configs/default.yaml` 默认指向 `checkpoints/`，`configs/loopmind_1.3b_posttrain.yaml` 默认指向 `checkpoints_1.3b_64k/`，也可在命令中显式指定 `--config` 与 `--checkpoint`。
 
-完整云端接力（含 Stage 1B `stable_end@68,647` 与 Stage 1C `64K` 退火）参数见 [**doc/TRAINING_AND_DATA_WORKFLOW.md**](doc/TRAINING_AND_DATA_WORKFLOW.md)，核心命令速览：
+完整四阶段配置与参数说明见 [**doc/TRAINING_AND_DATA_WORKFLOW.md**](doc/TRAINING_AND_DATA_WORKFLOW.md)，核心命令速览：
 
 ```powershell
-# Stage 1A（Colab 96G G4 / 80G H100，4K 1-loop，Buckets 0..4，止于 38,150 步）
-$env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
-  --accel G4 --fallback H100 --config configs/loopmind_1.3b_stage1a.yaml `
-  --buckets 0-4 --seq-len 4096 --max-steps 38150 --require-prepacked
+# Stage 1 预训练（4K 1-Loop -> 4K 3-Loop+MGAH -> 64K WSD 退火）
+python scripts/train_pretrain.py --config configs/loopmind_1.3b_stage1a.yaml --resume auto --max-steps 38150
 
 # Stage 2 Full-Parameter SFT（16K 全参解冻 + 8% Replay）
 python scripts/train_sft.py --config configs/loopmind_1.3b_posttrain.yaml --base-checkpoint checkpoints_1.3b_64k/stage1/final --resume auto
@@ -323,33 +321,35 @@ MyLLM/
 
 ### 3. 阶段数据集映射速览
 
-> 完整目录规范与校验规则见 [**doc/DATA_LAYOUT.md**](doc/DATA_LAYOUT.md) 与 [`data/DATASET_MAP.json`](data/DATASET_MAP.json)。
+> 完整目录结构与数据说明见 [**doc/DATA_LAYOUT.md**](doc/DATA_LAYOUT.md) 与 [`data/DATASET_MAP.json`](data/DATASET_MAP.json)。
 
-| 训练阶段 | 配置 | 本地数据路径 | HF 仓库目录（`applewen/loopmind-datasets`，Zstd Parquet + 词表编译缓存分离） |
+| 训练阶段 | 配置 | ModelScope 开源数据集（`AppleIsMyName/loopmind-datasets`） | HF 预编译缓存（`applewen/loopmind-datasets`） |
 |---|---|---|---|
-| **通用预训练明文** | 可长期扩建 | `scripts/ingest_corpus.py` 按需入库 | `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet`（HF 主页可在线浏览） |
-| **词表库** | 全部阶段 | `data/tokenizer/` (`49,152` BPE) | `tokenizers/bpe_49k/`（按词表大小命名，可扩展 `bpe_64k/` 等） |
-| **Stage 1A / 1B / 1C** | `loopmind_1.3b_stage1{a,b,c_64k}.yaml` | `bucket_000..008` (`4K`, 18B) + `bucket_64k_000..001` (`64K`, 4B) | `compiled/bpe_49k/pretrain/bucket_000..008`, `bucket_64k_000..001`（`22B` 显卡直读缓存） |
-| **Stage 2 (Full SFT)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/sft_{train,val}.jsonl` + `raw/sft_*` | `posttrain/sft/*.parquet`（预分词缓存：`compiled/bpe_49k/posttrain/`） |
-| **Stage 3 (Full GRPO)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/grpo_{train,val}.jsonl` | `posttrain/rl/*.parquet`（验证题库缓存：`compiled/bpe_49k/posttrain/`） |
-| **Stage 4 (Full DPO)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/dpo_{train,val}.jsonl` + `raw/dpo_*` | `posttrain/dpo/*.parquet`（预分词缓存：`compiled/bpe_49k/posttrain/`） |
+| **预训练语料** | 通用明文 | `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet`（含完整文档与 `char_len`） | — |
+| **词表** | 全部阶段 | `tokenizers/bpe_49k/`（`49,152` BPE） | `tokenizers/bpe_49k/` |
+| **Stage 1A / 1B / 1C** | `loopmind_1.3b_stage1{a,b,c_64k}.yaml` | `pretrain/*/*.parquet`（长上下文按 `char_len` 筛选） | `compiled/bpe_49k/pretrain/bucket_000..008`, `bucket_64k_000..001` |
+| **Stage 2 (Full SFT)** | `loopmind_1.3b_posttrain.yaml` | `posttrain/sft/*.parquet` | `compiled/bpe_49k/posttrain/sft_{train,val}.jsonl` |
+| **Stage 3 (Full GRPO)** | `loopmind_1.3b_posttrain.yaml` | `posttrain/rl/*.parquet` | `compiled/bpe_49k/posttrain/grpo_{train,val}.jsonl` |
+| **Stage 4 (Full DPO)** | `loopmind_1.3b_posttrain.yaml` | `posttrain/dpo/*.parquet` | `compiled/bpe_49k/posttrain/dpo_{train,val}.jsonl` |
 
 ---
 
 <a id="faq"></a>
-## ❓ 常见问题（FAQ）与工程笔记
+## ❓ 常见问题（FAQ）
 
 <details>
 <summary><b>Q1：为什么全流程坚持「零 LoRA/PEFT」的纯全量参数训练？</b></summary>
 
-LoopMind-1.3B 本身定位为 **1.3B 级端侧推理模型**，且内部深度耦合了 **Mini-Engram 静态哈希记忆表 + 循环核心权重 + MGAH ExitGate + 细粒度 MoE 路由**。在 SFT/GRPO/DPO 阶段全量解冻参数（同时冻结 MGAH EMA 与可选冻结参考模型），能够让路由、循环更新门与词表深度重塑推理风格，避免低秩适配器在长思考链与工具调用场景下的表达瓶颈。
+LoopMind-1.3B 定位为 **1.3B 级端侧推理模型**，内部耦合了 **Mini-Engram 静态哈希记忆表 + 循环核心权重 + MGAH ExitGate + 细粒度 MoE 路由**。在 SFT/GRPO/DPO 阶段全量解冻参数，能让路由、循环门控与词表深度协同适应长思考链与工具调用。
 
 </details>
 
 <details>
-<summary><b>Q2：<code>applewen/loopmind-datasets</code> 怎么做到既可在线预览又适合长期扩建？</b></summary>
+<summary><b>Q2：ModelScope 开源数据集如何组织？不同上下文长度（4K / 64K / 128K）如何处理？</b></summary>
 
-`applewen/loopmind-datasets` 将**人类可读的通用 Zstd Parquet 源数据**（`pretrain/{zh_web,en_web,code,math_stem,wiki_books}/`、`posttrain/{sft,dpo,rl}/`）、**按词表大小命名的分词器库**（`tokenizers/bpe_49k/`）与**按词表编译的二进制加速缓存**（`compiled/bpe_49k/`）物理分层，并仅在根部放一份极简纯 YAML `configs:` 头 `README.md`（正文留白）解锁 HF 主页 Dataset Viewer；而权重仓 `applewen/loopmind-ckpts` 与本地 `data/posttrain/` 依然严格保持零 `README.md`。
+1. **ModelScope [`AppleIsMyName/loopmind-datasets`](https://www.modelscope.cn/datasets/AppleIsMyName/loopmind-datasets)** 以 Zstd Parquet 保存中英双语 `pretrain/{zh_web,en_web,code,math_stem,wiki_books}`、`posttrain/{sft,dpo,rl}` 与 `tokenizers/bpe_49k`，便于在线浏览与跨词表复用。
+2. **完整文档与 `char_len` 长度筛选**：`pretrain/` 保存未截断原始文档并记录 `char_len`，无需按长度拆分目录；4K 阶段按 EOS 打包满块，64K/128K 长上下文阶段直接按 `char_len` 筛选或上采样书籍、论文与长代码文档即可。
+3. **HuggingFace [`applewen/loopmind-datasets`](https://huggingface.co/datasets/applewen/loopmind-datasets)** 仅存放面向训练加速的 `compiled/bpe_49k/` 二进制分桶与预分词缓存。
 
 </details>
 
