@@ -263,7 +263,13 @@ def render_modelscope_dataset_readme(
         "license: Apache License 2.0",
         "task:",
         "  - text-generation",
+        "tasks:",
+        "  - text-generation",
         "task_categories:",
+        "  - text-generation",
+        "domain:",
+        "  - nlp",
+        "text:",
         "  - text-generation",
         "language:",
         "  - zh",
@@ -274,27 +280,30 @@ def render_modelscope_dataset_readme(
         "  - dpo",
         "  - rl",
         "  - bilingual",
-        "nlp:",
-        "  text-generation:",
-        "    language:",
-        "      - zh",
-        "      - en",
         "configs:",
     ]
     if include_pretrain:
         yaml_lines.extend(
             [
-                "  - config_name: pretrain",
+                "  - config_name: pretrain_zh_web",
                 "    data_files:",
-                "      - split: zh_web",
+                "      - split: train",
                 "        path: pretrain/zh_web/*.parquet",
-                "      - split: en_web",
+                "  - config_name: pretrain_en_web",
+                "    data_files:",
+                "      - split: train",
                 "        path: pretrain/en_web/*.parquet",
-                "      - split: code",
+                "  - config_name: pretrain_code",
+                "    data_files:",
+                "      - split: train",
                 "        path: pretrain/code/*.parquet",
-                "      - split: math_stem",
+                "  - config_name: pretrain_math_stem",
+                "    data_files:",
+                "      - split: train",
                 "        path: pretrain/math_stem/*.parquet",
-                "      - split: wiki_books",
+                "  - config_name: pretrain_wiki_books",
+                "    data_files:",
+                "      - split: train",
                 "        path: pretrain/wiki_books/*.parquet",
             ]
         )
@@ -359,7 +368,7 @@ from modelscope.msdatasets import MsDataset
 ds_sft = MsDataset.load("AppleIsMyName/loopmind-datasets", subset_name="sft", split="train")
 
 # 流式加载预训练分片（可按 char_len 筛选长文本）
-ds_zh = MsDataset.load("AppleIsMyName/loopmind-datasets", subset_name="pretrain", split="zh_web", use_streaming=True)
+ds_zh = MsDataset.load("AppleIsMyName/loopmind-datasets", subset_name="pretrain_zh_web", split="train", use_streaming=True)
 ```
 
 ## 许可协议
