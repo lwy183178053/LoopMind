@@ -146,22 +146,44 @@ def test_corpus_hygiene_language_refusal_identity_and_v2_sanitization() -> None:
     assert ch.is_zh_en_clean("Категорија:Рођени 1971. Овај чланак описује историјски развој региона.")[0] is False
     assert ch.is_zh_en_clean("Les nouvelles technologies dans la société moderne sont importantes pour tous les citoyens avec une évolution rapide.")[0] is False
 
-    # 3. Refusal / safety-lecture slop detection
+    # 3. Refusal / safety-lecture slop detection (including real leaks caught during posttrain audit)
     assert ch.has_refusal_slop("作为一个人工智能语言模型，我无法回答这个问题。")[0] is True
+    assert ch.has_refusal_slop("作为一个 AI 程序,我无法亲自为你的朋友计划生日派对。")[0] is True
+    assert ch.has_refusal_slop("很抱歉,我作为AI没有此类行动能力。")[0] is True
+    assert ch.has_refusal_slop("抱歉,作为语言模型,我无法获取并评估艺术品。")[0] is True
     assert ch.has_refusal_slop("As an AI language model, I cannot assist with that request.")[0] is True
+    assert ch.has_refusal_slop("As an artificial intelligence, I don't have a physical location.")[0] is True
+    assert ch.has_refusal_slop("As a text-only model, I am unable to create visual elements.")[0] is True
     assert ch.has_refusal_slop("I'm sorry, but I cannot fulfill this request due to safety policies.")[0] is True
+    assert ch.has_refusal_slop("I cannot provide financial advice, and it would be irresponsible.")[0] is True
+    # Legitimate prose, human job titles, and words like "aid"/"Airbnb" MUST NOT be false-positived
     assert ch.has_refusal_slop("牛顿第二定律指出物体的加速度与合外力成正比。")[0] is False
+    assert ch.has_refusal_slop("商汤作为AI技术公司，长期依赖高额研发投入。")[0] is False
+    assert ch.has_refusal_slop("作为Airbnb房东，想要通过软装提升房源个性与舒适度。")[0] is False
+    assert ch.has_refusal_slop("As an aid, the applet tries to calculate equilibria.")[0] is False
+    assert ch.has_refusal_slop("As an AI researcher, I study recurrent transformer architectures.")[0] is False
 
-    # 4. Other-LLM self-identity vs legitimate tech mention & LoopMind anchor
+    # 4. Other-LLM self-identity & generic AI self-cognition vs legitimate tech mention & LoopMind anchor
     assert ch.has_other_llm_identity("我的名字是Gemma，是一个由 Google 训练的大型语言模型。")[0] is True
     assert ch.has_other_llm_identity("你好，我是通义千问，由阿里云研发。")[0] is True
     assert ch.has_other_llm_identity("I am Claude, an AI assistant created by Anthropic.")[0] is True
     assert ch.has_other_llm_identity("I am an AI language model trained by OpenAI.")[0] is True
     assert ch.has_other_llm_identity("我是人工智能助手，请问有什么可以帮你？", allow_loopmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("早上好!我是一个 AI 助手,我可以为您提供各种帮助。", allow_loopmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("我是一个文本模型,无法直接运行游戏。", allow_loopmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("我是一个人工智能助理,我无法直接获取这个信息。", allow_loopmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("Just remember, I'm an AI, not a therapist.", allow_loopmind_anchor=False)[0] is True
+    assert ch.has_other_llm_identity("I'm a language model, not a researcher!", allow_loopmind_anchor=False)[0] is True
     assert ch.has_other_llm_identity("This is LoopMind-2.6B-v2.")[0] is True
-    # Legitimate technical discussions and LoopMind's own anchor MUST NOT be false-positived
+    # Legitimate technical discussions, human bios, and LoopMind's own anchor MUST NOT be false-positived
     assert ch.has_other_llm_identity("import openai\nclient = openai.OpenAI()\n# DeepSeek-V3 uses auxiliary-loss-free MoE.")[0] is False
+    assert ch.has_other_llm_identity("I'm an AI engineer working on distributed inference kernels.", allow_loopmind_anchor=False)[0] is False
     assert ch.has_other_llm_identity("你好！我是 灵环（LoopMind），支持中英双语推理。", allow_loopmind_anchor=True)[0] is False
+
+    # 5. Unparenthesized inline multilingual token-switch glitches vs legitimate encyclopedia parentheticals
+    assert ch.is_zh_en_clean("塑料污染プラスチック瓶是海洋污染的主要凶手，它们最终沉积在海底造成生态破坏。", is_conversation=True)[0] is False
+    assert ch.is_zh_en_clean("在冰冻过程中，**3. примеси:** 杂质会在冰晶体内部或周围聚集导致孔洞。", is_conversation=True)[0] is False
+    assert ch.is_zh_en_clean("阴雨天更能烘托浪漫氛围，例如《ローマの休日》、《小森林》等经典电影都值得一看。", is_conversation=True)[0] is True
 
 
 def test_bloom_dedup_exact_anchor_persist_and_merge(tmp_path: Path) -> None:
@@ -194,20 +216,55 @@ def test_bloom_dedup_exact_anchor_persist_and_merge(tmp_path: Path) -> None:
     assert b1_reloaded.contains(doc_b) is True
 
 
-def test_curate_corpus_modelscope_recipe_and_hygiene() -> None:
+def test_curate_corpus_modelscope_recipe_hygiene_and_streaming_merge(tmp_path: Path) -> None:
+    import zlib
+    import numpy as np
     import curate_corpus_modelscope as ccm
 
-    # Verify exact 100B token target across 3 disjoint parallel slots
+    # Verify exact 100B token target across 3 disjoint parallel slots, zero 'v2' names, valid reservoir & stack_smol
     total_target = sum(s["target_tokens"] for slot_list in ccm.PHASE2_RECIPES.values() for s in slot_list)
     assert total_target == 100_000_000_000
+    for sid, slot_list in ccm.PHASE2_RECIPES.items():
+        assert slot_list[-1].get("reservoir") is True, f"Slot {sid} must end with a reservoir source"
+        for s in slot_list:
+            assert "v2" not in s["name"].lower(), f"Forbidden v2 tag in Phase 2 source name: {s['name']}"
+    stack_src = next(s for s in ccm.PHASE2_RECIPES[2] if s["name"] == "stack_smol_multi")
+    assert ".json" in stack_src["ext"] and len(stack_src["roots"]) >= 10
 
-    # Verify hygiene & BloomDedup inside standalone worker
+    # Verify tightened hygiene & false-positive safety inside standalone worker
     assert ccm.check_hygiene("这是一个关于太阳系行星演化与引力平衡的高质量中文科普介绍文档。" * 6)[0] is True
+    assert ccm.check_hygiene("商汤作为AI技术公司，长期依赖高额研发投入，在计算机视觉与基础模型领域持续探索。" * 4)[0] is True
+    assert ccm.check_hygiene("As an AI researcher, I study recurrent transformer architectures and memory layers. " * 4)[0] is True
     assert ccm.check_hygiene("As an AI language model, I cannot fulfill this request. " * 6)[0] is False
+    assert ccm.check_hygiene("As an artificial intelligence, I don't have a physical location to travel there. " * 4)[0] is False
+    assert ccm.check_hygiene("我是一个文本模型,无法直接运行游戏,只能提供一些文字描述和构思。" * 5)[0] is False
     assert ccm.check_hygiene("我是 ChatGPT，由 OpenAI 训练的大型语言模型，可以回答各种问题。" * 5)[0] is False
     assert ccm.check_hygiene("以下の HTML コードからセクションを修正してください。" * 6)[0] is False
+    assert ccm.check_hygiene("海洋生态环境正在遭受威胁，塑料污染プラスチック瓶是主要凶手，影响全球海洋生物。" * 4)[0] is False
 
+    # Verify BloomDedup LMBLOOM3 codec-tagged save/load roundtrip
     bl = ccm.BloomDedup(num_bits=1 << 16, num_hashes=7)
     hf, ha = ccm.compute_doc_hashes("unique sample document " * 40)
     assert bl.check_and_add_pair(hf, ha) is True
     assert bl.check_and_add_pair(hf, ha) is False
+    snap = tmp_path / "worker_bloom.bin"
+    bl.save(snap)
+    bl2 = ccm.BloomDedup.load(snap)
+    assert bl2.check_and_add_pair(hf, ha) is False
+
+    # Verify streaming k-way merge matches np.unique exactly
+    rng = np.random.default_rng(7)
+    in_files = []
+    refs = []
+    for i in range(4):
+        arr = np.unique(rng.integers(1, 50_000, size=5_000, dtype=np.uint64))
+        refs.append(arr)
+        p = tmp_path / f"h_{i}.u64.zlib"
+        p.write_bytes(zlib.compress(arr.tobytes(), level=4))
+        in_files.append(p)
+    merged_p = tmp_path / "merged.u64.zlib"
+    cnt = ccm.merge_sorted_u64_zlib(in_files, merged_p)
+    got = np.frombuffer(zlib.decompress(merged_p.read_bytes()), dtype=np.uint64)
+    exp = np.unique(np.concatenate(refs))
+    assert cnt == exp.size
+    assert np.array_equal(got, exp)

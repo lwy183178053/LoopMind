@@ -67,7 +67,7 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_pretrain_buckets.py `
   --buckets 0-1 --prefix bucket_64k --bucket-tokens 2000000000 --seq-len 65536 --min-doc-chars 4000 --out-root data
 ```
 
-推送预训练分桶至 HF（SHA-256 校验 + 拦截 `README*`）：
+推送预训练分桶至 HF（SHA-256 校验）：
 ```powershell
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_dataset_hf.py `
   --data-root data --repo-id $env:HF_DATASET_REPO --push-tokenizer --buckets 0-4 --compress none --verify-remote
@@ -116,14 +116,14 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/colab_hub_train_ctl.py launch `
 使用 `configs/loopmind_1.3b_posttrain.yaml`（`rope_theta: 2000000.0`, `sft_max_seq_len: 16384`, `dpo_max_seq_len: 4096`, `use_flash_causal_only: false`）执行全参后训练三阶段：
 
 ```powershell
-# 1. 本地 CPU 组装统一 49,152 词表后训练包（16K SFT + GRPO RLVR + 4K DPO，零模板 <think> 污染，零 README.md）
+# 1. 本地 CPU 组装统一 49,152 词表后训练包（16K SFT + GRPO RLVR + 4K DPO，零模板 <think> 污染）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_posttrain.py `
   --out-dir data/posttrain --tokenizer-dir data/tokenizer --sft-max-seq-len 16384 --dpo-max-seq-len 4096
 
-# 2. 严格离线审计（bad_align == 0、词表 49152、零禁词模板、零 README*）
+# 2. 严格离线审计（bad_align == 0、词表 49152、零禁词模板）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/audit_datasets.py --strict
 
-# 3. 上传 posttrain/ 至 applewen/loopmind-datasets（自动保留 buckets/* 与 tokenizer/ 不动，严禁 README.md）
+# 3. 同步预编译后训练缓存至 applewen/loopmind-datasets
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --posttrain-dir data/posttrain --dry-run
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --posttrain-dir data/posttrain --verify-remote
 

@@ -572,7 +572,8 @@ def build_posttrain_parquet(
                     val_rows.append(rec)
         summary["sft"]["val_sft"] = _write_parquet_sharded(val_rows, SFT_SCHEMA, pt_out / "sft", "val_sft")
 
-    # 2) DPO Train & Val
+    # 2) DPO Train & Val (with exact normalized pair dedup)
+    dpo_seen: set[str] = set()
     dpo_buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     dpo_train_path = raw_dir / "dpo_train_raw.jsonl"
     if dpo_train_path.is_file():
@@ -595,6 +596,14 @@ def build_posttrain_parquet(
                     "source": src,
                 }
                 if _keep("dpo", rec):
+                    dedup_key = hashlib.blake2b(
+                        f"{rec['prompt_text']}\x00{rec['chosen']}\x00{rec['rejected']}".encode("utf-8", errors="ignore"),
+                        digest_size=16,
+                    ).hexdigest()
+                    if dedup_key in dpo_seen:
+                        summary["dropped"]["dpo:duplicate"] += 1
+                        continue
+                    dpo_seen.add(dedup_key)
                     dpo_buckets[dom].append(rec)
         for dom, rows in sorted(dpo_buckets.items()):
             summary["dpo"][f"train_{dom}"] = _write_parquet_sharded(

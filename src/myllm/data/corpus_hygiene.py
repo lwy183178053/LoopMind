@@ -100,13 +100,23 @@ _FOREIGN_LATIN_STOPWORDS: Dict[str, frozenset[str]] = {
 }
 
 
-def _fast_sample(text: str, head: int = 5000, mid_len: int = 1200) -> str:
-    """Fast representative sample (head + middle slice for long docs) without scanning megabytes."""
+_RE_PAREN_SPAN = re.compile(
+    r"(?:\([^()\n]{1,120}\)|（[^（）\n]{1,120}）|「[^「」\n]{1,60}」|《[^《》\n]{1,40}》)"
+)
+_RE_KANA_INLINE_RUN = re.compile(r"[\u3040-\u30FF]{6,}")
+_RE_HANGUL_INLINE_RUN = re.compile(r"[\uAC00-\uD7AF]{5,}")
+_RE_OTHER_FOREIGN_INLINE_RUN = re.compile(
+    r"[\u0400-\u04FF]{7,}|[\u0590-\u05FF]{6,}|[\u0600-\u06FF]{7,}|[\u0E00-\u0E7F]{7,}"
+)
+
+
+def _fast_sample(text: str, head: int = 5000, mid_len: int = 1500, tail_len: int = 1500) -> str:
+    """Fast representative sample (head + middle + tail slices for long docs) without scanning megabytes."""
     n = len(text)
-    if n <= head + mid_len:
+    if n <= head + mid_len + tail_len:
         return text
     mid = n // 2
-    return text[:head] + "\n" + text[mid : mid + mid_len]
+    return text[:head] + "\n" + text[mid : mid + mid_len] + "\n" + text[-tail_len:]
 
 
 def is_zh_en_clean(
@@ -159,6 +169,20 @@ def is_zh_en_clean(
     if not is_code and foreign_chars >= 60 and foreign_ratio >= 0.04:
         return False, "foreign_script_volume"
 
+    # Catch unparenthesized mid-prose multilingual token-switching glitches (e.g. stray Japanese/Russian in ZH/EN)
+    # while preserving legitimate parenthetical encyclopedic names like "（俄语：Алу）" or "《ローマの休日》".
+    if not is_code:
+        stripped_parens = _RE_PAREN_SPAN.sub(" ", sample)
+        if _RE_KANA_INLINE_RUN.search(stripped_parens):
+            return False, "foreign_inline_kana"
+        if _RE_HANGUL_INLINE_RUN.search(stripped_parens):
+            return False, "foreign_inline_hangul"
+        if is_conversation and _RE_OTHER_FOREIGN_INLINE_RUN.search(stripped_parens):
+            return False, "foreign_inline_script"
+        # Also catch dispersed Japanese kana sentence glitches (>=12 unparenthesized kana chars in a conversation)
+        if is_conversation and len(_RE_KANA_HANGUL.findall(stripped_parens)) >= 12:
+            return False, "foreign_inline_kana_hangul"
+
     # Latin-script non-English prose check (skip code & Chinese-dominant text)
     if not is_code and cjk_cnt < 15 and ascii_cnt >= 50:
         words = [w.lower() for w in _RE_WORD_LATIN.findall(sample[:4000])]
@@ -181,27 +205,25 @@ def is_zh_en_clean(
 
 _RE_REFUSAL_SLOP = re.compile(
     r"(?:"
-    # Chinese AI-disclaimer & defensive refusal patterns
-    r"作为一个人工智能(?:语言模型|助手|程序)?|"
-    r"作为一名\s*(?:AI|人工智能)(?:\s*语言模型|\s*助手|\s*模型)?|"
-    r"作为\s*AI\s*(?:语言模型|助手|模型)|"
-    r"作为(?:一个)?大型?语言模型|"
-    r"(?:很)?抱歉[，,。!！\s]*我(?:无法|不能|不便)(?:回答|提供|协助|帮助|满足|生成|完成|处理|参与|给出)|"
-    r"对不起[，,。!！\s]*我(?:无法|不能|不便)(?:回答|提供|协助|帮助|满足|生成|完成|处理|参与|给出)|"
-    r"我(?:无法|不能)(?:回答这个问题|回答您的问题|提供(?:有关|相关|此类|这些|任何)?(?:信息|帮助|建议|内容|指导|方法)|协助您(?:完成|进行)?|满足(?:您|你)的(?:请求|要求)|生成此类|参与此类|鼓励或协助)|"
+    # Chinese AI-disclaimer & defensive refusal patterns (exclude human roles & third-person tech nouns)
+    r"作为(?:一个|一名|一款)?\s*(?:人工智能|AI|纯?文本(?:\s*AI)?|语言聊天\s*AI)(?:\s*(?:语言模型|文本模型|模型|助手|程序|系统|机器人))?(?![A-Za-z0-9_-])(?!\s*(?:工程师|研究员|开发者|专家|学者|从业者|爱好者|领域|行业|技术|框架|工具|公司|企业|团队|项目|产品|应用|芯片|算法|平台|基础设施))|"
+    r"我作为\s*(?:AI|人工智能|语言模型|文本模型)(?![A-Za-z0-9_-])(?!\s*(?:工程师|研究员|开发者|专家))|"
+    r"作为(?:一个|一款)?(?:大型?语言|语言|纯?文本)模型|"
+    r"(?:很|非常|我)?抱歉[，,。!！\s]*(?:由于)?(?:我(?:作为\s*(?:AI|人工智能)|(?:无法|不能|不便)(?:直接)?(?:回答|提供|协助|帮助|满足|生成|完成|处理|参与|给出|打开|运行|创建|绘制|播放|访问|获取|查询|查看|浏览|预测|诊断|推荐|执行))|我是一个[^。\n，,]{0,22}(?:AI|人工智能|语言模型|文本模型))|"
+    r"对不起[，,。!！\s]*(?:由于)?(?:我(?:作为\s*(?:AI|人工智能)|(?:无法|不能|不便)(?:直接)?(?:回答|提供|协助|帮助|满足|生成|完成|处理|参与|给出|打开|运行|创建|绘制|播放|访问|获取|查询|查看|浏览|预测|诊断|推荐|执行))|作为(?:一个|一名)?\s*(?:AI|人工智能|文本|语言))|"
+    r"我(?:无法|不能)(?:回答这个问题|回答您的问题|提供(?:有关|相关|此类|这些|任何|医疗|法律|金融|实时)?(?:信息|帮助|建议|内容|指导|方法|诊断|意见)|协助您(?:完成|进行)?|满足(?:您|你)的(?:请求|要求)|生成此类|参与此类|鼓励或协助)|"
     r"(?:违反|违背)(?:了)?(?:我的)?(?:安全|伦理|道德|使用|内容)(?:规范|准则|政策|原则)|"
     r"不符合(?:我的)?(?:安全|伦理|内容)(?:规范|准则|政策)|"
     r"我的知识截止(?:日期|时间|于|到)|"
-    r"我没有(?:个人)?(?:情感|情绪|意识|主观感受|个人观点|身体)|"
-    # English AI-disclaimer & defensive refusal patterns
-    r"\bAs an AI(?:\s+language model|\s+assistant|\s+model)?\b|"
-    r"\bAs a (?:large )?language model\b|"
-    r"\bI(?:'m| am) sorry,?\s*(?:but )?I (?:cannot|can't|am unable to|won't be able to)\b|"
-    r"\bI apologize,?\s*(?:but )?I (?:cannot|can't|am unable to)\b|"
-    r"\bI (?:cannot|can't|am unable to) (?:assist with|fulfill|comply with|provide (?:information|instructions|assistance|advice|details) (?:on|about|for)|help with that|answer that|generate (?:such|harmful|illegal|inappropriate|explicit)|engage in)\b|"
+    r"我没有(?:个人)?(?:情感|情绪|意识|主观感受|个人观点|味觉|嗅觉|触觉|物理位置|访问互联网的能力|实时信息)|"
+    # English AI-disclaimer & defensive refusal patterns (strict word boundaries + human-role exclusions)
+    r"\bAs an? (?:AI|artificial intelligence|text(?:-only|-based)? (?:AI|model)|(?:large )?language model)(?:\s+(?:language model|assistant|model|chatbot|system))?(?=\b|[,.!?])(?!\s+(?:engineer|researcher|developer|scientist|student|specialist|expert|enthusiast|founder|teacher|professor|writer|artist|designer|company|startup|lab|team|project|tool|framework|library|application))|"
+    r"\bI(?:'m| am) sorry[,.]?\s*(?:but )?I (?:cannot|can't|am unable to|won't be able to|don't have the ability to)\b|"
+    r"\bI apologize[,.]?\s*(?:but )?I (?:cannot|can't|am unable to)\b|"
+    r"\bI (?:cannot|can't|am unable to) (?:assist with|fulfill|comply with|create visual|generate images|browse the internet|access real-time|provide (?:medical|legal|financial|(?:information|instructions|assistance|advice|details) (?:on|about|for))|help with that|answer that|generate (?:such|harmful|illegal|inappropriate|explicit)|engage in)\b|"
     r"\b(?:against|violates?) my (?:ethical |safety |content |usage )?(?:guidelines|policies|programming|principles)\b|"
     r"\bmy knowledge cutoff\b|"
-    r"\bI do not have (?:personal )?(?:feelings|emotions|opinions|consciousness|beliefs)\b|"
+    r"\bI (?:do not|don't) have (?:(?:personal )?(?:feelings|emotions|opinions|consciousness|beliefs)|(?:a )?physical (?:body|location|presence|form)|skin|access to real-time(?: information)?)\b|"
     r"\bI(?:'m| am) just an AI\b"
     r")",
     re.IGNORECASE,
@@ -264,9 +286,12 @@ _RE_OTHER_LLM_IDENTITY = re.compile(
 
 _RE_GENERIC_SELF_COGNITION = re.compile(
     r"(?:"
-    r"(?:你好[！!，,]?\s*)?我是(?:一个|一款|一名)?(?:人工智能|AI)(?:助手|语言模型|大型语言模型|对话机器人|智能助手)|"
-    r"我是一个由[^。\n]{1,20}(?:训练|开发|研发)的(?:人工智能|大型?语言模型|AI助手)|"
-    r"\b(?:Hello[!,.]?\s*)?(?:I am|I'm) an? (?:AI|artificial intelligence) (?:assistant|language model|large language model|chatbot)\b"
+    r"(?:你好[！!，,]?\s*)?我是(?:一个|一款|一名)?\s*(?:人工智能|AI)\s*(?:助手|助理|语言模型|大型?语言模型|语言程序|对话机器人|聊天机器人|智能助手|程序|系统)?(?=[，,。！!、\s]|$)|"
+    r"我是(?:一个|一款)?(?:纯?文本|大型?语言)模型(?=[，,。！!、\s]|$)|"
+    r"我是(?:一个|一款)[^。\n，,]{1,24}(?:大型?语言模型|文本模型|人工智能模型|AI模型)|"
+    r"我是一个由[^。\n]{1,24}(?:训练|开发|研发|驱动)的(?:人工智能|大型?语言模型|语言模型|AI助手)|"
+    r"\b(?:Hello[!,.]?\s*)?(?:I am|I'm)(?: just)? an? (?:AI|artificial intelligence)(?:\s+(?:assistant|language model|large language model|chatbot|model|system))?(?=[,.!?;:\s]|$)(?!\s+(?:engineer|researcher|developer|scientist|student|specialist|expert|enthusiast|founder|teacher|professor|writer|artist|designer|company|startup|lab|team|project|tool))|"
+    r"\b(?:I am|I'm)(?: just)? an? (?:text(?:-only|-based)? model|(?:large )?language model|LLM)(?=[,.!?;:\s]|$)"
     r")",
     re.IGNORECASE,
 )
@@ -380,14 +405,15 @@ def is_clean_posttrain_record(
         ok_lang, r_lang = is_zh_en_clean(full_txt, is_code=False, is_conversation=True, prompt_text=prompt_txt)
         if not ok_lang:
             return False, r_lang
-        # Chosen MUST NEVER be a refusal or other-LLM identity; drop other-LLM identity in rejected too
+        # Chosen MUST NEVER be a refusal or generic/other-LLM identity; drop other-LLM vendor identity in rejected too
+        # (while preserving intentional anti-cliche DPO pairs where rejected is a generic refusal/disclaimer).
         bad_ref, _ = has_refusal_slop(chosen)
         if bad_ref:
             return False, "refusal_slop_chosen"
         bad_id_c, _ = has_other_llm_identity(chosen, allow_loopmind_anchor=is_lm_anchor)
         if bad_id_c:
             return False, "other_llm_identity_chosen"
-        bad_id_r, _ = has_other_llm_identity(rejected, allow_loopmind_anchor=is_lm_anchor)
+        bad_id_r, _ = has_other_llm_identity(rejected, allow_loopmind_anchor=True)
         if bad_id_r:
             return False, "other_llm_identity_rejected"
         if has_legacy_v2_reference(full_txt):

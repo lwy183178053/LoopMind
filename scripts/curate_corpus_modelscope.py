@@ -29,11 +29,13 @@ Credentials are read strictly from environment variables (`HF_TOKEN`, `MODELSCOP
 
 from __future__ import annotations
 
+import array
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 import gc
 import gzip
 import hashlib
+import heapq
 import io
 import json
 import os
@@ -113,20 +115,26 @@ _FOREIGN_LATIN_SW = {
 }
 
 _RE_REFUSAL = re.compile(
-    r"(?:作为一个人工智能(?:语言模型|助手|程序)?|作为一名\s*(?:AI|人工智能)(?:\s*语言模型|\s*助手|\s*模型)?|"
-    r"作为\s*AI\s*(?:语言模型|助手|模型)|作为(?:一个)?大型?语言模型|"
-    r"(?:很)?抱歉[，,。!！\s]*我(?:无法|不能|不便)(?:回答|提供|协助|帮助|满足|生成|完成|处理|参与|给出)|"
-    r"对不起[，,。!！\s]*我(?:无法|不能|不便)(?:回答|提供|协助|帮助|满足|生成|完成|处理|参与|给出)|"
-    r"我(?:无法|不能)(?:回答这个问题|回答您的问题|提供(?:有关|相关|此类|这些|任何)?(?:信息|帮助|建议|内容|指导|方法)|协助您|满足(?:您|你)的(?:请求|要求)|生成此类|参与此类)|"
+    r"(?:"
+    r"作为(?:一个|一名|一款)?\s*(?:人工智能|AI|纯?文本(?:\s*AI)?|语言聊天\s*AI)(?:\s*(?:语言模型|文本模型|模型|助手|程序|系统|机器人))?(?![A-Za-z0-9_-])(?!\s*(?:工程师|研究员|开发者|专家|学者|从业者|爱好者|领域|行业|技术|框架|工具|公司|企业|团队|项目|产品|应用|芯片|算法|平台|基础设施))|"
+    r"我作为\s*(?:AI|人工智能|语言模型|文本模型)(?![A-Za-z0-9_-])(?!\s*(?:工程师|研究员|开发者|专家))|"
+    r"作为(?:一个|一款)?(?:大型?语言|语言|纯?文本)模型|"
+    r"(?:很|非常|我)?抱歉[，,。!！\s]*(?:由于)?(?:我(?:作为\s*(?:AI|人工智能)|(?:无法|不能|不便)(?:直接)?(?:回答|提供|协助|帮助|满足|生成|完成|处理|参与|给出|打开|运行|创建|绘制|播放|访问|获取|查询|查看|浏览|预测|诊断|推荐|执行))|我是一个[^。\n，,]{0,22}(?:AI|人工智能|语言模型|文本模型))|"
+    r"对不起[，,。!！\s]*(?:由于)?(?:我(?:作为\s*(?:AI|人工智能)|(?:无法|不能|不便)(?:直接)?(?:回答|提供|协助|帮助|满足|生成|完成|处理|参与|给出|打开|运行|创建|绘制|播放|访问|获取|查询|查看|浏览|预测|诊断|推荐|执行))|作为(?:一个|一名)?\s*(?:AI|人工智能|文本|语言))|"
+    r"我(?:无法|不能)(?:回答这个问题|回答您的问题|提供(?:有关|相关|此类|这些|任何|医疗|法律|金融|实时)?(?:信息|帮助|建议|内容|指导|方法|诊断|意见)|协助您(?:完成|进行)?|满足(?:您|你)的(?:请求|要求)|生成此类|参与此类|鼓励或协助)|"
     r"(?:违反|违背)(?:了)?(?:我的)?(?:安全|伦理|道德|使用|内容)(?:规范|准则|政策|原则)|"
     r"不符合(?:我的)?(?:安全|伦理|内容)(?:规范|准则|政策)|"
-    r"我的知识截止(?:日期|时间|于|到)|我没有(?:个人)?(?:情感|情绪|意识|主观感受|个人观点)|"
-    r"\bAs an AI(?:\s+language model|\s+assistant|\s+model)?\b|\bAs a (?:large )?language model\b|"
-    r"\bI(?:'m| am) sorry,?\s*(?:but )?I (?:cannot|can't|am unable to|won't be able to)\b|"
-    r"\bI apologize,?\s*(?:but )?I (?:cannot|can't|am unable to)\b|"
-    r"\bI (?:cannot|can't|am unable to) (?:assist with|fulfill|comply with|provide (?:information|instructions|assistance|advice) (?:on|about|for)|help with that|answer that|generate (?:such|harmful|illegal|inappropriate)|engage in)\b|"
+    r"我的知识截止(?:日期|时间|于|到)|"
+    r"我没有(?:个人)?(?:情感|情绪|意识|主观感受|个人观点|味觉|嗅觉|触觉|物理位置|访问互联网的能力|实时信息)|"
+    r"\bAs an? (?:AI|artificial intelligence|text(?:-only|-based)? (?:AI|model)|(?:large )?language model)(?:\s+(?:language model|assistant|model|chatbot|system))?(?=\b|[,.!?])(?!\s+(?:engineer|researcher|developer|scientist|student|specialist|expert|enthusiast|founder|teacher|professor|writer|artist|designer|company|startup|lab|team|project|tool|framework|library|application))|"
+    r"\bI(?:'m| am) sorry[,.]?\s*(?:but )?I (?:cannot|can't|am unable to|won't be able to|don't have the ability to)\b|"
+    r"\bI apologize[,.]?\s*(?:but )?I (?:cannot|can't|am unable to)\b|"
+    r"\bI (?:cannot|can't|am unable to) (?:assist with|fulfill|comply with|create visual|generate images|browse the internet|access real-time|provide (?:medical|legal|financial|(?:information|instructions|assistance|advice|details) (?:on|about|for))|help with that|answer that|generate (?:such|harmful|illegal|inappropriate|explicit)|engage in)\b|"
     r"\b(?:against|violates?) my (?:ethical |safety |content |usage )?(?:guidelines|policies|programming|principles)\b|"
-    r"\bmy knowledge cutoff\b|\bI do not have (?:personal )?(?:feelings|emotions|opinions|consciousness|beliefs)\b|\bI(?:'m| am) just an AI\b)",
+    r"\bmy knowledge cutoff\b|"
+    r"\bI (?:do not|don't) have (?:(?:personal )?(?:feelings|emotions|opinions|consciousness|beliefs)|(?:a )?physical (?:body|location|presence|form)|skin|access to real-time(?: information)?)\b|"
+    r"\bI(?:'m| am) just an AI\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -134,11 +142,12 @@ _OTHER_LLMS = (
     r"ChatGPT|GPT-?3(?:\.5)?|GPT-?4[o]?|GPT-?5|OpenAI|Claude|Anthropic|DeepSeek|深度求索|"
     r"Qwen|通义千问|千问|阿里云|文心一言|ERNIE|文心大模型|豆包|Doubao|Kimi|月之暗面|Moonshot|"
     r"Gemini|Gemma|Bard|PaLM|Llama|Meta\s*AI|Mistral|Mixtral|智谱清言|ChatGLM|GLM-?\d|"
-    r"讯飞星火|腾讯混元|混元大模型|零一万物|Grok|xAI|Copilot|Bing\s*Chat|盘古大模型|百川大模型|书生浦语|InternLM|海螺\s*AI|MiniMax|Vicuna|Alpaca"
+    r"讯飞星火|星火认知|腾讯混元|混元大模型|零一万物|Yi-?\d|Grok|xAI|Copilot|Bing\s*Chat|必应|"
+    r"盘古大模型|百川大模型|书生浦语|InternLM|海螺\s*AI|MiniMax|Vicuna|Alpaca|Zephyr"
 )
 _OTHER_VENDORS = (
     r"OpenAI|Anthropic|阿里云|阿里巴巴|Alibaba(?:\s*Cloud)?|百度|Baidu|字节跳动|ByteDance|"
-    r"月之暗面|Moonshot|深度求索|DeepSeek|Google(?:\s*DeepMind)?|谷歌|Meta(?:\s*AI)?|Mistral|智谱|Zhipu|腾讯|Tencent|华为|Huawei|科大讯飞|xAI|微软|Microsoft"
+    r"月之暗面|Moonshot|深度求索|DeepSeek|Google(?:\s*DeepMind)?|谷歌|Meta(?:\s*AI)?|Mistral|智谱|Zhipu|腾讯|Tencent|华为|Huawei|科大讯飞|xAI|微软|Microsoft|零一万物"
 )
 _RE_IDENTITY = re.compile(
     rf"(?:(?:我是|我叫|我的名字(?:是|叫)|我被称为|我是一款|我是一个|我乃)\s*[^。\n，,!！]{{0,24}}(?:{_OTHER_LLMS})|"
@@ -146,11 +155,21 @@ _RE_IDENTITY = re.compile(
     rf"\b(?:I am|I'm|My name is|I was created as)\s+(?:a\s+|an\s+)?(?:{_OTHER_LLMS})\b|"
     rf"\b(?:I am|I'm|I was)\s+(?:an?\s+)?(?:AI|assistant|large language model|language model|chatbot|model)\s+(?:developed|trained|created|built|made|released)\s+by\s+(?:{_OTHER_VENDORS})\b|"
     rf"\b(?:developed|trained|created|built)\s+by\s+(?:OpenAI|Anthropic|Alibaba Cloud|DeepSeek|Google DeepMind|Meta AI)\b|"
-    r"(?:你好[！!，,]?\s*)?我是(?:一个|一款|一名)?(?:人工智能|AI)(?:助手|语言模型|大型语言模型|对话机器人|智能助手)|"
-    r"\b(?:Hello[!,.]?\s*)?(?:I am|I'm) an? (?:AI|artificial intelligence) (?:assistant|language model|large language model|chatbot)\b|"
+    r"(?:你好[！!，,]?\s*)?我是(?:一个|一款|一名)?\s*(?:人工智能|AI)\s*(?:助手|助理|语言模型|大型?语言模型|语言程序|对话机器人|聊天机器人|智能助手|程序|系统)?(?=[，,。！!、\s]|$)|"
+    r"我是(?:一个|一款)?(?:纯?文本|大型?语言)模型(?=[，,。！!、\s]|$)|"
+    r"我是(?:一个|一款)[^。\n，,]{1,24}(?:大型?语言模型|文本模型|人工智能模型|AI模型)|"
+    r"我是一个由[^。\n]{1,24}(?:训练|开发|研发|驱动)的(?:人工智能|大型?语言模型|语言模型|AI助手)|"
+    r"\b(?:Hello[!,.]?\s*)?(?:I am|I'm)(?: just)? an? (?:AI|artificial intelligence)(?:\s+(?:assistant|language model|large language model|chatbot|model|system))?(?=[,.!?;:\s]|$)(?!\s+(?:engineer|researcher|developer|scientist|student|specialist|expert|enthusiast|founder|teacher|professor|writer|artist|designer|company|startup|lab|team|project|tool))|"
+    r"\b(?:I am|I'm)(?: just)? an? (?:text(?:-only|-based)? model|(?:large )?language model|LLM)(?=[,.!?;:\s]|$)|"
     r"\b(?:LoopMind-?2\.6B(?:-?v2)?|LoopMind[_-]v2|2622304833)\b)",
     re.IGNORECASE,
 )
+
+_RE_PAREN_SPAN = re.compile(
+    r"(?:\([^()\n]{1,120}\)|（[^（）\n]{1,120}）|「[^「」\n]{1,60}」|《[^《》\n]{1,40}》)"
+)
+_RE_KANA_INLINE_RUN = re.compile(r"[\u3040-\u30FF]{6,}")
+_RE_HANGUL_INLINE_RUN = re.compile(r"[\uAC00-\uD7AF]{5,}")
 
 # ---------------- Fast 5-Domain Classifier ----------------
 
@@ -179,12 +198,12 @@ _RE_WIKI_BOOKS = re.compile(
 )
 
 
-def _fast_sample(text: str, head: int = 5000, mid_len: int = 1200) -> str:
+def _fast_sample(text: str, head: int = 5000, mid_len: int = 1500, tail_len: int = 1500) -> str:
     n = len(text)
-    if n <= head + mid_len:
+    if n <= head + mid_len + tail_len:
         return text
     mid = n // 2
-    return text[:head] + "\n" + text[mid : mid + mid_len]
+    return text[:head] + "\n" + text[mid : mid + mid_len] + "\n" + text[-tail_len:]
 
 
 def classify_domain(text: str, default_domain: str = "auto") -> Tuple[str, str]:
@@ -259,6 +278,12 @@ def check_hygiene(text: str, *, is_code: bool = False, min_chars: int = 120) -> 
         return False, "foreign_script"
     if not is_code and foreign_chars >= 60 and (foreign_chars / denom) >= 0.04:
         return False, "foreign_volume"
+    if not is_code:
+        stripped_parens = _RE_PAREN_SPAN.sub(" ", sample)
+        if _RE_KANA_INLINE_RUN.search(stripped_parens):
+            return False, "foreign_inline_kana"
+        if _RE_HANGUL_INLINE_RUN.search(stripped_parens):
+            return False, "foreign_inline_hangul"
 
     if not is_code and cjk_cnt < 15 and ascii_cnt >= 50:
         words = [w.lower() for w in _RE_WORD_LATIN.findall(sample[:4000])]
@@ -311,7 +336,8 @@ def estimate_tokens(text: str, cjk_ratio_hint: Optional[float] = None) -> int:
 # ---------------- 512 MiB Bloom Filter + Exact 22B Sorted Array ----------------
 
 class BloomDedup:
-    MAGIC = b"LMBLOOM2"
+    MAGIC = b"LMBLOOM3"
+    LEGACY_MAGIC = b"LMBLOOM2"
 
     def __init__(self, num_bits: int = 1 << 32, num_hashes: int = 7) -> None:
         self.num_bits = int(num_bits)
@@ -362,11 +388,12 @@ class BloomDedup:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        hdr = struct.pack("<8sQQQ", self.MAGIC, self.num_bits, self.num_hashes, self.items_added)
+        use_zstd = _zstd is not None and path.suffix == ".zst"
+        hdr = struct.pack("<8sQQQB", self.MAGIC, self.num_bits, self.num_hashes, self.items_added, 1 if use_zstd else 0)
         tmp = path.with_suffix(path.suffix + ".tmp")
         with tmp.open("wb") as fh:
             fh.write(hdr)
-            if _zstd is not None and path.suffix == ".zst":
+            if use_zstd:
                 cctx = _zstd.ZstdCompressor(level=3, threads=-1)
                 with cctx.stream_writer(fh, closefd=False) as zw:
                     zw.write(self.bits)
@@ -381,16 +408,24 @@ class BloomDedup:
     @classmethod
     def load(cls, path: Path) -> "BloomDedup":
         with path.open("rb") as fh:
-            hdr = fh.read(32)
-            magic, nb, nh, added = struct.unpack("<8sQQQ", hdr)
-            if magic != cls.MAGIC:
-                raise ValueError(f"Bad bloom magic in {path}")
+            magic = fh.read(8)
+            if magic == cls.MAGIC:
+                nb, nh, added, codec = struct.unpack("<QQQB", fh.read(25))
+            elif magic == cls.LEGACY_MAGIC:
+                nb, nh, added = struct.unpack("<QQQ", fh.read(24))
+                codec = 1 if (_zstd is not None and path.suffix == ".zst") else 0
+            else:
+                raise ValueError(f"Bad bloom magic in {path}: {magic!r}")
             obj = cls(num_bits=int(nb), num_hashes=int(nh))
             obj.items_added = int(added)
-            if _zstd is not None and path.suffix == ".zst":
+            if codec == 1:
+                if _zstd is None:
+                    raise RuntimeError("zstandard required to load zstd Bloom snapshot")
                 raw = _zstd.ZstdDecompressor().stream_reader(fh).read()
             else:
                 raw = zlib.decompress(fh.read())
+            if len(raw) != len(obj.bits):
+                raise ValueError(f"Bloom payload size mismatch: expected {len(obj.bits)}, got {len(raw)}")
             obj.bits[:] = raw
             return obj
 
@@ -444,37 +479,47 @@ def _process_text_batch(args: Tuple[List[str], str, int]) -> Tuple[List[Tuple[st
 
 # ---------------- Verified Multi-Channel 100B Recipes (3 Disjoint Parallel Slots) ----------------
 
+_STACK_SMOL_LANG_ROOTS = (
+    "data/python", "data/c++", "data/c", "data/c-sharp", "data/java",
+    "data/javascript", "data/typescript", "data/go", "data/rust", "data/sql",
+    "data/shell", "data/html", "data/css", "data/php", "data/ruby",
+    "data/kotlin", "data/scala", "data/lua",
+)
+
 PHASE2_RECIPES: Dict[int, List[Dict[str, Any]]] = {
-    0: [  # Slot 0: Chinese High-Quality Web & Industry Knowledge (35.0B)
-        {"name": "cci3_hq", "hub": "ms", "repo": "BAAI/CCI3-HQ", "root": "data", "ext": (".jsonl",), "fields": ("text",), "dom": "zh_web", "target_tokens": 16_000_000_000},
+    0: [  # Slot 0: Chinese High-Quality Web, STEM & Industry Knowledge (35.0B)
+        {"name": "industry_ai_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "artificial_intelligence_machine_learning/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "auto", "target_tokens": 200_000_000},
+        {"name": "industry_code_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "computer_programming_code/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "auto", "target_tokens": 200_000_000},
+        {"name": "industry_math_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "mathematics_statistics/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "math_stem", "target_tokens": 100_000_000},
+        {"name": "industry_bio_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "biomedicine/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 300_000_000},
+        {"name": "industry_sci_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "technology_scientific_research/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "auto", "target_tokens": 1_000_000_000},
+        {"name": "industry_comm_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "computer_communication/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 1_000_000_000},
+        {"name": "industry_law_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "law_judiciary/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 1_000_000_000},
+        {"name": "industry_fin_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "finance_economics/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 1_200_000_000},
+        {"name": "industry_edu_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "subject_education_education/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 2_000_000_000},
+        {"name": "fineweb_edu_zh_45", "hub": "ms", "repo": "opencsg/Fineweb-Edu-Chinese-V2.1", "root": "4_5", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 4_000_000_000},
         {"name": "ultrafineweb_zh", "hub": "ms", "repo": "OpenBMB/Ultra-FineWeb", "root": "data/ultrafineweb_zh", "ext": (".parquet",), "fields": ("content", "text"), "dom": "zh_web", "target_tokens": 10_000_000_000},
-        {"name": "fineweb_edu_zh_45", "hub": "ms", "repo": "opencsg/Fineweb-Edu-Chinese-V2.1", "root": "4_5", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 5_000_000_000},
-        {"name": "industry_ai_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "artificial_intelligence_machine_learning/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "auto", "target_tokens": 800_000_000},
-        {"name": "industry_code_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "computer_programming_code/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "auto", "target_tokens": 800_000_000},
-        {"name": "industry_comm_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "computer_communication/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 600_000_000},
-        {"name": "industry_bio_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "biomedicine/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 600_000_000},
-        {"name": "industry_fin_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "finance_economics/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 600_000_000},
-        {"name": "industry_law_zh", "hub": "ms", "repo": "BAAI/IndustryCorpus2", "root": "law_judiciary/chinese/high", "ext": (".parquet",), "fields": ("text",), "dom": "zh_web", "target_tokens": 600_000_000},
+        {"name": "cci3_hq", "hub": "ms", "repo": "BAAI/CCI3-HQ", "root": "data", "ext": (".jsonl",), "fields": ("text",), "dom": "zh_web", "target_tokens": 14_000_000_000, "reservoir": True},
     ],
     1: [  # Slot 1: English High-Quality Educational Web & Wiki/Long-Books (37.0B)
-        {"name": "fineweb_edu_en", "hub": "ms", "repo": "HuggingFaceFW/fineweb-edu", "root": "sample/100BT", "ext": (".parquet",), "fields": ("text",), "dom": "en_web", "min_score": 3, "target_tokens": 18_000_000_000},
-        {"name": "ultrafineweb_en", "hub": "ms", "repo": "OpenBMB/Ultra-FineWeb", "root": "data/ultrafineweb_en", "ext": (".parquet",), "fields": ("content", "text"), "dom": "en_web", "target_tokens": 10_000_000_000},
-        {"name": "wiki_zh", "hub": "ms", "repo": "AI-ModelScope/wikipedia", "root": "20231101.zh", "ext": (".parquet",), "fields": ("text",), "title_field": "title", "dom": "wiki_books", "target_tokens": 1_000_000_000},
-        {"name": "wiki_en", "hub": "ms", "repo": "AI-ModelScope/wikipedia", "root": "20231101.en", "ext": (".parquet",), "fields": ("text",), "title_field": "title", "dom": "wiki_books", "target_tokens": 2_000_000_000},
+        {"name": "wiki_zh", "hub": "ms", "repo": "AI-ModelScope/wikipedia", "root": "20231101.zh", "ext": (".parquet",), "fields": ("text",), "title_field": "title", "dom": "wiki_books", "target_tokens": 700_000_000},
+        {"name": "wiki_en", "hub": "ms", "repo": "AI-ModelScope/wikipedia", "root": "20231101.en", "ext": (".parquet",), "fields": ("text",), "title_field": "title", "dom": "wiki_books", "target_tokens": 2_300_000_000},
         {"name": "gutenberg_en", "hub": "hf", "repo": "sedthh/gutenberg_english", "root": "data", "ext": (".parquet",), "fields": ("TEXT", "text"), "dom": "wiki_books", "target_tokens": 2_000_000_000},
-        {"name": "cosmopedia_v2", "hub": "ms", "repo": "HuggingFaceTB/smollm-corpus", "root": "cosmopedia-v2", "ext": (".parquet",), "fields": ("text",), "dom": "wiki_books", "target_tokens": 4_000_000_000},
+        {"name": "cosmopedia", "hub": "ms", "repo": "HuggingFaceTB/smollm-corpus", "root": "cosmopedia-v2", "ext": (".parquet",), "fields": ("text",), "dom": "wiki_books", "target_tokens": 4_000_000_000},
+        {"name": "ultrafineweb_en", "hub": "ms", "repo": "OpenBMB/Ultra-FineWeb", "root": "data/ultrafineweb_en", "ext": (".parquet",), "fields": ("content", "text"), "dom": "en_web", "target_tokens": 10_000_000_000},
+        {"name": "fineweb_edu_en", "hub": "ms", "repo": "HuggingFaceFW/fineweb-edu", "root": "sample/100BT", "ext": (".parquet",), "fields": ("text",), "dom": "en_web", "min_score": 3, "target_tokens": 18_000_000_000, "reservoir": True},
     ],
     2: [  # Slot 2: High-Quality Code & Math/STEM/ArXiv Long-Context (28.0B)
-        {"name": "opc_fineweb_code", "hub": "hf", "repo": "OpenCoder-LLM/opc-fineweb-code-corpus", "root": "data", "ext": (".parquet",), "fields": ("text",), "dom": "code", "target_tokens": 8_000_000_000},
-        {"name": "opc_algo_code", "hub": "hf", "repo": "OpenCoder-LLM/opc-annealing-corpus", "root": "algorithmic_corpus", "ext": (".jsonl", ".parquet"), "fields": ("text",), "dom": "code", "target_tokens": 1_500_000_000},
-        {"name": "opc_synth_code", "hub": "hf", "repo": "OpenCoder-LLM/opc-annealing-corpus", "root": "synthetic_code_snippet", "ext": (".jsonl", ".parquet"), "fields": ("text",), "dom": "code", "target_tokens": 1_500_000_000},
+        {"name": "stack_smol_multi", "hub": "ms", "repo": "bigcode/the-stack-smol-xl", "roots": _STACK_SMOL_LANG_ROOTS, "root": "data", "ext": (".json",), "fields": ("content", "text"), "dom": "code", "target_tokens": 700_000_000},
+        {"name": "opc_algo_code", "hub": "hf", "repo": "OpenCoder-LLM/opc-annealing-corpus", "root": "algorithmic_corpus", "ext": (".jsonl", ".parquet"), "fields": ("text",), "dom": "code", "target_tokens": 1_000_000_000},
+        {"name": "opc_synth_code", "hub": "hf", "repo": "OpenCoder-LLM/opc-annealing-corpus", "root": "synthetic_code_snippet", "ext": (".jsonl", ".parquet"), "fields": ("text",), "dom": "code", "target_tokens": 1_300_000_000},
         {"name": "codeparrot_clean", "hub": "hf", "repo": "codeparrot/codeparrot-clean", "root": "", "ext": (".json.gz", ".jsonl.gz"), "fields": ("content", "text"), "dom": "code", "target_tokens": 4_000_000_000},
-        {"name": "stack_smol_py", "hub": "ms", "repo": "bigcode/the-stack-smol-xl", "root": "data/python", "ext": (".parquet",), "fields": ("content", "text"), "dom": "code", "target_tokens": 1_000_000_000},
         {"name": "finemath_4plus", "hub": "ms", "repo": "HuggingFaceTB/finemath", "root": "finemath-4plus", "ext": (".parquet",), "fields": ("text",), "dom": "math_stem", "target_tokens": 3_000_000_000},
         {"name": "infiwebmath_4plus", "hub": "ms", "repo": "HuggingFaceTB/finemath", "root": "infiwebmath-4plus", "ext": (".parquet",), "fields": ("text",), "dom": "math_stem", "target_tokens": 3_000_000_000},
         {"name": "open_web_math", "hub": "hf", "repo": "open-web-math/open-web-math", "root": "data", "ext": (".parquet",), "fields": ("text",), "dom": "math_stem", "target_tokens": 3_000_000_000},
         {"name": "proofpile2_arxiv", "hub": "hf", "repo": "EleutherAI/proof-pile-2", "root": "arxiv/train", "ext": (".jsonl.zst",), "fields": ("text",), "dom": "math_stem", "target_tokens": 2_000_000_000},
         {"name": "proofpile2_alg", "hub": "hf", "repo": "EleutherAI/proof-pile-2", "root": "algebraic-stack/train", "ext": (".jsonl.zst",), "fields": ("text",), "dom": "math_stem", "target_tokens": 1_000_000_000},
+        {"name": "opc_fineweb_code", "hub": "hf", "repo": "OpenCoder-LLM/opc-fineweb-code-corpus", "root": "data", "ext": (".parquet",), "fields": ("text",), "dom": "code", "target_tokens": 9_000_000_000, "reservoir": True},
     ],
 }
 
@@ -558,38 +603,60 @@ def ensure_ms_readme_has_pretrain(ms_api: Any, ms_repo: str, work: Path) -> None
 
 def list_remote_shards(ms_api: Any, hf_api: Any, src: Dict[str, Any]) -> List[str]:
     exts = tuple(src["ext"])
+    roots = list(src["roots"]) if src.get("roots") else [src.get("root") or ""]
     if src["hub"] == "ms":
         out: List[str] = []
-        page = 1
-        while True:
-            items = ms_api.get_dataset_files(
-                repo_id=src["repo"],
-                root_path=src["root"] or "/",
-                recursive=True,
-                page_number=page,
-                page_size=100,
-            )
-            if not items:
-                break
-            for f in items:
-                if f.get("Type") == "blob":
-                    p = str(f.get("Path") or "")
-                    if p.endswith(exts):
-                        out.append(p)
-            if len(items) < 100:
-                break
-            page += 1
+        for root in roots:
+            page = 1
+            while True:
+                items = ms_api.get_dataset_files(
+                    repo_id=src["repo"],
+                    root_path=root or "/",
+                    recursive=True,
+                    page_number=page,
+                    page_size=100,
+                )
+                if not items:
+                    break
+                for f in items:
+                    if f.get("Type") == "blob":
+                        p = str(f.get("Path") or "")
+                        if p.endswith(exts):
+                            out.append(p)
+                if len(items) < 100:
+                    break
+                page += 1
         return sorted(set(out))
-    kw: Dict[str, Any] = {"repo_id": src["repo"], "repo_type": "dataset", "recursive": True}
-    if src["root"]:
-        kw["path_in_repo"] = src["root"]
     out = []
-    for it in hf_api.list_repo_tree(**kw):
-        p = getattr(it, "path", "")
-        sz = getattr(it, "size", None)
-        if sz is not None and p.endswith(exts):
-            out.append(p)
+    for root in roots:
+        kw: Dict[str, Any] = {"repo_id": src["repo"], "repo_type": "dataset", "recursive": True}
+        if root:
+            kw["path_in_repo"] = root
+        for it in hf_api.list_repo_tree(**kw):
+            p = getattr(it, "path", "")
+            sz = getattr(it, "size", None)
+            if sz is not None and p.endswith(exts):
+                out.append(p)
     return sorted(set(out))
+
+
+def _write_status(work: Path, *, slot_id: int, phase: str, state: str, msg: str) -> None:
+    """Atomically write lightweight status.json so the orchestrator never needs to fetch huge logs."""
+    try:
+        payload = {
+            "pid": os.getpid(),
+            "slot_id": int(slot_id),
+            "phase": str(phase),
+            "state": str(state),
+            "msg": str(msg)[:240],
+            "updated_at": round(time.time(), 1),
+        }
+        p = work / "status.json"
+        tmp = work / "status.json.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
 
 
 def iter_shard_texts(local_path: Path, fields: Sequence[str], title_field: Optional[str] = None, min_score: Optional[float] = None) -> Iterator[str]:
@@ -827,8 +894,10 @@ def run_phase1_22b(
                 if prev < chunk.size:
                     carry.extend(chunk[prev:].tolist())
                 pct = min(100.0, 100.0 * (start + chunk.size) / max(1, total_tokens))
+                p1_msg = f"[PHASE1] {bname}: {pct:.1f}% kept={doc_counter:,} drops={sum(drop_counter.values()):,} elapsed={time.time()-t_dec:.0f}s"
+                _write_status(work, slot_id=slot_id, phase="phase1_22b", state="running", msg=p1_msg)
                 if int(pct) % 25 == 0 or start + chunk.size >= total_tokens:
-                    print(f"[PHASE1] {bname}: {pct:.1f}% kept={doc_counter:,} drops={sum(drop_counter.values()):,} elapsed={time.time()-t_dec:.0f}s", flush=True)
+                    print(p1_msg, flush=True)
 
             if carry:
                 while carry and carry[-1] == pad_id:
@@ -851,11 +920,12 @@ def run_phase1_22b(
 
             total_up_bytes = sum(st["bytes"] for st in dom_stats.values())
             total_shards = sum(st["shards"] for st in dom_stats.values())
-            print(
+            up_p1_msg = (
                 f"[PHASE1] Uploading {bname} to ModelScope {ms_repo}: {total_shards} shards ({total_up_bytes/(1024**3):.2f} GiB), "
-                f"kept={doc_counter:,}, drops={dict(drop_counter)}...",
-                flush=True,
+                f"kept={doc_counter:,}, drops={dict(drop_counter)}..."
             )
+            print(up_p1_msg, flush=True)
+            _write_status(work, slot_id=slot_id, phase="phase1_22b", state="running", msg=up_p1_msg)
             ms_upload_folder_retry(
                 ms_api,
                 ms_repo,
@@ -879,7 +949,9 @@ def run_phase1_22b(
             (done_dir / f"{bname}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             shutil.rmtree(b_work, ignore_errors=True)
             print(f"[PHASE1_BUCKET_DONE] {bname} kept={doc_counter:,} shards={total_shards} elapsed={summary['elapsed_sec']}s", flush=True)
+            _write_status(work, slot_id=slot_id, phase="phase1_22b", state="running", msg=f"[PHASE1_BUCKET_DONE] {bname} kept={doc_counter:,}")
 
+    _write_status(work, slot_id=slot_id, phase="phase1_22b", state="phase1_complete", msg=f"PHASE1_SLOT_COMPLETE slot={slot_id}")
     print(f"PHASE1_SLOT_COMPLETE slot={slot_id}", flush=True)
 
 
@@ -899,6 +971,7 @@ def run_phase2_100b(
     ms_api.login(ms_token)
     hf_api = HfApi(token=hf_token)
 
+    _write_status(work, slot_id=slot_id, phase="phase2_100b", state="running", msg="[PHASE2] Loading 22B exact hash index...")
     h22_path = work / "all_22b_hashes.u64.zlib"
     if h22_path.is_file():
         hashes_22b = np.frombuffer(zlib.decompress(h22_path.read_bytes()), dtype=np.uint64)
@@ -907,16 +980,15 @@ def run_phase2_100b(
         hashes_22b = np.empty(0, dtype=np.uint64)
         print(f"[PHASE2] WARNING: {h22_path} not found; proceeding with Bloom only!", flush=True)
 
+    # Keep the 512 MiB Bloom filter 100% dedicated to intra-100B dedup since `_in_22b_exact`
+    # already performs exact O(log N) lookup against all 22B uint64 hashes with 0% FPR.
     bloom_path = work / f"bloom_slot{slot_id}.bin.zst"
     if bloom_path.is_file():
         bloom = BloomDedup.load(bloom_path)
         print(f"[PHASE2] Loaded resumed Bloom snapshot ({bloom.items_added:,} items)", flush=True)
     else:
         bloom = BloomDedup(num_bits=1 << 32, num_hashes=7)
-        if hashes_22b.size > 0:
-            t_b = time.time()
-            bloom.bulk_add_u64(hashes_22b)
-            print(f"[PHASE2] Pre-populated 512 MiB Bloom with {hashes_22b.size:,} 22B hashes in {time.time()-t_b:.1f}s", flush=True)
+        print(f"[PHASE2] Initialized clean 512 MiB intra-100B Bloom filter (22B checked via exact binary search)", flush=True)
 
     def _in_22b_exact(h: int) -> bool:
         if hashes_22b.size == 0 or h == 0:
@@ -930,11 +1002,22 @@ def run_phase2_100b(
     else:
         prog = {"slot_id": slot_id, "sources": {}, "total_kept_tokens": 0, "total_kept_docs": 0, "total_dup_22b": 0, "total_dup_100b": 0}
 
+    def _save_prog_atomic() -> None:
+        tmp = prog_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(prog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(prog_path)
+
     recipe = PHASE2_RECIPES.get(slot_id, [])
+    slot_total_target = sum(int(s["target_tokens"]) for s in recipe)
     n_workers = max(1, (os.cpu_count() or 4))
-    print(f"[PHASE2] Slot {slot_id} launching on {n_workers} vCPUs | {len(recipe)} sources | target={sum(s['target_tokens'] for s in recipe)/1e9:.1f}B", flush=True)
+    init_msg = f"[PHASE2] Slot {slot_id} launching on {n_workers} vCPUs | {len(recipe)} sources | target={slot_total_target/1e9:.1f}B"
+    print(init_msg, flush=True)
+    _write_status(work, slot_id=slot_id, phase="phase2_100b", state="running", msg=init_msg)
 
     out_stage = work / "phase2_out"
+    if out_stage.exists():
+        # Discard any uncommitted local stage left over from an interrupted run (their source shards were NOT marked done)
+        shutil.rmtree(out_stage, ignore_errors=True)
     shard_target_chars = 200_000_000
     dom_rows: Dict[str, List[Dict[str, Any]]] = {d: [] for d in DOMAINS}
     dom_chars: Dict[str, int] = {d: 0 for d in DOMAINS}
@@ -957,34 +1040,48 @@ def run_phase2_100b(
         pending_upload_shards += 1
         del table
 
-    def _upload_staged(src_name: str, force: bool = False) -> None:
+    def _commit_and_upload(src_name: str, src_state: Dict[str, Any], uncommitted_shards: List[str], *, force: bool = False) -> None:
+        """Flush buffered rows, upload staged shards to ModelScope, and ONLY THEN commit done_shards."""
         nonlocal pending_upload_shards
-        if pending_upload_shards == 0:
+        if not force and pending_upload_shards < 2 and len(uncommitted_shards) < 4:
             return
-        if not force and pending_upload_shards < 3:
-            return
-        files_cnt = sum(1 for _ in out_stage.rglob("*.parquet"))
-        if files_cnt == 0:
-            pending_upload_shards = 0
-            return
-        total_b = sum(p.stat().st_size for p in out_stage.rglob("*.parquet"))
-        print(f"[PHASE2] Uploading {files_cnt} shards ({total_b/(1024**3):.2f} GiB) for {src_name} to ModelScope...", flush=True)
-        ms_upload_folder_retry(
-            ms_api,
-            ms_repo,
-            out_stage,
-            path_in_repo="pretrain",
-            commit_message=f"Add 100B curated Zstd Parquet batch (slot={slot_id}, source={src_name}, {files_cnt} shards)",
-        )
-        shutil.rmtree(out_stage, ignore_errors=True)
+        # Always flush in-memory rows before committing uncommitted_shards so zero documents are lost on VM rotation
+        for dom in DOMAINS:
+            _flush_domain(dom, src_name, src_state)
+        files_cnt = sum(1 for _ in out_stage.rglob("*.parquet")) if out_stage.exists() else 0
+        if files_cnt > 0:
+            total_b = sum(p.stat().st_size for p in out_stage.rglob("*.parquet"))
+            up_msg = f"[PHASE2] Uploading {files_cnt} shards ({total_b/(1024**3):.2f} GiB) for {src_name} to ModelScope..."
+            print(up_msg, flush=True)
+            _write_status(work, slot_id=slot_id, phase="phase2_100b", state="running", msg=up_msg)
+            ms_upload_folder_retry(
+                ms_api,
+                ms_repo,
+                out_stage,
+                path_in_repo="pretrain",
+                commit_message=f"Add curated bilingual Zstd Parquet batch (slot={slot_id}, source={src_name}, {files_cnt} shards)",
+            )
+            shutil.rmtree(out_stage, ignore_errors=True)
         pending_upload_shards = 0
-        prog_path.write_text(json.dumps(prog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if uncommitted_shards:
+            src_state["done_shards"].extend(uncommitted_shards)
+            uncommitted_shards.clear()
+        _save_prog_atomic()
 
     with ProcessPoolExecutor(max_workers=n_workers) as pool:
         for src in recipe:
             sname = src["name"]
             st = prog["sources"].setdefault(sname, {"done_shards": [], "kept_tokens": 0, "kept_docs": 0, "dup_22b": 0, "dup_100b": 0, "drops": {}})
             target_tok = int(src["target_tokens"])
+            if src.get("reservoir"):
+                # Roll over any unspent budget from earlier finite/deduped sources so the slot hits its exact target
+                other_kept = sum(
+                    int(v.get("kept_tokens", 0))
+                    for k, v in prog["sources"].items()
+                    if k != sname
+                )
+                target_tok = max(target_tok, slot_total_target - other_kept)
+                print(f"[PHASE2] Reservoir source {sname} effective target={target_tok/1e9:.2f}B (slot target={slot_total_target/1e9:.1f}B)", flush=True)
             if st["kept_tokens"] >= target_tok:
                 print(f"[PHASE2] Source {sname} already hit target ({st['kept_tokens']/1e9:.2f}B/{target_tok/1e9:.2f}B)", flush=True)
                 continue
@@ -998,6 +1095,8 @@ def run_phase2_100b(
 
             done_set = set(st["done_shards"])
             doc_seq = int(st["kept_docs"])
+            uncommitted_shards: List[str] = []
+            commits_since_bloom = 0
 
             for s_idx, remote_shard in enumerate(all_shards):
                 if st["kept_tokens"] >= target_tok:
@@ -1075,63 +1174,130 @@ def run_phase2_100b(
                 finally:
                     shutil.rmtree(tmp_dl, ignore_errors=True)
 
-                st["done_shards"].append(remote_shard)
+                uncommitted_shards.append(remote_shard)
                 done_set.add(remote_shard)
-                _upload_staged(sname, force=False)
-                prog_path.write_text(json.dumps(prog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                prev_uncommitted = len(uncommitted_shards)
+                _commit_and_upload(sname, st, uncommitted_shards, force=False)
+                if prev_uncommitted > 0 and not uncommitted_shards:
+                    commits_since_bloom += 1
+                    if commits_since_bloom >= 3:
+                        bloom.save(bloom_path)
+                        commits_since_bloom = 0
 
-                if len(st["done_shards"]) % 10 == 0:
-                    bloom.save(bloom_path)
-
-                print(
+                stat_line = (
                     f"[PHASE2] slot={slot_id} src={sname} shard={s_idx+1}/{len(all_shards)} "
                     f"tok={st['kept_tokens']/1e9:.3f}B/{target_tok/1e9:.1f}B "
-                    f"total={prog['total_kept_tokens']/1e9:.3f}B "
-                    f"dup22b={st['dup_22b']:,} dup100b={st['dup_100b']:,} ({time.time()-t_sh:.1f}s)",
-                    flush=True,
+                    f"total={prog['total_kept_tokens']/1e9:.3f}B/{slot_total_target/1e9:.1f}B "
+                    f"dup22b={st['dup_22b']:,} dup100b={st['dup_100b']:,} ({time.time()-t_sh:.1f}s)"
                 )
+                print(stat_line, flush=True)
+                _write_status(work, slot_id=slot_id, phase="phase2_100b", state="running", msg=stat_line)
 
-            for dom in DOMAINS:
-                _flush_domain(dom, sname, st)
-            _upload_staged(sname, force=True)
+            _commit_and_upload(sname, st, uncommitted_shards, force=True)
             bloom.save(bloom_path)
 
-    print(f"PHASE2_SLOT_COMPLETE slot={slot_id} total_kept_tokens={prog['total_kept_tokens']:,}", flush=True)
+    done_msg = f"PHASE2_SLOT_COMPLETE slot={slot_id} total_kept_tokens={prog['total_kept_tokens']:,}"
+    _write_status(work, slot_id=slot_id, phase="phase2_100b", state="phase2_complete", msg=done_msg)
+    print(done_msg, flush=True)
+
+
+def merge_sorted_u64_zlib(input_paths: Sequence[Path], out_path: Path, chunk_bytes: int = 1024 * 1024) -> int:
+    """Streaming k-way merge & dedup of sorted uint64 zlib hash indices using <60 MB RAM."""
+
+    def _iter_one(p: Path) -> Iterator[int]:
+        dobj = zlib.decompressobj()
+        left = b""
+        with p.open("rb") as fh:
+            while True:
+                blk = fh.read(chunk_bytes)
+                if not blk:
+                    break
+                dec = left + dobj.decompress(blk)
+                rem = len(dec) % 8
+                if rem:
+                    left = dec[-rem:]
+                    dec = dec[:-rem]
+                else:
+                    left = b""
+                if dec:
+                    arr = array.array("Q")
+                    arr.frombytes(dec)
+                    yield from arr
+            tail = left + dobj.flush()
+            if tail:
+                arr = array.array("Q")
+                arr.frombytes(tail)
+                yield from arr
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cobj = zlib.compressobj(level=4)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    buf = array.array("Q")
+    prev: Optional[int] = None
+    count = 0
+    with tmp.open("wb") as out_fh:
+        for val in heapq.merge(*(_iter_one(Path(p)) for p in input_paths)):
+            if val == prev:
+                continue
+            prev = val
+            buf.append(val)
+            count += 1
+            if len(buf) >= 262144:
+                out_fh.write(cobj.compress(buf.tobytes()))
+                del buf[:]
+        if buf:
+            out_fh.write(cobj.compress(buf.tobytes()))
+            del buf[:]
+        out_fh.write(cobj.flush())
+    tmp.replace(out_path)
+    return count
 
 
 def main() -> None:
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    os.environ.setdefault("TQDM_DISABLE", "1")
+
     slot_id = int(os.environ.get("SLOT_ID", "0"))
     phase = os.environ.get("PHASE", "phase1_22b").strip()
     work = Path(os.environ.get("FACTORY_WORK_DIR", "/content/loopmind_factory"))
     work.mkdir(parents=True, exist_ok=True)
+
+    if _xxhash is None:
+        raise RuntimeError("xxhash is required for deterministic 64-bit cross-phase deduplication hashes")
+
     hf_token = os.environ["HF_TOKEN"]
     hf_repo = os.environ.get("HF_DATASET_REPO", "applewen/loopmind-datasets")
     ms_token = os.environ["MODELSCOPE_TOKEN"]
     ms_repo = os.environ.get("MODELSCOPE_DATASET_REPO", "AppleIsMyName/loopmind-datasets")
 
-    if phase == "phase1_22b":
-        assigned = [b.strip() for b in os.environ.get("ASSIGNED_BUCKETS", "").split(",") if b.strip()]
-        done_init = {b.strip() for b in os.environ.get("DONE_BUCKETS", "").split(",") if b.strip()}
-        run_phase1_22b(
-            slot_id=slot_id,
-            assigned_buckets=assigned,
-            done_buckets_init=done_init,
-            hf_token=hf_token,
-            hf_repo=hf_repo,
-            ms_token=ms_token,
-            ms_repo=ms_repo,
-            work=work,
-        )
-    elif phase == "phase2_100b":
-        run_phase2_100b(
-            slot_id=slot_id,
-            hf_token=hf_token,
-            ms_token=ms_token,
-            ms_repo=ms_repo,
-            work=work,
-        )
-    else:
-        raise SystemExit(f"Unknown PHASE: {phase!r}")
+    _write_status(work, slot_id=slot_id, phase=phase, state="running", msg=f"Starting {phase} slot={slot_id}")
+    try:
+        if phase == "phase1_22b":
+            assigned = [b.strip() for b in os.environ.get("ASSIGNED_BUCKETS", "").split(",") if b.strip()]
+            done_init = {b.strip() for b in os.environ.get("DONE_BUCKETS", "").split(",") if b.strip()}
+            run_phase1_22b(
+                slot_id=slot_id,
+                assigned_buckets=assigned,
+                done_buckets_init=done_init,
+                hf_token=hf_token,
+                hf_repo=hf_repo,
+                ms_token=ms_token,
+                ms_repo=ms_repo,
+                work=work,
+            )
+        elif phase == "phase2_100b":
+            run_phase2_100b(
+                slot_id=slot_id,
+                hf_token=hf_token,
+                ms_token=ms_token,
+                ms_repo=ms_repo,
+                work=work,
+            )
+        else:
+            raise SystemExit(f"Unknown PHASE: {phase!r}")
+    except Exception as exc:
+        _write_status(work, slot_id=slot_id, phase=phase, state="error", msg=f"{type(exc).__name__}: {str(exc)[:180]}")
+        raise
 
 
 if __name__ == "__main__":

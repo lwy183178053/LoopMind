@@ -17,7 +17,7 @@ MyLLM/
 └── data/                                # LoopMind-1.3B (49,152 词表) 唯一正式 V1 数据根
     ├── DATASET_MAP.json                 # 本表对应的机器可读全局清单
     ├── tokenizer/                       # 49,152 BPE 词表（tokenizer.json, tokenizer_config.json）
-    ├── posttrain/                       # 统一后训练洁净包（由 scripts/prepare_posttrain.py 生成，严禁 README.md）
+    ├── posttrain/                       # 统一后训练洁净包（由 scripts/prepare_posttrain.py 生成）
     │   ├── sft_{train,val}.jsonl        # Stage 2 全量 SFT（max_seq_len=16384, bad_align=0）
     │   ├── grpo_{train,val}.jsonl       # Stage 3 全量 GRPO / RLVR（数学/Python 单测/工具调用验证题）
     │   ├── dpo_{train,val}.jsonl        # Stage 4 全量 DPO / SimPO（max_seq_len=4096, bad_align=0）

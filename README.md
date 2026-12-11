@@ -53,7 +53,7 @@
 | 模块 / 阶段 | 当前状态 | 真实进度与说明 |
 |---|---|---|
 | **模型架构与前向/推理引擎** | ✅ 已完成并单测 | `MyLLMLoopMoE`（`2:8:2 × 3`、Mini-Engram、MGAH、AttnRes、Loop-0 KV 复用、YaRN `2×→128K`、Chunked CE、`torch.bmm` MoE）已全部实现并覆盖离线单测 |
-| **全量数据工程（`22B` + 后训练包）** | ✅ 已完成并严格审计 | `49,152` BPE 词表、`22B` 预训练 `11` 桶（`runs_u32`）、统一后训练包（`161,544` SFT / `3,733` GRPO / `15,799` DPO），`bad_align == 0`、零模板 `<think>` 污染 |
+| **全量数据工程（`22B` + 后训练包）** | ✅ 已完成并严格审计 | `49,152` BPE 词表、`22B` 预训练 `11` 桶（`runs_u32`）、中英洁净后训练包（`160,672` SFT / `3,733` GRPO / `15,398` DPO），`bad_align == 0`、零模板 `<think>` 与拒答/无关自我认知污染 |
 | **四阶段全参训练器与调度** | ✅ 已完成并单测 | Stage 1 Pretrain、Stage 2 Full SFT、Stage 3 Full GRPO/RLVR（`generate_group` 并行静态 KV 加速）、Stage 4 Full DPO/SimPO 与 `colab_hub_train_ctl.py` 均已就绪 |
 | **服务生态与 HF 导出** | ✅ 已完成并单测 | 零 CDN WebUI（`web/`）、OpenAI `/v1/chat/completions`（流式 `reasoning_content` + `tool_calls`）、EvalScope 脚本、独立 HF `AutoModelForCausalLM` 导出已完备 |
 | **Stage 1A 预训练（`0 → 10B`）** | 🔄 训练中 | 正在云端 GPU 持续推进 Stage 1A（`4K`, `1-Loop`, `use_chunked_ce=true`, `use_compile=true`） |
@@ -119,12 +119,12 @@
 `LoopMind-1.3B` 全流程坚持 **100% 纯全量参数训练（无 LoRA/PEFT）**，严格分四阶段渐进解锁能力：
 
 1. **Stage 1 预训练（`22B` 全不重样 Tokens，11 桶 `runs_u32`，共 `83,920` 步）**：
-   - **Stage 1A（`0 → 10B`, `4K`, `1-Loop`）**：`bucket_000..004`，止于 `38,150` 步，稳健建立底座语义与 Engram 记忆表（当前在云端 96 GB GPU 训练中）。
+   - **Stage 1A（`0 → 10B`, `4K`, `1-Loop`）**：`bucket_000..004`，止于 `38,150` 步，稳健建立底座语义与 Engram 记忆表。
    - **Stage 1B（`10B → 18B`, `4K`, `3-Loop + MGAH`）**：`bucket_005..008`，零改动无缝加载 Stage 1A 权重并解锁 `3` 轮循环与 MGAH 自适应退出，精确止于 **`68,647`** 步保存 `stable_end` 快照（`round(83,920 × 0.818)`，确保 WSD 退火前零浪费衰减）。
    - **Stage 1C（`18B → 22B`, 原生 `64K` WSD 退火）**：`bucket_64k_000..001`，基于 `rope_theta = 2,000,000.0` 从 `68,647` 步平滑退火至 `83,920` 步，推理侧通过 `YaRN 2×` 免训外推至 `128K (131,072)`。
-2. **Stage 2 全量 SFT（`16K`）**：`161,544` 条训练 / `3,773` 条验证，其中 **`92.91%`** 为开源强模型真实长思考链（**零模板 `<think>` 填充**），混合 4 档多轮对话（含跨话题切换）、4K–16K 长文、5 场景内置三工具与 `8%` 预训练回放；全量解冻参数并强制 `use_flash_causal_only: false`。
+2. **Stage 2 全量 SFT（`16K`）**：`160,672` 条洁净训练 / `3,753` 条验证（严格中英纯度、零拒答套话与无关自我认知），其中 **`92.91%`** 为开源强模型真实长思考链（**零模板 `<think>` 填充**），混合 4 档多轮对话（含跨话题切换）、4K–16K 长文、5 场景内置三工具与 `8%` 预训练回放；全量解冻参数并强制 `use_flash_causal_only: false`。
 3. **Stage 3 全量 GRPO / RLVR**：`3,733` 条训练 / `181` 条验证（`1,618` 数学精确匹配 + `961` 沙盒 Python 单元测试 + `1,154` 工具调用格式与参数确定性奖励）。训练引擎通过 **`generate_group()`** 共享 Prompt Prefill + `G=4` 并行静态 KV Cache 解码，在微基准测试中相比串行采样实现 **`3.05×–6.12×`** 的 Rollout 解码加速。
-4. **Stage 4 全量 DPO / SimPO（`4K`）**：`15,799` 条训练 / `317` 条验证，针对多轮跨话题防串台、Round-2 工具结果忠实遵循与去官腔/防模板套话做偏好对齐（支持冻结 BF16 参考模型 DPO 与 `--simpo` 免参考模式）。
+4. **Stage 4 全量 DPO / SimPO（`4K`）**：`15,398` 条洁净训练 / `307` 条验证，针对多轮跨话题防串台、Round-2 工具结果忠实遵循与去官腔/防模板套话做偏好对齐（支持冻结 BF16 参考模型 DPO 与 `--simpo` 免参考模式）。
 
 ---
 
