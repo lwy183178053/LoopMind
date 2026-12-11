@@ -4,7 +4,7 @@ Runs completely without modifying live `h3-hub` or interfering with `MiniMax-H3`
   1. Allocates a Colab GPU (`G4` 96G / `H100` 80G / `A100`) via `/api/llm/gpus` with automatic 503 retry/polling.
   2. Uploads a slim MyLLM code archive (~250 KB) directly to the Colab VM (`/content/MyLLM`)
      over the Colab Jupyter Contents API (zero local data traffic).
-  3. Syncs `tokenizer/` & `buckets/bucket_XXX/` directly between Colab VM and `HF_DATASET_REPO`
+  3. Syncs `tokenizers/bpe_49k/` & `compiled/bpe_49k/pretrain/bucket_XXX/` directly between Colab VM and `HF_DATASET_REPO`
      (e.g. `applewen/loopmind-datasets`) — preferring locally pre-packed compact buckets
      (`--require-prepacked` fails fast instead of wasting GPU hours on CPU tokenization), with
      transparent `.zlib` decompression and multi-bucket `buckets_manifest.json` runtime config override.
@@ -557,8 +557,14 @@ def pull_tokenizer():
     if (dst / "tokenizer.json").exists():
         return
     try:
-        snapshot_download(repo_id=DS_REPO, repo_type="dataset", allow_patterns=["tokenizer/*"], local_dir=str(WORK / "data"), token=TOKEN or None)
-        if (dst / "tokenizer.json").exists():
+        tmp = WORK / "data" / "_hf_dl"
+        snapshot_download(repo_id=DS_REPO, repo_type="dataset", allow_patterns=["tokenizers/bpe_49k/*"], local_dir=str(tmp), token=TOKEN or None)
+        pulled_tok = tmp / "tokenizers" / "bpe_49k"
+        if (pulled_tok / "tokenizer.json").exists():
+            dst.mkdir(parents=True, exist_ok=True)
+            for p in pulled_tok.glob("*"):
+                shutil.copy2(p, dst / p.name)
+            shutil.rmtree(tmp, ignore_errors=True)
             print("[hf-sync] pulled 49K tokenizer from HF dataset repo", flush=True)
     except Exception as e:
         print(f"[hf-sync] tokenizer not yet on HF ({e})", flush=True)
@@ -568,7 +574,7 @@ def push_tokenizer():
         return
     src = WORK / "data" / "tokenizer"
     if (src / "tokenizer.json").exists():
-        api().upload_folder(repo_id=DS_REPO, repo_type="dataset", folder_path=str(src), path_in_repo="tokenizer", commit_message="upload 49,152 tokenizer")
+        api().upload_folder(repo_id=DS_REPO, repo_type="dataset", folder_path=str(src), path_in_repo="tokenizers/bpe_49k", commit_message="upload 49,152 tokenizer")
         print("[hf-sync] pushed 49K tokenizer to HF dataset repo", flush=True)
 
 def pull_bucket(bucket_name: str):
@@ -580,13 +586,14 @@ def pull_bucket(bucket_name: str):
         return
     try:
         tmp = WORK / "data" / "_hf_dl"
-        snapshot_download(repo_id=DS_REPO, repo_type="dataset", allow_patterns=[f"buckets/{bucket_name}/*"], local_dir=str(tmp), token=TOKEN or None)
-        pulled = tmp / "buckets" / bucket_name
+        snapshot_download(repo_id=DS_REPO, repo_type="dataset", allow_patterns=[f"compiled/bpe_49k/pretrain/{bucket_name}/*"], local_dir=str(tmp), token=TOKEN or None)
+        pulled = tmp / "compiled" / "bpe_49k" / "pretrain" / bucket_name
         if (pulled / "BUCKET_READY.json").exists():
             decompress_zlib_dir(pulled)
             if dst.exists():
                 shutil.rmtree(dst)
             shutil.move(str(pulled), str(dst))
+            shutil.rmtree(tmp, ignore_errors=True)
             print(f"[hf-sync] pulled pre-packed {bucket_name} from HF dataset repo!", flush=True)
     except Exception as e:
         print(f"[hf-sync] {bucket_name} not cached on HF yet ({e})", flush=True)
@@ -596,7 +603,7 @@ def push_bucket(bucket_name: str):
         return
     src = WORK / "data" / bucket_name
     if (src / "BUCKET_READY.json").exists():
-        api().upload_folder(repo_id=DS_REPO, repo_type="dataset", folder_path=str(src), path_in_repo=f"buckets/{bucket_name}", commit_message=f"cache packed {bucket_name}")
+        api().upload_folder(repo_id=DS_REPO, repo_type="dataset", folder_path=str(src), path_in_repo=f"compiled/bpe_49k/pretrain/{bucket_name}", commit_message=f"cache packed {bucket_name}")
         print(f"[hf-sync] cached {bucket_name} to {DS_REPO}", flush=True)
 
 def pull_ckpts(ckpt_root_name: str, explicit_resume: str = ""):

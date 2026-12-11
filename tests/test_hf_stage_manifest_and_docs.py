@@ -431,7 +431,8 @@ def test_dataset_map_json_schema_and_stage_alignment() -> None:
     assert v1["vocab_size"] == 49152
     assert v1["hf_repo"] == "applewen/loopmind-datasets"
     assert v1["private"] is False
-    assert v1["no_readme"] is True
+    assert v1["no_readme_ckpts"] is True
+    assert v1["yaml_only_dataset_card"] is True
 
     assert {"tokenizer", "stage1a", "stage1b", "stage1c", "stage2", "stage3", "stage4"}.issubset(
         set(v1["stages"].keys())

@@ -325,13 +325,14 @@ MyLLM/
 
 > 完整目录规范与校验规则见 [**doc/DATA_LAYOUT.md**](doc/DATA_LAYOUT.md) 与 [`data/DATASET_MAP.json`](data/DATASET_MAP.json)。
 
-| 训练阶段 | 配置 | 本地数据路径 | HF 仓库目录（`applewen/loopmind-datasets`，**无 `README.md`**） |
+| 训练阶段 | 配置 | 本地数据路径 | HF 仓库目录（`applewen/loopmind-datasets`，Zstd Parquet + 词表编译缓存分离） |
 |---|---|---|---|
-| **词表** | 全部阶段 | `data/tokenizer/` (`49,152` BPE) | `tokenizer/`（在线复用，勿覆盖） |
-| **Stage 1A / 1B / 1C** | `loopmind_1.3b_stage1{a,b,c_64k}.yaml` | `bucket_000..008` (`4K`, 18B) + `bucket_64k_000..001` (`64K`, 4B) | `buckets/bucket_000..008`, `buckets/bucket_64k_000..001`（`22B` 在线复用） |
-| **Stage 2 (Full SFT)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/sft_{train,val}.jsonl` + `raw/sft_*` | `posttrain/sft_{train,val}.jsonl`, `posttrain/raw/sft_*`, `posttrain/manifest.json` |
-| **Stage 3 (Full GRPO)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/grpo_{train,val}.jsonl` | `posttrain/grpo_{train,val}.jsonl` |
-| **Stage 4 (Full DPO)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/dpo_{train,val}.jsonl` + `raw/dpo_*` | `posttrain/dpo_{train,val}.jsonl`, `posttrain/raw/dpo_*`, `stage_dataset_manifest.json` |
+| **通用预训练明文** | 可长期扩建 | `scripts/ingest_corpus.py` 按需入库 | `pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet`（HF 主页可在线浏览） |
+| **词表库** | 全部阶段 | `data/tokenizer/` (`49,152` BPE) | `tokenizers/bpe_49k/`（按词表大小命名，可扩展 `bpe_64k/` 等） |
+| **Stage 1A / 1B / 1C** | `loopmind_1.3b_stage1{a,b,c_64k}.yaml` | `bucket_000..008` (`4K`, 18B) + `bucket_64k_000..001` (`64K`, 4B) | `compiled/bpe_49k/pretrain/bucket_000..008`, `bucket_64k_000..001`（`22B` 显卡直读缓存） |
+| **Stage 2 (Full SFT)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/sft_{train,val}.jsonl` + `raw/sft_*` | `posttrain/sft/*.parquet`（预分词缓存：`compiled/bpe_49k/posttrain/`） |
+| **Stage 3 (Full GRPO)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/grpo_{train,val}.jsonl` | `posttrain/rl/*.parquet`（验证题库缓存：`compiled/bpe_49k/posttrain/`） |
+| **Stage 4 (Full DPO)** | `loopmind_1.3b_posttrain.yaml` | `data/posttrain/dpo_{train,val}.jsonl` + `raw/dpo_*` | `posttrain/dpo/*.parquet`（预分词缓存：`compiled/bpe_49k/posttrain/`） |
 
 ---
 
@@ -346,9 +347,9 @@ LoopMind-1.3B 本身定位为 **1.3B 级端侧推理模型**，且内部深度�
 </details>
 
 <details>
-<summary><b>Q2：为什么 <code>data/posttrain/</code> 与 HuggingFace 仓库严禁放 <code>README.md</code>？</b></summary>
+<summary><b>Q2：<code>applewen/loopmind-datasets</code> 怎么做到既可在线预览又适合长期扩建？</b></summary>
 
-`applewen/loopmind-datasets` 与 `applewen/loopmind-ckpts` 采用**机器可读清单**（`manifest.json` / `dataset_manifest.json` / `stage_dataset_manifest.json`）进行程序化拉取与严格审计。如果目录中混入 `README.md`，`datasets` / Hub 下载器或 YAML Front-Matter 解析会改变仓内文件契约。因此 `audit_datasets.py --strict`、`push_dataset_hf.py` 与 `push_stage_datasets_hf.py` 均强制开启 `NO-README` 守卫。
+`applewen/loopmind-datasets` 将**人类可读的通用 Zstd Parquet 源数据**（`pretrain/{zh_web,en_web,code,math_stem,wiki_books}/`、`posttrain/{sft,dpo,rl}/`）、**按词表大小命名的分词器库**（`tokenizers/bpe_49k/`）与**按词表编译的二进制加速缓存**（`compiled/bpe_49k/`）物理分层，并仅在根部放一份极简纯 YAML `configs:` 头 `README.md`（正文留白）解锁 HF 主页 Dataset Viewer；而权重仓 `applewen/loopmind-ckpts` 与本地 `data/posttrain/` 依然严格保持零 `README.md`。
 
 </details>
 

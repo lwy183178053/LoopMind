@@ -7,7 +7,7 @@
     "causal_shift_invariant": "labels[t] == input_ids[t+1] (bad_align == 0)",
     "zero_canned_think_templates": true,
     "zero_secrets": true,
-    "no_readme_rule": "Public HF repos applewen/loopmind-datasets & applewen/loopmind-ckpts and local data/posttrain/ MUST NOT contain any README.md file."
+    "no_readme_rule": "Public HF ckpt repo applewen/loopmind-ckpts and local data/posttrain/ MUST NOT contain any README.md; applewen/loopmind-datasets uses a minimal YAML-only configs header README.md (blank body) for HF Dataset Viewer."
   },
   "v1": {
     "model_name": "LoopMind-1.3B",
@@ -17,14 +17,22 @@
     "hf_repo": "applewen/loopmind-datasets",
     "hf_ckpt_repo": "applewen/loopmind-ckpts",
     "private": false,
-    "no_readme": true,
+    "no_readme_ckpts": true,
+    "yaml_only_dataset_card": true,
+    "universal_parquet_dirs": {
+      "pretrain": "pretrain/{zh_web,en_web,code,math_stem,wiki_books}/*.parquet",
+      "sft": "posttrain/sft/*.parquet",
+      "dpo": "posttrain/dpo/*.parquet",
+      "rl": "posttrain/rl/*.parquet"
+    },
     "stages": {
       "tokenizer": {
         "local_path": "data/tokenizer/",
-        "hf_path": "tokenizer/",
+        "hf_path": "tokenizers/bpe_49k/",
         "files": [
           "tokenizer.json",
-          "tokenizer_config.json"
+          "tokenizer_config.json",
+          "vocab_meta.json"
         ],
         "live_untouched": true
       },
@@ -32,7 +40,7 @@
         "name": "Stage 1A (4K 1-Loop Pretrain, 0->10B)",
         "config": "configs/loopmind_1.3b_stage1a.yaml",
         "local_path": "data/bucket_000..004",
-        "hf_path": "buckets/bucket_000..004",
+        "hf_path": "compiled/bpe_49k/pretrain/bucket_000..004",
         "format": "runs_u32",
         "seq_len": 4096,
         "live_untouched": true
@@ -41,7 +49,7 @@
         "name": "Stage 1B (4K 3-Loop + MGAH Pretrain, 10B->18B)",
         "config": "configs/loopmind_1.3b_stage1b.yaml",
         "local_path": "data/bucket_005..008",
-        "hf_path": "buckets/bucket_005..008",
+        "hf_path": "compiled/bpe_49k/pretrain/bucket_005..008",
         "format": "runs_u32",
         "seq_len": 4096,
         "live_untouched": true
@@ -50,7 +58,7 @@
         "name": "Stage 1C (Native 64K WSD Decay Pretrain, 18B->22B)",
         "config": "configs/loopmind_1.3b_stage1c_64k.yaml",
         "local_path": "data/bucket_64k_000..001",
-        "hf_path": "buckets/bucket_64k_000..001",
+        "hf_path": "compiled/bpe_49k/pretrain/bucket_64k_000..001",
         "format": "runs_u32",
         "seq_len": 65536,
         "live_untouched": true
@@ -59,7 +67,8 @@
         "name": "Stage 2 (Full-Parameter SFT, 16K)",
         "config": "configs/loopmind_1.3b_posttrain.yaml",
         "local_path": "data/posttrain/",
-        "hf_path": "posttrain/",
+        "hf_path": "posttrain/sft/",
+        "compiled_path": "compiled/bpe_49k/posttrain/",
         "sft_max_seq_len": 16384,
         "files": [
           "sft_train.jsonl",
@@ -73,7 +82,8 @@
         "name": "Stage 3 (Full-Parameter GRPO / RLVR)",
         "config": "configs/loopmind_1.3b_posttrain.yaml",
         "local_path": "data/posttrain/",
-        "hf_path": "posttrain/",
+        "hf_path": "posttrain/rl/",
+        "compiled_path": "compiled/bpe_49k/posttrain/",
         "files": [
           "grpo_train.jsonl",
           "grpo_val.jsonl",
@@ -84,7 +94,8 @@
         "name": "Stage 4 (Full-Parameter DPO / SimPO, 4K)",
         "config": "configs/loopmind_1.3b_posttrain.yaml",
         "local_path": "data/posttrain/",
-        "hf_path": "posttrain/",
+        "hf_path": "posttrain/dpo/",
+        "compiled_path": "compiled/bpe_49k/posttrain/",
         "dpo_max_seq_len": 4096,
         "files": [
           "dpo_train.jsonl",
