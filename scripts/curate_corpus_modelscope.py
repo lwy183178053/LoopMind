@@ -563,42 +563,12 @@ def ms_upload_file_retry(ms_api: Any, ms_repo: str, local_path: Path, path_in_re
 
 
 def ensure_ms_readme_has_pretrain(ms_api: Any, ms_repo: str, work: Path) -> None:
-    from modelscope.hub.file_download import dataset_file_download
-    try:
-        lp = dataset_file_download(ms_repo, "README.md", local_dir=str(work / "ms_rm"))
-        txt = Path(lp).read_text(encoding="utf-8")
-        if "pretrain/zh_web/*.parquet" in txt:
-            return
-        pretrain_block = (
-            "configs:\n"
-            "  - config_name: pretrain_zh_web\n"
-            "    data_files:\n"
-            "      - split: train\n"
-            "        path: pretrain/zh_web/*.parquet\n"
-            "  - config_name: pretrain_en_web\n"
-            "    data_files:\n"
-            "      - split: train\n"
-            "        path: pretrain/en_web/*.parquet\n"
-            "  - config_name: pretrain_code\n"
-            "    data_files:\n"
-            "      - split: train\n"
-            "        path: pretrain/code/*.parquet\n"
-            "  - config_name: pretrain_math_stem\n"
-            "    data_files:\n"
-            "      - split: train\n"
-            "        path: pretrain/math_stem/*.parquet\n"
-            "  - config_name: pretrain_wiki_books\n"
-            "    data_files:\n"
-            "      - split: train\n"
-            "        path: pretrain/wiki_books/*.parquet\n"
-        )
-        new_txt = txt.replace("configs:\n", pretrain_block, 1)
-        out = work / "README_pretrain_enabled.md"
-        out.write_text(new_txt, encoding="utf-8")
-        ms_upload_file_retry(ms_api, ms_repo, out, "README.md", "Enable pretrain 5-domain splits in ModelScope README.md")
-        print("[ms_readme] Enabled pretrain 5-domain splits in ModelScope README.md!", flush=True)
-    except Exception as e:
-        print(f"[ms_readme] warn: {e}", flush=True)
+    """No-op guard: ModelScope README.md is managed canonically via ingest_corpus.render_modelscope_dataset_readme().
+
+    Avoids stale-cache overwrites from long-running parallel workers.
+    """
+    _ = (ms_api, ms_repo, work)
+    return
 
 
 def list_remote_shards(ms_api: Any, hf_api: Any, src: Dict[str, Any]) -> List[str]:
