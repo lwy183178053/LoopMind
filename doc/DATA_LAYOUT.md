@@ -2,7 +2,7 @@
 
 > **权威机器清单**：[`data/DATASET_MAP.json`](../data/DATASET_MAP.json)  
 > **安全与质量约定**：
-> 1. 公开仓 `applewen/loopmind-2.6B-v2-dataset`、`applewen/loopmind-2b-v2-ckpts` 以及本地 `data/posttrain/` **严禁放置任何 `README.md` 文件**（仅使用机器可读 `stage_dataset_manifest.json` / `dataset_manifest.json` / `manifest.json`）。
+> 1. 公开仓 `applewen/loopmind-datasets`、`applewen/loopmind-ckpts` 以及本地 `data/posttrain/` **严禁放置任何 `README.md` 文件**（仅使用机器可读 `stage_dataset_manifest.json` / `dataset_manifest.json` / `manifest.json`）。
 > 2. 所有后训练 JSONL 必须满足预移位因果对齐不变量 `labels[t] == input_ids[t+1]`（`bad_align == 0`），且**零模板 `<think>` 废话污染**（强模型真实 CoT 占比 `>= 85%`）。
 > 3. 所有脚本与文档严禁写入 HF Token、SSH 密码、Admin Token 或私有邮箱，认证仅读取环境变量 `HF_TOKEN` 或本地登录缓存。
 
@@ -26,13 +26,13 @@ MyLLM/
     └── specialty/raw/                   # 词表无关前端 UI (2,535) + 幽默 (12,062) + DPO (21)
 ```
 
-> 注：历史预打包本地语料（`data/processed/`、`data/expansion/`）已在统一构建 `data/posttrain/` 时全部解码转码并重打包至 `49,152` 词表；云端 `22B` 预训练分桶（`bucket_000..008` + `bucket_64k_000..001`）以 `runs_u32` 格式托管于公开 HF 数据仓 `applewen/loopmind-2.6B-v2-dataset` 并由 Colab 按需拉取。
+> 注：历史预打包本地语料（`data/processed/`、`data/expansion/`）已在统一构建 `data/posttrain/` 时全部解码转码并重打包至 `49,152` 词表；云端 `22B` 预训练分桶（`bucket_000..008` + `bucket_64k_000..001`）以 `runs_u32` 格式托管于公开 HF 数据仓 `applewen/loopmind-datasets` 并由 Colab 按需拉取。
 
 ---
 
 ## 2. 训练阶段 ↔ 配置文件 ↔ 本地路径 ↔ HuggingFace 映射
 
-**唯一正式版 `LoopMind-1.3B`（V1）** → HF 公开数据集仓 `applewen/loopmind-2.6B-v2-dataset`（`private=False`，**严禁 `README.md`**）：
+**唯一正式版 `LoopMind-1.3B`（V1）** → HF 公开数据集仓 `applewen/loopmind-datasets`（`private=False`，**严禁 `README.md`**）：
 
 | 训练阶段 | 配置文件 | 本地路径 | HF 仓库目录 | 说明 |
 |---|---|---|---|---|

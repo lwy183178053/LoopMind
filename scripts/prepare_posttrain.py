@@ -58,7 +58,7 @@ from myllm.data.tool_synth import (
 )
 from myllm.serve.tools import build_tools_system_prompt
 
-DEFAULT_HF_DATASET_REPO = "applewen/loopmind-2.6B-v2-dataset"
+DEFAULT_HF_DATASET_REPO = "applewen/loopmind-datasets"
 
 _CHATML_TURN_RE = re.compile(
     r"<\|im_start\|>(system|user|assistant)\n(.*?)<\|im_end\|>",

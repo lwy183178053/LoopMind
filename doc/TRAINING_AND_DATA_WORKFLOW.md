@@ -8,14 +8,14 @@
 ## 0. 仓库约定与环境准备（Windows PowerShell 5.1）
 
 ### 0.1 HuggingFace 仓库布局（公开仓严禁放置 `README.md`）
-- **数据集仓**：`applewen/loopmind-2.6B-v2-dataset`（**Public，严禁放置任何 `README.md`**）
+- **数据集仓**：`applewen/loopmind-datasets`（**Public，严禁放置任何 `README.md`**）
   - `tokenizer/`：`49,152` BPE 词表（`0..7` 核心特殊词 + `49088..49151` 64 预留原子槽位）
   - `buckets/bucket_000 .. bucket_004/`：Stage 1A（`10B` tokens, `seq_len=4096`）
   - `buckets/bucket_005 .. bucket_008/`：Stage 1B（`8B` tokens, `seq_len=4096`）
   - `buckets/bucket_64k_000 .. bucket_64k_001/`：Stage 1C（`4B` tokens, `seq_len=65536`）
   - `posttrain/` + `posttrain/raw/`：统一后训练洁净包（`sft_{train,val}.jsonl` `16K`、`grpo_{train,val}.jsonl` RLVR、`dpo_{train,val}.jsonl` `4K`、`raw/*_raw.jsonl`、`manifest.json`）
   - `dataset_manifest.json`、`stage_dataset_manifest.json`（均不含 `README.md`；全局索引见 [`doc/DATA_LAYOUT.md`](DATA_LAYOUT.md)）
-- **权重仓**：`applewen/loopmind-2b-v2-ckpts`（**Public，严禁放置任何 `README.md`**）
+- **权重仓**：`applewen/loopmind-ckpts`（**Public，严禁放置任何 `README.md`**）
   - 存放 `LoopMind-1.3B` Stage 1A / 1B / 1C / Stage 2 / Stage 3 / Stage 4 全量权重与训练日志。
 
 ### 0.2 依赖与环境变量
@@ -26,8 +26,8 @@ pip install -e ".[cloud]"
 $env:CUDA_VISIBLE_DEVICES="-1"
 
 $env:HF_TOKEN="hf_xxxxxxxxxxxxxxxxxxxxxxxx"
-$env:HF_DATASET_REPO="applewen/loopmind-2.6B-v2-dataset"
-$env:HF_CKPT_REPO="applewen/loopmind-2b-v2-ckpts"
+$env:HF_DATASET_REPO="applewen/loopmind-datasets"
+$env:HF_CKPT_REPO="applewen/loopmind-ckpts"
 
 # 仅执行 colab_hub_train_ctl.py 时配置 h3-hub 凭据（无自动 CU 熔断）
 $env:H3_HUB_SSH_HOST="your-h3-hub-host"
@@ -120,7 +120,7 @@ $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/prepare_posttrain.py `
 # 2. 严格离线审计（bad_align == 0、词表 49152、零禁词模板、零 README*）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/audit_datasets.py --strict
 
-# 3. 上传 posttrain/ 至 applewen/loopmind-2.6B-v2-dataset（自动保留 buckets/* 与 tokenizer/ 不动，严禁 README.md）
+# 3. 上传 posttrain/ 至 applewen/loopmind-datasets（自动保留 buckets/* 与 tokenizer/ 不动，严禁 README.md）
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --posttrain-dir data/posttrain --dry-run
 $env:CUDA_VISIBLE_DEVICES="-1"; python scripts/push_stage_datasets_hf.py --posttrain-dir data/posttrain --verify-remote
 

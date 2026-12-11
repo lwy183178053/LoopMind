@@ -154,7 +154,7 @@
 | **上下文与输出上限** | 原生 **`65,536 (64K)`** (`rope_theta=2000000.0`, `yarn_original=65536`) → YaRN `2×` **`131,072 (128K)`**；输出三档预设 **`4K / 8K / 16K`** |
 | **关键性能开关** | `use_chunked_ce: true`（Stage 1 全程）；`use_flash_causal_only: true` 仅用于全块因果预训练（**Stage 2/3/4 后训练强制 `false`**）；`torch.compile` 零图中断 |
 | **本地 RTX 5070 12G 推理** | BF16 权重 **`~2.6 GB`**，`64K` 推理总占 **`~4.1 GB`**，YaRN `2×` **`128K`** 总占 **`~5.6 GB`** |
-| **HF 仓库（公开且严禁 `README.md`）** | 数据集仓 `applewen/loopmind-2.6B-v2-dataset`（`22B` 49K 分桶 + `posttrain/`）；权重仓 `applewen/loopmind-2b-v2-ckpts`（`data/posttrain/` 与公开仓均严禁放置任何 `README.md`） |
+| **HF 仓库（公开且严禁 `README.md`）** | 数据集仓 `applewen/loopmind-datasets`（`22B` 49K 分桶 + `posttrain/`）；权重仓 `applewen/loopmind-ckpts`（`data/posttrain/` 与公开仓均严禁放置任何 `README.md`） |
 
 > **特殊 Token 规划（`src/myllm/data/tokenizer.py`）**：`0..7` 固定为 `<|pad|>`, `<|bos|>`, `<|eos|>`, `<|im_start|>`, `<|im_end|>`, `<|unk|>`, `<think>`, `</think>`；末尾 64 个预留原子槽位（`49088..49151`）覆盖 `<tool_call>` / `<tool_response>`、多模态视觉音频、搜索/代码 FIM 与文档引用符。
 
@@ -325,7 +325,7 @@ MyLLM/
 
 > 完整目录规范与校验规则见 [**doc/DATA_LAYOUT.md**](doc/DATA_LAYOUT.md) 与 [`data/DATASET_MAP.json`](data/DATASET_MAP.json)。
 
-| 训练阶段 | 配置 | 本地数据路径 | HF 仓库目录（`applewen/loopmind-2.6B-v2-dataset`，**无 `README.md`**） |
+| 训练阶段 | 配置 | 本地数据路径 | HF 仓库目录（`applewen/loopmind-datasets`，**无 `README.md`**） |
 |---|---|---|---|
 | **词表** | 全部阶段 | `data/tokenizer/` (`49,152` BPE) | `tokenizer/`（在线复用，勿覆盖） |
 | **Stage 1A / 1B / 1C** | `loopmind_1.3b_stage1{a,b,c_64k}.yaml` | `bucket_000..008` (`4K`, 18B) + `bucket_64k_000..001` (`64K`, 4B) | `buckets/bucket_000..008`, `buckets/bucket_64k_000..001`（`22B` 在线复用） |
@@ -348,7 +348,7 @@ LoopMind-1.3B 本身定位为 **1.3B 级端侧推理模型**，且内部深度�
 <details>
 <summary><b>Q2：为什么 <code>data/posttrain/</code> 与 HuggingFace 仓库严禁放 <code>README.md</code>？</b></summary>
 
-`applewen/loopmind-2.6B-v2-dataset` 与 `applewen/loopmind-2b-v2-ckpts` 采用**机器可读清单**（`manifest.json` / `dataset_manifest.json` / `stage_dataset_manifest.json`）进行程序化拉取与严格审计。如果目录中混入 `README.md`，`datasets` / Hub 下载器或 YAML Front-Matter 解析会改变仓内文件契约。因此 `audit_datasets.py --strict`、`push_dataset_hf.py` 与 `push_stage_datasets_hf.py` 均强制开启 `NO-README` 守卫。
+`applewen/loopmind-datasets` 与 `applewen/loopmind-ckpts` 采用**机器可读清单**（`manifest.json` / `dataset_manifest.json` / `stage_dataset_manifest.json`）进行程序化拉取与严格审计。如果目录中混入 `README.md`，`datasets` / Hub 下载器或 YAML Front-Matter 解析会改变仓内文件契约。因此 `audit_datasets.py --strict`、`push_dataset_hf.py` 与 `push_stage_datasets_hf.py` 均强制开启 `NO-README` 守卫。
 
 </details>
 

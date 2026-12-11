@@ -5,12 +5,12 @@ Runs completely without modifying live `h3-hub` or interfering with `MiniMax-H3`
   2. Uploads a slim MyLLM code archive (~250 KB) directly to the Colab VM (`/content/MyLLM`)
      over the Colab Jupyter Contents API (zero local data traffic).
   3. Syncs `tokenizer/` & `buckets/bucket_XXX/` directly between Colab VM and `HF_DATASET_REPO`
-     (e.g. `applewen/loopmind-2.6B-v2-dataset`) — preferring locally pre-packed compact buckets
+     (e.g. `applewen/loopmind-datasets`) — preferring locally pre-packed compact buckets
      (`--require-prepacked` fails fast instead of wasting GPU hours on CPU tokenization), with
      transparent `.zlib` decompression and multi-bucket `buckets_manifest.json` runtime config override.
   4. Launches `scripts/train_pretrain.py` with a disk-safe, deduplicated background checkpoint sync
      loop pushing `latest.json`, the latest `step_*` dir, `stable_end`, `final`, and `logs`
-     to `HF_CKPT_REPO` (e.g. `applewen/loopmind-2b-v2-ckpts`).
+     to `HF_CKPT_REPO` (e.g. `applewen/loopmind-ckpts`).
 
 Environment variables (NEVER hardcode secrets in code):
   H3_HUB_SSH_HOST     SSH host running Docker container `h3-hub`
@@ -18,8 +18,8 @@ Environment variables (NEVER hardcode secrets in code):
   H3_HUB_SSH_PASS     SSH password (or use SSH key)
   H3_HUB_ADMIN_TOKEN  `X-Admin-Token` for `h3-hub`
   HF_TOKEN            HuggingFace Write token (reads HF_TOKEN / HUGGING_FACE_HUB_TOKEN)
-  HF_DATASET_REPO     Public HF dataset repo (NO README.md; default: applewen/loopmind-2.6B-v2-dataset)
-  HF_CKPT_REPO        Public HF model repo   (NO README.md; default: applewen/loopmind-2b-v2-ckpts)
+  HF_DATASET_REPO     Public HF dataset repo (NO README.md; default: applewen/loopmind-datasets)
+  HF_CKPT_REPO        Public HF model repo   (NO README.md; default: applewen/loopmind-ckpts)
 """
 
 from __future__ import annotations
@@ -1074,8 +1074,8 @@ def main() -> None:
             wait_retry_sec=args.wait_retry_sec,
             max_retries=args.max_retries,
             hf_token=hf_tok,
-            hf_dataset_repo=os.environ.get("HF_DATASET_REPO", "applewen/loopmind-2.6B-v2-dataset").strip(),
-            hf_ckpt_repo=os.environ.get("HF_CKPT_REPO", "applewen/loopmind-2b-v2-ckpts").strip(),
+            hf_dataset_repo=os.environ.get("HF_DATASET_REPO", "applewen/loopmind-datasets").strip(),
+            hf_ckpt_repo=os.environ.get("HF_CKPT_REPO", "applewen/loopmind-ckpts").strip(),
             sync_interval_min=args.sync_interval_min,
             buckets_spec=args.buckets,
             prefix=args.prefix,

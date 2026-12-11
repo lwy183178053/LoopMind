@@ -7,15 +7,15 @@
     "causal_shift_invariant": "labels[t] == input_ids[t+1] (bad_align == 0)",
     "zero_canned_think_templates": true,
     "zero_secrets": true,
-    "no_readme_rule": "Public HF repos applewen/loopmind-2.6B-v2-dataset & applewen/loopmind-2b-v2-ckpts and local data/posttrain/ MUST NOT contain any README.md file."
+    "no_readme_rule": "Public HF repos applewen/loopmind-datasets & applewen/loopmind-ckpts and local data/posttrain/ MUST NOT contain any README.md file."
   },
   "v1": {
     "model_name": "LoopMind-1.3B",
     "exact_params": 1302395957,
     "vocab_size": 49152,
     "tokenizer_dir": "data/tokenizer",
-    "hf_repo": "applewen/loopmind-2.6B-v2-dataset",
-    "hf_ckpt_repo": "applewen/loopmind-2b-v2-ckpts",
+    "hf_repo": "applewen/loopmind-datasets",
+    "hf_ckpt_repo": "applewen/loopmind-ckpts",
     "private": false,
     "no_readme": true,
     "stages": {

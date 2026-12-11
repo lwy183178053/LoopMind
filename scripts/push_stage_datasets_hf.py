@@ -1,7 +1,7 @@
 """Stage-mapped HuggingFace dataset uploader & pre-flight validator for LoopMind-1.3B (Sole Official V1).
 
 Uploads upgraded post-training stage files (`sft_*`, `grpo_*`, `dpo_*`, `raw/*`, `manifest.json`,
-`stage_dataset_manifest.json`) to `applewen/loopmind-2.6B-v2-dataset` (public, **strictly NO README.md**)
+`stage_dataset_manifest.json`) to `applewen/loopmind-datasets` (public, **strictly NO README.md**)
 while preserving all existing pretrain `buckets/*`, `tokenizer/`, `search_agent/`, `specialty/`, and
 `dataset_manifest.json` completely untouched!
 
@@ -36,7 +36,7 @@ if str(PROJECT_ROOT / "scripts") not in sys.path:
 
 from audit_datasets import VOCAB_SIZE, audit_grpo_jsonl, audit_tokenized_jsonl  # noqa: E402
 
-DEFAULT_DATASET_REPO = "applewen/loopmind-2.6B-v2-dataset"
+DEFAULT_DATASET_REPO = "applewen/loopmind-datasets"
 
 PRESERVED_UNTOUCHED_PATHS = (
     "buckets/*",

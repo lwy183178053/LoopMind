@@ -259,7 +259,7 @@ def test_push_dataset_hf_dry_run_and_integrity(tmp_path: Path) -> None:
 
     result = push_hf.run_push_pipeline(
         data_root=out_root,
-        repo_id="applewen/loopmind-2.6B-v2-dataset",
+        repo_id="applewen/loopmind-datasets",
         push_tokenizer=True,
         buckets="0",
         dry_run=True,
@@ -465,8 +465,8 @@ def test_colab_hub_train_ctl_stage1c_prefix_and_ckpt_root_normalization(
         wait_retry_sec=10,
         max_retries=1,
         hf_token="",
-        hf_dataset_repo="applewen/loopmind-2.6B-v2-dataset",
-        hf_ckpt_repo="applewen/loopmind-2b-v2-ckpts",
+        hf_dataset_repo="applewen/loopmind-datasets",
+        hf_ckpt_repo="applewen/loopmind-ckpts",
         sync_interval_min=15,
         buckets_spec="5-8",
         require_prepacked=True,

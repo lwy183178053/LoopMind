@@ -36,8 +36,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-DEFAULT_DATASET_REPO = "applewen/loopmind-2.6B-v2-dataset"
-NO_README_REPO_ID = "applewen/loopmind-2.6B-v2-dataset"
+DEFAULT_DATASET_REPO = "applewen/loopmind-datasets"
+NO_README_REPO_ID = "applewen/loopmind-datasets"
 ESTIMATED_UPLOAD_MB_PER_SEC = 3.0  # ~10.8 GB/hr sustained home Xet bandwidth
 
 
@@ -360,7 +360,7 @@ def verify_remote_manifest(manifest_path: Path, repo_id: str, token: Optional[st
         if item_path is not None and item_size is not None:
             remote_sizes[item_path] = int(item_size)
 
-    if repo_id.lower().endswith("loopmind-2.6b-v2-dataset") or repo_id == NO_README_REPO_ID:
+    if repo_id.lower().endswith("loopmind-datasets") or repo_id == NO_README_REPO_ID:
         offending_remote = sorted(p for p in remote_sizes if _is_readme_path(p))
         if offending_remote:
             raise RuntimeError(
@@ -619,7 +619,7 @@ def run_push_pipeline(
     )
 
     # Hard post-upload verification: zero readme* files allowed
-    if target_repo.lower().endswith("loopmind-2.6b-v2-dataset") or target_repo == NO_README_REPO_ID:
+    if target_repo.lower().endswith("loopmind-datasets") or target_repo == NO_README_REPO_ID:
         verify_no_remote_readme(api, target_repo)
 
     elapsed = time.perf_counter() - t0
